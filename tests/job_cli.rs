@@ -330,8 +330,13 @@ fn request_json(fx: &Fixture, brief_sha: &str, extra: &str) -> PathBuf {
 }
 
 fn run_job(fx: &Fixture, request: &Path, out: &Path) -> std::process::Output {
+    job_command(fx, request, out).output().unwrap()
+}
+
+fn job_command(fx: &Fixture, request: &Path, out: &Path) -> Command {
     let state = fx.dir.path().join("state");
-    Command::new(CAI_BIN)
+    let mut command = Command::new(CAI_BIN);
+    command
         .env("CAI_PATH", &fx.bin)
         .args(["--vendors", fx.v.to_str().unwrap()])
         .args(["--accounts", fx.a.to_str().unwrap()])
@@ -348,9 +353,8 @@ fn run_job(fx: &Fixture, request: &Path, out: &Path) -> std::process::Output {
             fx.cage.to_str().unwrap(),
             "--runs",
             fx.dir.path().join("runs.jsonl").to_str().unwrap(),
-        ])
-        .output()
-        .unwrap()
+        ]);
+    command
 }
 
 fn read_result(out: &Path) -> serde_json::Value {
@@ -805,4 +809,71 @@ fn brief_by_name_lies_in_the_working_directory() {
         fs::read_to_string(out.join("answer.txt")).unwrap(),
         "read it"
     );
+}
+
+/// Inputs are relative to the directory of the brief, and the harness's own word on the model counts.
+#[test]
+fn inputs_lie_beside_the_brief_and_the_model_is_the_reported_one() {
+    let script = "#!/usr/bin/env bash\ncat > /dev/null\nprintf '%s' '{\"result\":\"ok\",\"session_id\":\"\",\"modelUsage\":{\"m1-2026\":{\"outputTokens\":3}}}'\n";
+    let fx = fixture("subscription", script, "");
+    let req = request_json(&fx, &sha256_hex(b"do the work\n"), "");
+    let sub = fx.work_req.join("sub");
+    fs::create_dir_all(&sub).unwrap();
+    fs::rename(fx.work_req.join("brief.md"), sub.join("brief.md")).unwrap();
+    fs::rename(fx.work_req.join("inputs"), sub.join("inputs")).unwrap();
+    let body = fs::read_to_string(&req)
+        .unwrap()
+        .replace("\"brief.md\"", "\"sub/brief.md\"");
+    fs::write(&req, body).unwrap();
+    let out = fx.dir.path().join("out");
+    let output = run_job(&fx, &req, &out);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let result = read_result(&out);
+    assert_eq!(result["model"], "m1-2026");
+    assert_eq!(result["session_id"], result["job_id"]);
+    assert!(result["usage"]["cost"].is_null(), "nothing was reported");
+}
+
+/// The harness ran and only the journal failed: the answer counts, and there is a result.
+#[test]
+fn answer_counts_when_the_journal_fails() {
+    let fx = fixture(
+        "subscription",
+        &good_harness_script(Path::new("/dev/null")),
+        "",
+    );
+    fs::create_dir(fx.dir.path().join("runs.jsonl")).unwrap();
+    let req = request_json(&fx, &sha256_hex(b"do the work\n"), "");
+    let out = fx.dir.path().join("out");
+    let output = run_job(&fx, &req, &out);
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(read_result(&out)["model"], "m1");
+}
+
+#[test]
+fn a_signal_gives_cancelled_with_the_model_that_ran() {
+    let fx = fixture("subscription", "#!/usr/bin/env bash\nsleep 20\n", "");
+    let req = request_json(&fx, &sha256_hex(b"do the work\n"), "");
+    let out = fx.dir.path().join("out");
+    let mut child = job_command(&fx, &req, &out).spawn().unwrap();
+    for _ in 0..200 {
+        if fx.cage_log.exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let sent = Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(sent.success());
+    assert_eq!(child.wait().unwrap().code(), Some(1));
+    let result = read_result(&out);
+    assert_eq!(result["execution"], "cancelled");
+    assert_eq!(result["model"], "m1");
 }

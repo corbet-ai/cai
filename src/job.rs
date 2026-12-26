@@ -7,6 +7,7 @@
 //! copied. Only then is a harness started, always through the cage.
 
 use std::io::{Read as _, Write as _};
+use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -56,100 +57,49 @@ fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 fn create_dir_0700(path: &Path) -> Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        std::fs::DirBuilder::new()
-            .mode(0o700)
-            .create(path)
-            .with_context(|| format!("cannot create {}", path.display()))?;
-    }
-    #[cfg(not(unix))]
-    {
-        std::fs::create_dir(path).with_context(|| format!("cannot create {}", path.display()))?;
-    }
-    Ok(())
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(path)
+        .with_context(|| format!("cannot create {}", path.display()))
 }
 
-/// Read `base/<rel>` opening each component below `base` without following
-/// a symlink, refusing links and non-regular files. Returns the bytes read.
-fn read_no_link(base: &Path, rel: &str) -> Result<Vec<u8>> {
-    let rel_path = Path::new(rel);
-    if rel_path.is_absolute() {
-        return refused(format!("path {rel:?} is not relative"));
-    }
-    let mut cur: PathBuf = base.to_path_buf();
-    let mut components = rel_path.components().peekable();
-    while let Some(comp) = components.next() {
-        let std::path::Component::Normal(name) = comp else {
+/// Read `base/<rel>` without following a link below `base`: every part is opened inside the one
+/// before it, so that nobody can put a link there between a check and the opening.
+fn read_no_link(base: &Path, rel: &Path) -> Result<Vec<u8>> {
+    use rustix::fs::{Mode, OFlags, open, openat};
+    let folder = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+    let mut at = open(base, folder, Mode::empty())
+        .with_context(|| format!("cannot open {}", base.display()))?;
+    let mut parts = rel.components().peekable();
+    while let Some(part) = parts.next() {
+        let std::path::Component::Normal(name) = part else {
             return refused(format!("path {rel:?} is not a plain spelling"));
         };
-        cur.push(name);
-        let md = match std::fs::symlink_metadata(&cur) {
-            Ok(m) => m,
-            Err(e) => {
-                return Err(e)
-                    .with_context(|| format!("cannot stat {} (from {rel:?})", cur.display()));
-            }
+        let flags = if parts.peek().is_some() {
+            folder | OFlags::NOFOLLOW
+        } else {
+            // NONBLOCK: a pipe under that name must not hold us up; it is refused below.
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC
         };
-        if md.file_type().is_symlink() {
-            return refused(format!("refused a link in the path {rel:?}"));
-        }
-        let last = components.peek().is_none();
-        if last {
-            if !md.is_file() {
-                return refused(format!("{rel:?} is not a regular file"));
-            }
-        } else if !md.is_dir() {
-            return refused(format!("{rel:?} passes through a non-directory"));
-        }
+        at = openat(&at, name, flags, Mode::empty())
+            .with_context(|| format!("cannot open {rel:?}, or a link stands in its path"))?;
     }
-    // Open with O_NOFOLLOW on the final component as a last guard.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut f = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&cur)
-            .with_context(|| format!("cannot open {rel:?} below {}", base.display()))?;
-        let mut bytes = Vec::new();
-        f.read_to_end(&mut bytes)
-            .with_context(|| format!("cannot read {rel:?} below {}", base.display()))?;
-        Ok(bytes)
+    let mut file = std::fs::File::from(at);
+    if !file.metadata()?.is_file() {
+        return refused(format!("{rel:?} is not a regular file"));
     }
-    #[cfg(not(unix))]
-    {
-        std::fs::read(&cur).with_context(|| format!("cannot read {rel:?} below {}", base.display()))
-    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)
+        .with_context(|| format!("cannot read {rel:?}"))?;
+    Ok(bytes)
 }
 
-fn failure_class(kind: Option<ErrorKind>) -> &'static str {
+fn failure_class(kind: ErrorKind) -> &'static str {
     match kind {
-        None => "none",
-        Some(k) => match k {
-            ErrorKind::QuotaExceeded | ErrorKind::RateLimit | ErrorKind::PaymentRequired => "quota",
-            ErrorKind::AuthError => "auth",
-            ErrorKind::NetworkError => "transport",
-            ErrorKind::StartFailed => "harness",
-            ErrorKind::TimedOut => "harness",
-            ErrorKind::NonZeroExit => "harness",
-            ErrorKind::KilledBySignal => "harness",
-            ErrorKind::HarnessError => "harness",
-            ErrorKind::Unparsable => "harness",
-            ErrorKind::GateFailed => "harness",
-            ErrorKind::GateTimedOut => "harness",
-            ErrorKind::GateStartFailed => "harness",
-            ErrorKind::ObserverMissingBinary => "harness",
-            ErrorKind::ObserverMisconfigured => "harness",
-            ErrorKind::ObserverTaskFailed => "harness",
-            ErrorKind::ObserverProviderMissing => "harness",
-            ErrorKind::ObserverGroupMissing => "harness",
-            ErrorKind::ObserverProviderError => "harness",
-            ErrorKind::ObserverRefreshFailed => "harness",
-            ErrorKind::Unsupported => "harness",
-            ErrorKind::Other(_) => "harness",
-        },
+        ErrorKind::QuotaExceeded | ErrorKind::RateLimit | ErrorKind::PaymentRequired => "quota",
+        ErrorKind::AuthError => "auth",
+        ErrorKind::NetworkError => "transport",
+        _ => "harness",
     }
 }
 
@@ -295,17 +245,8 @@ pub fn run(args: JobArgs) -> Result<ExitCode> {
 
     // The cage is required and must be an absolute path to an executable file.
     let cage_ok = cage.is_absolute()
-        && std::fs::metadata(&cage).is_ok_and(|m| {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                m.is_file() && m.permissions().mode() & 0o111 != 0
-            }
-            #[cfg(not(unix))]
-            {
-                m.is_file()
-            }
-        });
+        && std::fs::metadata(&cage)
+            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0);
     if !cage_ok {
         eprintln!(
             "cai job: --cage must be an absolute path to an executable file: {}",
@@ -362,14 +303,14 @@ pub fn run(args: JobArgs) -> Result<ExitCode> {
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
     // The brief first, so a wrong hash or a link refuses before anything runs.
-    let read_checked = |rel: &str, want: &str| -> Result<Vec<u8>> {
+    let read_checked = |rel: &Path, want: &str| -> Result<Vec<u8>> {
         let bytes = read_no_link(&req_dir, rel)?;
         if sha256_hex(&bytes) != want {
             return refused(format!("sha256 of {rel:?} does not match the request"));
         }
         Ok(bytes)
     };
-    let brief_bytes = match read_checked(&req.brief_path, &req.brief_sha256) {
+    let brief_bytes = match read_checked(Path::new(&req.brief_path), &req.brief_sha256) {
         Ok(b) => b,
         Err(e) => {
             eprintln!("cai job: {e:#}");
@@ -377,8 +318,10 @@ pub fn run(args: JobArgs) -> Result<ExitCode> {
         }
     };
     let mut input_bytes: Vec<(String, String, String, Vec<u8>)> = Vec::new();
+    // The contract: the brief is relative to the request, the inputs to the directory of the brief.
+    let brief_dir = Path::new(&req.brief_path).parent().unwrap_or(Path::new(""));
     for (path, sha, media, role) in &req.inputs {
-        match read_checked(path, sha) {
+        match read_checked(&brief_dir.join(path), sha) {
             Ok(b) => input_bytes.push((path.clone(), media.clone(), role.clone(), b)),
             Err(e) => {
                 eprintln!("cai job: {e:#}");
@@ -528,85 +471,85 @@ pub fn run(args: JobArgs) -> Result<ExitCode> {
     if let Err(e) = &records {
         // A result, not a refusal: the sender has to learn what became of it.
         eprintln!("cai job: {e:#}");
-        if e.is::<crate::run::NoOffer>() {
-            return finish(&base_result(&req, &job_id, "no_offer", "none"));
+        if let Some(none) = e.downcast_ref::<crate::run::NoOffer>() {
+            let mut result = base_result(&req, &job_id, "no_offer", "none");
+            if let Some(at) = &none.retry_at {
+                result["retry_after"] = json!(at);
+            }
+            return finish(&result);
         }
     }
+    let interrupted = records
+        .as_ref()
+        .is_err_and(|e| e.is::<crate::run::InterruptedError>());
 
     let now = cai_s::now_secs();
     // The last attempt that ran; one that could not start is in the journal only.
     let last = outcomes.last();
-    if let Some((outcome, answer)) = last.and_then(|o| o.answer.as_ref().map(|a| (o, a)))
-        && records.is_ok()
-    {
-        let rec = &outcome.record;
-        let answer_path = out.join("answer.txt");
-        if let Err(e) = std::fs::write(&answer_path, answer) {
-            eprintln!("cai job: cannot write {}: {e}", answer_path.display());
-            return Ok(ExitCode::from(2));
-        }
-        let mut usage = serde_json::Map::new();
-        usage.insert("tokens_in".into(), json!(rec.tokens_in));
-        usage.insert("tokens_out".into(), json!(rec.tokens_out));
-        usage.insert("tokens_cached".into(), json!(rec.tokens_cached));
-        usage.insert("cost".into(), json!({"amount": "0", "currency": "USD"}));
-        let mut result = base_result(&req, &job_id, "completed", "none");
-        let obj = result.as_object_mut().expect("result object");
-        // A completed result must say what ran (result schema).
-        obj.insert("maker".into(), json!(rec.maker));
-        obj.insert("model".into(), json!(rec.model));
-        if let Some(sid) = &outcome.session_id {
-            obj.insert("session_id".into(), json!(sid));
-        } else {
-            // The result schema requires a session id when completed; where
-            // the harness reports none, name the order's session.
-            obj.insert("session_id".into(), json!(job_id.clone()));
-        }
-        obj.insert(
-            "output".into(),
-            json!({
-                "path": "answer.txt",
-                "sha256": sha256_hex(answer.as_bytes()),
-                "media_type": "text/plain",
-            }),
+    let Some(outcome) = last else {
+        // Nothing ran: nothing was spent or reported.
+        let mut result = base_result(
+            &req,
+            &job_id,
+            if interrupted { "cancelled" } else { "failed" },
+            "harness",
         );
-        obj.insert("usage".into(), Value::Object(usage));
+        result["usage"] =
+            json!({"tokens_in": null, "tokens_out": null, "tokens_cached": null, "cost": null});
         return finish(&result);
-    }
+    };
+    let rec = &outcome.record;
 
-    // Nothing passed: report the last attempt that ran, if any ran.
-    let mut result = base_result(&req, &job_id, "failed", "harness");
-    let obj = result.as_object_mut().expect("result object");
-    if let Some(outcome) = last {
-        let rec = &outcome.record;
-        let mut usage = serde_json::Map::new();
-        usage.insert("tokens_in".into(), json!(rec.tokens_in));
-        usage.insert("tokens_out".into(), json!(rec.tokens_out));
-        usage.insert("tokens_cached".into(), json!(rec.tokens_cached));
-        usage.insert("cost".into(), json!({"amount": "0", "currency": "USD"}));
-        obj.insert("maker".into(), json!(rec.maker));
-        obj.insert("model".into(), json!(rec.model));
-        if let Some(sid) = &outcome.session_id {
-            obj.insert("session_id".into(), json!(sid));
-        }
-        if let Some(kind) = rec.error.as_ref().map(|e| e.kind) {
-            if kind == ErrorKind::TimedOut {
-                obj.insert("execution".into(), json!("timed_out"));
+    // An answer is an answer, also when the journal or the slot failed afterwards (said above).
+    let mut output = None;
+    if let Some(answer) = &outcome.answer {
+        match std::fs::write(out.join("answer.txt"), answer) {
+            Ok(()) => {
+                output = Some(json!({
+                    "path": "answer.txt",
+                    "sha256": sha256_hex(answer.as_bytes()),
+                    "media_type": "text/plain",
+                }));
             }
-            obj.insert("failure_class".into(), json!(failure_class(Some(kind))));
-            if let Some(ra) = retry_after(outcome.reset_at_epoch, outcome.retry_after_secs, now) {
-                obj.insert("retry_after".into(), json!(ra));
-            }
+            Err(e) => eprintln!("cai job: cannot write the answer: {e}"),
         }
-        obj.insert("usage".into(), Value::Object(usage));
+    }
+    let kind = rec.error.as_ref().map(|e| e.kind);
+    let (execution, failure) = if output.is_some() {
+        ("completed", "none")
+    } else if interrupted {
+        ("cancelled", "harness")
+    } else if kind == Some(ErrorKind::TimedOut) {
+        ("timed_out", "harness")
     } else {
-        // No attempt started: cost is null (nothing was spent or reported).
-        let mut usage = serde_json::Map::new();
-        usage.insert("tokens_in".into(), Value::Null);
-        usage.insert("tokens_out".into(), Value::Null);
-        usage.insert("tokens_cached".into(), Value::Null);
-        usage.insert("cost".into(), Value::Null);
-        obj.insert("usage".into(), Value::Object(usage));
+        ("failed", kind.map_or("harness", failure_class))
+    };
+    let mut result = base_result(&req, &job_id, execution, failure);
+    result["maker"] = json!(rec.maker);
+    // What the harness says it ran; the name in our declarations may be an alias.
+    let said = |s: &Option<String>| s.clone().filter(|s| !s.trim().is_empty());
+    result["model"] = json!(said(&outcome.reported_model).unwrap_or_else(|| rec.model.clone()));
+    if let Some(sid) = said(&outcome.session_id) {
+        result["session_id"] = json!(sid);
+    } else if output.is_some() {
+        // The contract requires one; where the harness names none, the job's own id stands in.
+        result["session_id"] = json!(job_id);
+    }
+    if output.is_none()
+        && let Some(at) = retry_after(outcome.reset_at_epoch, outcome.retry_after_secs, now)
+    {
+        result["retry_after"] = json!(at);
+    }
+    // Only offers that cost nothing extra run here. Null when the harness reported nothing.
+    let reported = rec.tokens_in.is_some() || rec.tokens_out.is_some();
+    result["usage"] = json!({
+        "tokens_in": rec.tokens_in,
+        "tokens_out": rec.tokens_out,
+        "tokens_cached": rec.tokens_cached,
+        "cost": reported.then(|| json!({"amount": "0", "currency": "USD"})),
+    });
+    if let Some(output) = output {
+        result["output"] = output;
     }
     finish(&result)
 }

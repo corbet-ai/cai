@@ -30,6 +30,7 @@ cai-u = { path = "u" }
 caif = { git = "https://forge.corbet.ch/corbet-ai/caif.git", rev = "f1d2608776aad20fcc63a3a935f133781c20d78e" }
 caic = { git = "https://git.corbet.ch/corbet-ai/caic.git", rev = "6d990d968b324c636fff5a62e0018a166b0df64f" }
 sha2 = "0.10"
+rustix = { version = "1", features = ["fs"] }
 
 [package]
 name = "cai"
@@ -39,7 +40,6 @@ description = "Where cloud AI resources enter: orders, derived offers, observati
 publish.workspace = true
 
 [dependencies]
-libc.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 serde.workspace = true
@@ -56,6 +56,7 @@ cai-u.workspace = true
 caif.workspace = true
 caic.workspace = true
 sha2.workspace = true
+rustix.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

@@ -277,11 +277,15 @@ impl std::error::Error for InterruptedError {}
 /// Returned when an order ends before any harness started: no eligible offer, or the time an
 /// order may wait ran out.
 #[derive(Debug, Clone)]
-pub struct NoOffer(pub String);
+pub struct NoOffer {
+    pub said: String,
+    /// When the first of the exhausted offers is free again, where one says so.
+    pub retry_at: Option<String>,
+}
 
 impl fmt::Display for NoOffer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.said)
     }
 }
 
@@ -1531,6 +1535,18 @@ fn execute_with_backend<B: RunBackend>(
                 match run_attempt(&offer, &tier, attempt, &ctx)? {
                     AttemptResult::Ran(rec, guard, exhausted, extra) => {
                         let passed = rec.pass;
+                        let extra = extra.unwrap_or_default();
+                        // First of all: it ran, and the caller has to know, whatever fails below.
+                        if let Some(list) = outcomes.as_deref_mut() {
+                            list.push(AttemptOutcome {
+                                record: (*rec).clone(),
+                                answer: extra.answer,
+                                session_id: extra.session_id,
+                                reported_model: extra.reported_model,
+                                retry_after_secs: extra.retry_after_secs,
+                                reset_at_epoch: extra.reset_at_epoch,
+                            });
+                        }
                         let append_res = append(&opts.runs_path, &rec);
                         let settle_res = backend.settle(guard);
                         match settle_res {
@@ -1559,18 +1575,6 @@ fn execute_with_backend<B: RunBackend>(
                                 return Err(settle_err);
                             }
                         }
-                        let extra = extra.unwrap_or_default();
-                        // At once, so that the caller has them also when the order ends in an error.
-                        if let Some(list) = outcomes.as_deref_mut() {
-                            list.push(AttemptOutcome {
-                                record: (*rec).clone(),
-                                answer: extra.answer,
-                                session_id: extra.session_id,
-                                reported_model: extra.reported_model,
-                                retry_after_secs: extra.retry_after_secs,
-                                reset_at_epoch: extra.reset_at_epoch,
-                            });
-                        }
                         records.push(*rec);
                         if passed {
                             return Ok(records);
@@ -1589,6 +1593,16 @@ fn execute_with_backend<B: RunBackend>(
                         // Journal the interrupted in-flight attempt first (fsynced), then
                         // settle pools unknown; the attempt is never lost.
                         let _ = append(&opts.runs_path, &rec);
+                        if let Some(list) = outcomes.as_deref_mut() {
+                            list.push(AttemptOutcome {
+                                record: *rec,
+                                answer: None,
+                                session_id: None,
+                                reported_model: None,
+                                retry_after_secs: None,
+                                reset_at_epoch: None,
+                            });
+                        }
                         return Err(settle_interrupted(ledger, guard, signal));
                     }
                     AttemptResult::StartFailed(rec) => {
@@ -1628,7 +1642,11 @@ fn execute_with_backend<B: RunBackend>(
                                     now - wait_started
                                 );
                                 if records.is_empty() {
-                                    return Err(NoOffer(said).into());
+                                    return Err(NoOffer {
+                                        said,
+                                        retry_at: None,
+                                    }
+                                    .into());
                                 }
                                 bail!(said);
                             }
@@ -1681,7 +1699,11 @@ fn execute_with_backend<B: RunBackend>(
                         now - wait_started
                     );
                     if records.is_empty() {
-                        return Err(NoOffer(said).into());
+                        return Err(NoOffer {
+                            said,
+                            retry_at: earliest_reset_at,
+                        }
+                        .into());
                     }
                     bail!(said);
                 }
@@ -1694,10 +1716,10 @@ fn execute_with_backend<B: RunBackend>(
             }
             SelectedDecision::NoEligible { reason } => {
                 if records.is_empty() {
-                    return Err(NoOffer(format!(
-                        "no eligible offer for kind {}: {reason}",
-                        opts.order.kind
-                    ))
+                    return Err(NoOffer {
+                        said: format!("no eligible offer for kind {}: {reason}", opts.order.kind),
+                        retry_at: None,
+                    }
                     .into());
                 }
                 return Ok(records);

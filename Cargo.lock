@@ -157,7 +157,7 @@ dependencies = [
  "caih",
  "caii",
  "clap",
- "libc",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",
