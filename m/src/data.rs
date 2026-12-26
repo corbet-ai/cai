@@ -558,7 +558,10 @@ impl Catalog {
                 if !access_ids.insert(acc.id.as_str()) {
                     bail!("vendor {}: duplicate access id {:?}", vendor.name, acc.id);
                 }
-                if !matches!(acc.output.as_str(), "text" | "claude-json" | "agy-json") {
+                if !matches!(
+                    acc.output.as_str(),
+                    "text" | "claude-json" | "agy-json" | "opencode-json"
+                ) {
                     bail!(
                         "vendor {}: access {} has unknown output {:?}",
                         vendor.name,

@@ -120,10 +120,11 @@ enum Cmd {
         #[arg(long)]
         out: PathBuf,
         /// Program every harness is started through: `PROGRAM <working directory> <harness> <arguments>`.
-        #[arg(long)]
+        #[arg(long, env = "CAI_CAGE")]
         cage: PathBuf,
-        #[arg(long, default_value = "u/runs.jsonl", alias = "journal")]
-        runs: PathBuf,
+        /// Journal of all attempts [default: runs.jsonl in the state directory]
+        #[arg(long, alias = "journal")]
+        runs: Option<PathBuf>,
     },
     /// Match an order, take a slot, run headless with brief via stdin/file, gate, refresh, step up once.
     Run {
@@ -581,6 +582,7 @@ fn run_cli(cli: Cli) -> Result<ExitCode> {
             runs,
         } => {
             let cat = Catalog::load(&cli.vendors, &cli.accounts, &cli.profiles)?;
+            let runs = runs.unwrap_or_else(|| state_dir.join("runs.jsonl"));
             let ledger = Ledger::new(state_dir);
             let harnesses = match &cli.harnesses_dir {
                 Some(dir) => cai::h::load_cards(dir)?,

@@ -13,6 +13,7 @@ lanes = 4
 protected_reserve = 0.0
 
 [pools.observer]
-kind = "codexbar"
-provider = "opencodego"
+kind = "command"
+argv = ["claude-go", "usage"]
+group = "OpenCode Go"
 timeout_secs = 25

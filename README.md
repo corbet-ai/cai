@@ -55,15 +55,15 @@ cai verdict <order-id> LAND|FIX --by <reviewer> [--events u/events.jsonl]
 cai report [--runs u/runs.jsonl] [--results b/results.jsonl] [--events u/events.jsonl]
 cai cases
 cai eval --account A --model M [--access ID] [--case ID] [--results b/results.jsonl]
-cai job --request FILE --out DIR --cage PROGRAM [--runs u/runs.jsonl]
+cai job --request FILE --out DIR --cage PROGRAM [--runs FILE]
 ```
 
 `cai job` takes one job-request file (a work-contract message), runs it through
-`--cage` (every harness start is `PROGRAM <DIR/work> <harness argv...>`, working
+`--cage`, or the program `CAI_CAGE` names (every harness start is `PROGRAM <DIR/work> <harness argv...>`, working
 directory `DIR/work`), and writes one result file `DIR/result.json`. The brief
 and its inputs are copied to `DIR/work/brief.md` (with a list of the inputs added) and
 `DIR/work/inputs/` after their hashes check out; the answer of a completed run lands in `DIR/answer.txt`. The
-journal records every attempt and never the answer. Only requests without a price limit run, and only free or
+journal (`runs.jsonl` in the state directory) records every attempt and never the answer. Only requests without a price limit run, and only free or
 plan offers are used; paid work and work in a repository get a `no_offer`
 result. The result names the model and the usage of the last attempt; the
 journal has them all. Exit 0 when completed, 1 when a result was written with
