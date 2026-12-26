@@ -1,0 +1,18 @@
+[package]
+name = "cai-h"
+version.workspace = true
+edition.workspace = true
+description = "Harnesses and safe subprocess execution, structured error classification, and output parsing"
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+libc.workspace = true
+nix.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+wait-timeout.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

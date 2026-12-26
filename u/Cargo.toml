@@ -1,0 +1,17 @@
+[package]
+name = "cai-u"
+version.workspace = true
+edition.workspace = true
+description = "Usage logs and first-pass reporting"
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+cai-h.workspace = true
+cai-e.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

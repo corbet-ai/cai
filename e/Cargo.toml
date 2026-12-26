@@ -1,0 +1,14 @@
+[package]
+name = "cai-e"
+version.workspace = true
+edition.workspace = true
+description = "Events: reviewer verdicts joined to orders"
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -1,0 +1,58 @@
+[workspace]
+members = [".", "b", "e", "h", "i", "m", "o", "s", "u"]
+default-members = [".", "b", "e", "h", "i", "m", "o", "s", "u"]
+# The seed cases hold small crates of their own; they are fixtures, not members.
+exclude = ["b/cases"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace.dependencies]
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive"] }
+libc = "0.2.192"
+nix = { version = "0.32.0", default-features = false, features = ["signal"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+tempfile = "3.27.0"
+toml = "1.2.3"
+wait-timeout = "0.2.1"
+walkdir = "3.1.1"
+cai-b = { path = "b" }
+cai-e = { path = "e" }
+cai-h = { path = "h" }
+caii = { path = "i" }
+cai-m = { path = "m" }
+cai-o = { path = "o" }
+cai-s = { path = "s" }
+cai-u = { path = "u" }
+caif = { git = "https://forge.corbet.ch/corbet-ai/caif.git", rev = "f1d2608776aad20fcc63a3a935f133781c20d78e" }
+
+[package]
+name = "cai"
+version.workspace = true
+edition.workspace = true
+description = "Where cloud AI resources enter: orders, derived offers, observation, slots, and runs"
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+cai-b.workspace = true
+cai-e.workspace = true
+cai-h.workspace = true
+caii.workspace = true
+cai-m.workspace = true
+cai-o.workspace = true
+cai-s.workspace = true
+cai-u.workspace = true
+caif.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

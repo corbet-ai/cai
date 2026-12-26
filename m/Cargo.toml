@@ -1,0 +1,17 @@
+[package]
+name = "cai-m"
+version.workspace = true
+edition.workspace = true
+description = "Matching: vendor/account/profile data, derived offers, order contract and matching"
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+cai-o.workspace = true
+cai-s.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

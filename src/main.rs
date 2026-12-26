@@ -1,0 +1,1044 @@
+use std::io::{self, BufWriter, Write};
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use anyhow::{Context, Result, bail};
+use clap::{Args, Parser, Subcommand, ValueEnum};
+
+use cai::b::case;
+use cai::caif;
+use cai::m::{self, Catalog, Order, OrderType, PriceLimit, Zone};
+use cai::o;
+use cai::run::{self, DeclaredTakeOutcome, EvalOptions, RunOptions};
+use cai::s::{self, Ledger};
+use cai::table;
+use cai::u::report;
+
+/// Where cloud AI resources enter: orders, derived offers, observation, slots, and runs.
+#[derive(Parser)]
+#[command(name = "cai", version)]
+struct Cli {
+    /// Directory of vendor declarations (`v/`).
+    #[arg(long, global = true, default_value = "v")]
+    vendors: PathBuf,
+    /// Directory of account declarations (`a/`).
+    #[arg(long, global = true, default_value = "a")]
+    accounts: PathBuf,
+    /// Directory of profile declarations (`p/`).
+    #[arg(long, global = true, default_value = "p")]
+    profiles: PathBuf,
+    /// Directory of benchmark cases (`b/cases/`).
+    #[arg(long, global = true, default_value = "b/cases")]
+    cases: PathBuf,
+    /// Path to a free-allowance catalog (default: the catalog embedded in `caif`).
+    #[arg(long, global = true)]
+    farm: Option<PathBuf>,
+    /// Directory of harness reference cards (`h/cards/`).
+    #[arg(long, global = true, default_value = "h/cards")]
+    harnesses_dir: PathBuf,
+    /// State directory for slot reservations and observation cache (default: $XDG_STATE_HOME/cai).
+    #[arg(long, global = true)]
+    state_dir: Option<PathBuf>,
+    /// Local launcher configuration (NAME -> directory); searched before PATH.
+    #[arg(long = "launcher-config", global = true)]
+    launcher_config: Option<PathBuf>,
+    #[command(subcommand)]
+    command: Cmd,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum CliZone {
+    Public,
+    Private,
+    Confidential,
+}
+
+impl From<CliZone> for Zone {
+    fn from(z: CliZone) -> Self {
+        match z {
+            CliZone::Public => Zone::Public,
+            CliZone::Private => Zone::Private,
+            CliZone::Confidential => Zone::Confidential,
+        }
+    }
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum CliOrderType {
+    #[value(name = "now-any-tier", alias = "now")]
+    NowAnyTier,
+    #[value(name = "this-tier-wait", alias = "wait")]
+    ThisTierWait,
+    #[value(name = "deadline-then-upgrade", alias = "upgrade")]
+    DeadlineThenUpgrade,
+}
+
+impl From<CliOrderType> for OrderType {
+    fn from(t: CliOrderType) -> Self {
+        match t {
+            CliOrderType::NowAnyTier => OrderType::NowAnyTier,
+            CliOrderType::ThisTierWait => OrderType::ThisTierWait,
+            CliOrderType::DeadlineThenUpgrade => OrderType::DeadlineThenUpgrade,
+        }
+    }
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Print derived executable offers (never stored on disk).
+    Offers {
+        #[arg(long)]
+        kind: Option<String>,
+        #[arg(long)]
+        tier: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Read remaining quota across all declared account pools.
+    Observe {
+        /// Reuse cached readings younger than this many seconds (0 forces live read).
+        #[arg(long, default_value_t = 0)]
+        max_age: u64,
+        /// Per-command timeout override in seconds.
+        #[arg(long)]
+        timeout: Option<u64>,
+        /// Emit the stable v1 JSON schema (see o/SCHEMA.md).
+        #[arg(long)]
+        json: bool,
+    },
+    /// Manage atomic slot reservations over declared quota pools.
+    Slot {
+        #[command(subcommand)]
+        action: SlotCmd,
+    },
+    /// Evaluate the root order contract (dry-run shows matching offers and planned slot).
+    Order(OrderArgs),
+    /// Match an order, take a slot, run headless with brief via stdin/file, gate, refresh, step up once.
+    Run {
+        #[arg(long)]
+        kind: String,
+        #[arg(long)]
+        tier: Option<String>,
+        #[arg(long = "type", value_enum, default_value_t = CliOrderType::NowAnyTier)]
+        order_type: CliOrderType,
+        #[arg(long)]
+        deadline: Option<String>,
+        #[arg(long, value_enum, default_value_t = CliZone::Public)]
+        zone: CliZone,
+        #[arg(long, default_value = "any")]
+        price_limit: String,
+        /// File holding the brief text (delivered on stdin or via path, never in argv).
+        #[arg(long)]
+        brief: PathBuf,
+        /// Shell gate command; exit 0 is a pass.
+        #[arg(long)]
+        gate: String,
+        #[arg(long, default_value = ".")]
+        dir: PathBuf,
+        #[arg(long)]
+        tools: bool,
+        #[arg(long)]
+        min_context: Option<u64>,
+        #[arg(long = "exclude-maker")]
+        exclude_makers: Vec<String>,
+        /// Reviewer order: only offers whose maker differs from this maker.
+        #[arg(long = "not-maker")]
+        not_maker: Option<String>,
+        /// Poll budget in seconds for wait orders (0 = until the deadline, if any).
+        #[arg(long = "wait-timeout", default_value_t = 0)]
+        wait_timeout: u64,
+        /// Explicit order id (generated when omitted).
+        #[arg(long = "order-id")]
+        order_id: Option<String>,
+        #[arg(long, default_value_t = 1.0)]
+        units: f64,
+        #[arg(long, default_value = "cai-run")]
+        holder: String,
+        #[arg(long)]
+        timeout: Option<u64>,
+        #[arg(long, default_value_t = 600)]
+        gate_timeout: u64,
+        #[arg(long)]
+        quota_timeout: Option<u64>,
+        #[arg(long, default_value_t = 0)]
+        max_age: u64,
+        #[arg(long, default_value = "u/runs.jsonl", alias = "journal")]
+        runs: PathBuf,
+    },
+    /// Per kind, tier and offer: attempts, first-pass rate, median seconds, cost per passed
+    /// gate and per LANDED order, review rounds per order.
+    Report {
+        #[arg(long, default_value = "u/runs.jsonl", alias = "journal")]
+        runs: PathBuf,
+        #[arg(long, default_value = "b/results.jsonl")]
+        results: PathBuf,
+        #[arg(long, default_value = "u/events.jsonl")]
+        events: PathBuf,
+    },
+    /// Append a reviewer verdict (LAND|FIX) for an order; `cai report` joins it.
+    Verdict {
+        /// Order id (from `cai run` output / journal).
+        order_id: String,
+        /// LAND or FIX.
+        verdict: String,
+        /// Reviewer identity recorded on the event.
+        #[arg(long)]
+        by: String,
+        #[arg(long, default_value = "u/events.jsonl")]
+        events: PathBuf,
+    },
+    /// List known-answer benchmark cases (`b/cases/`).
+    Cases,
+    /// Run benchmark cases against an account and model; append to `b/results.jsonl`.
+    Eval {
+        #[arg(long)]
+        account: String,
+        #[arg(long)]
+        model: String,
+        #[arg(long)]
+        access: Option<String>,
+        #[arg(long)]
+        case: Option<String>,
+        #[arg(long, default_value_t = 1.0)]
+        units: f64,
+        #[arg(long, default_value = "cai-eval")]
+        holder: String,
+        #[arg(long)]
+        timeout: Option<u64>,
+        #[arg(long)]
+        quota_timeout: Option<u64>,
+        #[arg(long, default_value_t = 0)]
+        max_age: u64,
+        #[arg(long, default_value = "b/results.jsonl")]
+        results: PathBuf,
+    },
+    /// Import and merge models.dev and litellm catalogues as JSON lines.
+    Import {
+        /// Path to models.dev JSON catalogue.
+        models_dev: PathBuf,
+        /// Path to litellm JSON catalogue.
+        litellm: PathBuf,
+        /// Timestamp recorded verbatim on every output row.
+        fetched_at: String,
+    },
+    /// List free AI model allowances from the `caif` catalog.
+    Farm {
+        /// Filter to entries supporting this kind tag.
+        #[arg(long)]
+        kind: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// List harness reference cards (`h/cards/`) with binary, model flag, and quota reading.
+    /// With `--check`, report every card whose launcher cannot be found (local launcher
+    /// config, then PATH) and exit non-zero when any is missing.
+    Harnesses {
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        check: bool,
+    },
+    /// List adopted model-work kinds from `p/kinds.toml`.
+    Kinds {
+        /// Filter to kinds of this shape (generate|understand|embed|predict|act).
+        #[arg(long)]
+        shape: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum SlotCmd {
+    /// Atomically reserve units on a declared pool (refused if unknown capacity or crossing
+    /// protected_reserve declared in `a/`). Held until released or the holder process exits.
+    Take {
+        #[arg(long)]
+        pool: String,
+        #[arg(long)]
+        units: f64,
+        #[arg(long)]
+        holder: String,
+        /// OS PID owning this reservation (defaults to the parent process).
+        #[arg(long)]
+        pid: Option<u32>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Release a slot reservation by its own id (settling the pool unknown first), or reap dead
+    /// reservations by (pool, holder) when their holder process is gone.
+    Release {
+        #[arg(long)]
+        id: Option<String>,
+        #[arg(long)]
+        pool: Option<String>,
+        #[arg(long)]
+        holder: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// List live slot reservations (reaping dead holders first).
+    List {
+        #[arg(long)]
+        pool: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Args)]
+struct OrderArgs {
+    #[arg(long)]
+    kind: String,
+    #[arg(long)]
+    tier: Option<String>,
+    #[arg(long = "type", value_enum, default_value_t = CliOrderType::NowAnyTier)]
+    order_type: CliOrderType,
+    #[arg(long)]
+    deadline: Option<String>,
+    #[arg(long, value_enum, default_value_t = CliZone::Public)]
+    zone: CliZone,
+    #[arg(long, default_value = "any")]
+    price_limit: String,
+    #[arg(long)]
+    tools: bool,
+    #[arg(long)]
+    min_context: Option<u64>,
+    #[arg(long = "exclude-maker")]
+    exclude_makers: Vec<String>,
+    #[arg(long = "not-maker")]
+    not_maker: Option<String>,
+    #[arg(long)]
+    include_unrunnable: bool,
+    #[arg(long, default_value_t = 1.0)]
+    units: f64,
+    #[arg(long, default_value = "dry-run")]
+    holder: String,
+    #[arg(long, default_value_t = 60)]
+    max_age: u64,
+    #[arg(long)]
+    timeout: Option<u64>,
+    /// Show eligible offers and the slot that would be taken without taking it.
+    #[arg(long)]
+    dry_run: bool,
+    #[arg(long)]
+    json: bool,
+}
+
+fn yes_no(b: bool) -> &'static str {
+    if b { "yes" } else { "no" }
+}
+
+fn fmt_num(v: f64) -> String {
+    let v = if v.abs() < 1e-9 { 0.0 } else { v };
+    if v.fract() == 0.0 {
+        format!("{v:.0}")
+    } else {
+        format!("{v:.1}")
+    }
+}
+
+fn run_cli(cli: Cli) -> Result<ExitCode> {
+    let state_dir = s::default_state_dir(cli.state_dir.as_deref());
+    let repo_root = cli.vendors.parent().filter(|p| !p.as_os_str().is_empty());
+
+    match cli.command {
+        Cmd::Offers { kind, tier, json } => {
+            let cat = Catalog::load(&cli.vendors, &cli.accounts, &cli.profiles)?;
+            let offers = cat.offers_for_profile(kind.as_deref(), tier.as_deref())?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&offers)?);
+                return Ok(ExitCode::SUCCESS);
+            }
+            let rows: Vec<Vec<String>> = offers
+                .iter()
+                .map(|of| {
+                    vec![
+                        of.kind.clone().unwrap_or_else(|| "-".into()),
+                        of.tier.clone().unwrap_or_else(|| "-".into()),
+                        of.account.clone(),
+                        of.vendor.clone(),
+                        of.model.clone(),
+                        of.access_path.to_string(),
+                        of.maker.clone(),
+                        of.price_label.clone(),
+                        of.zones
+                            .iter()
+                            .map(|z| z.as_str())
+                            .collect::<Vec<_>>()
+                            .join(","),
+                        if of.quota_pools.is_empty() {
+                            "-".into()
+                        } else {
+                            of.quota_pools.join(",")
+                        },
+                        yes_no(of.runnable).into(),
+                        of.status.clone().unwrap_or_else(|| "unmeasured".into()),
+                    ]
+                })
+                .collect();
+            print!(
+                "{}",
+                table::render(
+                    &[
+                        "kind", "tier", "account", "vendor", "model", "path", "maker", "price",
+                        "zones", "pools", "runnable", "status",
+                    ],
+                    &rows
+                )
+            );
+        }
+        Cmd::Observe {
+            max_age,
+            timeout,
+            json,
+        } => {
+            let cat = Catalog::load(&cli.vendors, &cli.accounts, &cli.profiles)?;
+            let targets = cat.pool_targets();
+            let ledger = Ledger::new(state_dir);
+            let snap = ledger.observe_all(&targets, max_age, timeout, repo_root)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&snap)?);
+                return Ok(ExitCode::SUCCESS);
+            }
+            let rows: Vec<Vec<String>> = snap
+                .pools
+                .iter()
+                .map(|p| {
+                    let left = p
+                        .left
+                        .map(|v| {
+                            if p.unit == "percent" {
+                                format!("{}%", fmt_num(v))
+                            } else {
+                                format!("{} {}", fmt_num(v), p.unit)
+                            }
+                        })
+                        .unwrap_or_else(|| match p.status {
+                            o::ObservationStatus::Error => {
+                                let detail = p
+                                    .error
+                                    .map(|e| e.to_string())
+                                    .unwrap_or_else(|| "failed".into());
+                                format!("error: {detail}")
+                            }
+                            o::ObservationStatus::ActivityOnly => "activity only".into(),
+                            o::ObservationStatus::NoMeter => "no meter".into(),
+                            o::ObservationStatus::Ok => "-".into(),
+                        });
+                    vec![
+                        p.account.clone(),
+                        p.pool.clone(),
+                        left,
+                        p.resets_at.clone().unwrap_or_else(|| "-".into()),
+                        format!("{}s", p.age_secs),
+                        p.source.clone(),
+                    ]
+                })
+                .collect();
+            print!(
+                "{}",
+                table::render(
+                    &["account", "pool", "left", "resets", "age", "source"],
+                    &rows
+                )
+            );
+        }
+        Cmd::Slot { action } => {
+            let ledger = Ledger::new(state_dir);
+            match action {
+                SlotCmd::Take {
+                    pool,
+                    units,
+                    holder,
+                    pid,
+                    json,
+                } => {
+                    let cat = Catalog::load(&cli.vendors, &cli.accounts, &cli.profiles)?;
+                    let process = match pid {
+                        Some(p) => s::HolderProcess::for_pid(p)?,
+                        None => s::HolderProcess::parent()?,
+                    };
+                    match run::take_declared_slot(&cat, &ledger, &pool, units, &holder, process)? {
+                        DeclaredTakeOutcome::Granted(res) => {
+                            if json {
+                                println!("{}", serde_json::to_string_pretty(&res)?);
+                            } else {
+                                println!(
+                                    "granted {} on {} ({} units, holder {}, pid {})",
+                                    res.id, res.pool, res.units, res.holder, res.pid
+                                );
+                            }
+                        }
+                        DeclaredTakeOutcome::Refused(reason) => {
+                            if json {
+                                println!(
+                                    "{}",
+                                    serde_json::json!({"granted": false, "reason": reason})
+                                );
+                            } else {
+                                eprintln!("cai: {reason}");
+                            }
+                            return Ok(ExitCode::from(1));
+                        }
+                    }
+                }
+                SlotCmd::Release {
+                    id,
+                    pool,
+                    holder,
+                    json,
+                } => {
+                    if let Some(slot_id) = id {
+                        let removed = ledger.release_by_id(&slot_id)?;
+                        if json {
+                            println!(
+                                "{}",
+                                serde_json::json!({"id": slot_id, "released": removed})
+                            );
+                        } else {
+                            println!("{}", if removed { "released" } else { "not found" });
+                        }
+                    } else if let (Some(p), Some(h)) = (pool, holder) {
+                        let ids = ledger.release_by_holder(&p, &h)?;
+                        if json {
+                            println!(
+                                "{}",
+                                serde_json::json!({"pool": p, "holder": h, "released": ids})
+                            );
+                        } else {
+                            println!("released {} slot(s)", ids.len());
+                        }
+                    } else {
+                        bail!("provide either --id ID or both --pool P and --holder H");
+                    }
+                }
+                SlotCmd::List { pool, json } => {
+                    let list = ledger.list(pool.as_deref())?;
+                    if json {
+                        #[derive(serde::Serialize)]
+                        struct ListedSlot<'a> {
+                            pool: &'a str,
+                            units: f64,
+                            holder: &'a str,
+                            pid: u32,
+                            #[serde(skip_serializing_if = "Option::is_none")]
+                            harness_pgid: Option<u32>,
+                            acquired_at: u64,
+                        }
+                        let view: Vec<ListedSlot<'_>> = list
+                            .iter()
+                            .map(|r| ListedSlot {
+                                pool: &r.pool,
+                                units: r.units,
+                                holder: &r.holder,
+                                pid: r.pid,
+                                harness_pgid: r.harness_pgid,
+                                acquired_at: r.acquired_at,
+                            })
+                            .collect();
+                        println!("{}", serde_json::to_string_pretty(&view)?);
+                        return Ok(ExitCode::SUCCESS);
+                    }
+                    if list.is_empty() {
+                        println!("no active slots");
+                        return Ok(ExitCode::SUCCESS);
+                    }
+                    let rows: Vec<Vec<String>> = list
+                        .iter()
+                        .map(|r| {
+                            vec![
+                                r.pool.clone(),
+                                fmt_num(r.units),
+                                r.holder.clone(),
+                                r.pid.to_string(),
+                            ]
+                        })
+                        .collect();
+                    print!(
+                        "{}",
+                        table::render(&["pool", "units", "holder", "pid"], &rows)
+                    );
+                }
+            }
+        }
+        Cmd::Order(args) => {
+            if !args.dry_run {
+                bail!("pass --dry-run to inspect matches, or use `cai run` to execute");
+            }
+            let cat = Catalog::load(&cli.vendors, &cli.accounts, &cli.profiles)?;
+            let order = Order {
+                kind: args.kind,
+                tier: args.tier,
+                order_type: args.order_type.into(),
+                deadline: args.deadline,
+                zone: args.zone.into(),
+                price_limit: PriceLimit::parse(&args.price_limit)?,
+                tools: args.tools,
+                min_context_tokens: args.min_context,
+                exclude_makers: args.exclude_makers,
+                not_maker: args.not_maker,
+                runnable_only: !args.include_unrunnable,
+                units: args.units,
+                holder: args.holder,
+            };
+            let targets = cat.pool_targets();
+            let ledger = Ledger::new(state_dir);
+            let snap = ledger.observe_all(&targets, args.max_age, args.timeout, repo_root)?;
+            let plan = m::match_order(&cat, &order, &snap.pools, &ledger, s::now_secs())?;
+            if args.json {
+                println!("{}", serde_json::to_string_pretty(&plan)?);
+                return Ok(ExitCode::SUCCESS);
+            }
+            println!(
+                "order: kind={} tier={} type={} zone={} price={}",
+                plan.order.kind,
+                plan.resolved_tier,
+                plan.order.order_type,
+                plan.order.zone,
+                plan.order.price_limit
+            );
+            println!("decision: {}", serde_json::to_string(&plan.decision)?);
+            for slot in &plan.planned_slots {
+                println!(
+                    "planned slot: pool={} units={} available={} reserved={} reserve={} spendable={} allowed={}",
+                    slot.pool,
+                    fmt_num(slot.units),
+                    fmt_num(slot.available),
+                    fmt_num(slot.reserved),
+                    fmt_num(slot.protected_reserve),
+                    fmt_num(slot.spendable),
+                    yes_no(slot.allowed),
+                );
+            }
+            let rows: Vec<Vec<String>> = plan
+                .eligible_offers
+                .iter()
+                .map(|of| {
+                    vec![
+                        of.tier.clone().unwrap_or_else(|| "-".into()),
+                        of.account.clone(),
+                        of.model.clone(),
+                        of.access_path.to_string(),
+                        of.price_label.clone(),
+                        of.quota_pools.join(","),
+                    ]
+                })
+                .collect();
+            if rows.is_empty() {
+                println!("eligible offers: none");
+            } else {
+                println!("eligible offers (declared order):");
+                print!(
+                    "{}",
+                    table::render(
+                        &["tier", "account", "model", "path", "price", "pools"],
+                        &rows
+                    )
+                );
+            }
+            let unknown_skipped: Vec<_> = plan
+                .skipped
+                .iter()
+                .filter(|s| s.reason.contains("capacity unknown"))
+                .collect();
+            if !unknown_skipped.is_empty() {
+                println!("blocked (unknown capacity):");
+                for s in unknown_skipped {
+                    println!("  {}/{}/{}  {}", s.tier, s.account, s.model, s.reason);
+                }
+            }
+        }
+        Cmd::Run {
+            kind,
+            tier,
+            order_type,
+            deadline,
+            zone,
+            price_limit,
+            brief,
+            gate,
+            dir,
+            tools,
+            min_context,
+            exclude_makers,
+            not_maker,
+            wait_timeout,
+            order_id,
+            units,
+            holder,
+            timeout,
+            gate_timeout,
+            quota_timeout,
+            max_age,
+            runs,
+        } => {
+            let cat = Catalog::load(&cli.vendors, &cli.accounts, &cli.profiles)?;
+            let ledger = Ledger::new(state_dir);
+            let harnesses = match cai::h::load_cards(&cli.harnesses_dir) {
+                Ok(cards) => cards,
+                // Development builds only: a released binary carries no path of the machine that built it.
+                #[cfg(debug_assertions)]
+                Err(e) if !cli.harnesses_dir.exists() => {
+                    let default_dir =
+                        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("h/cards");
+                    if default_dir.exists() {
+                        cai::h::load_cards(&default_dir)?
+                    } else {
+                        return Err(e);
+                    }
+                }
+                Err(e) => return Err(e),
+            };
+            let order_id =
+                order_id.unwrap_or_else(|| format!("o-{}-{}", s::now_secs(), std::process::id()));
+            let launcher_config = cli
+                .launcher_config
+                .clone()
+                .or_else(cai::h::default_launcher_config);
+            let launcher_dirs = match &launcher_config {
+                Some(path) => cai::h::load_launcher_dirs(path)?,
+                None => std::collections::BTreeMap::new(),
+            };
+            let opts = RunOptions {
+                order_id: order_id.clone(),
+                harnesses,
+                wait_max_secs: wait_timeout,
+                launcher_dirs,
+                order: Order {
+                    kind,
+                    tier,
+                    order_type: order_type.into(),
+                    deadline,
+                    zone: zone.into(),
+                    price_limit: PriceLimit::parse(&price_limit)?,
+                    tools,
+                    min_context_tokens: min_context,
+                    exclude_makers,
+                    not_maker,
+                    runnable_only: true,
+                    units,
+                    holder,
+                },
+                brief_path: brief,
+                gate,
+                dir,
+                timeout_override: timeout,
+                gate_timeout,
+                runs_path: runs,
+                quota_timeout,
+                max_age_secs: max_age,
+            };
+            let records = run::execute(&cat, &ledger, &opts, repo_root)?;
+            println!("order {order_id}");
+            for r in &records {
+                let outcome = if r.pass { "PASS" } else { "FAIL" };
+                let detail = match (r.error, r.gate_exit_code) {
+                    (Some(e), _) => e.to_string(),
+                    (None, Some(c)) => format!("gate exit {c}"),
+                    (None, None) => "-".into(),
+                };
+                println!(
+                    "attempt {}  {}  {}  {:.1}s  {}",
+                    r.attempt, r.offer, outcome, r.seconds, detail
+                );
+            }
+            if !records.last().is_some_and(|r| r.pass) {
+                return Ok(ExitCode::from(1));
+            }
+        }
+        Cmd::Report {
+            runs,
+            results,
+            events,
+        } => {
+            let rows = report::summarize_with_events(&runs, &results, &events)?;
+            if rows.is_empty() {
+                println!("no runs recorded");
+                return Ok(ExitCode::SUCCESS);
+            }
+            let table_rows: Vec<Vec<String>> = rows
+                .iter()
+                .map(|r| {
+                    let fp = match r.first_pass_rate {
+                        Some(pct) => format!("{pct:.0}% ({}/{})", r.first_passes, r.first_attempts),
+                        None => "N/A (retry only)".into(),
+                    };
+                    let fmt_cost = |v: Option<f64>| match v {
+                        Some(c) => format!("{c:.4}"),
+                        None => "-".into(),
+                    };
+                    vec![
+                        r.kind.clone(),
+                        r.tier.clone(),
+                        r.offer.clone(),
+                        r.attempts.to_string(),
+                        fp,
+                        format!("{:.1}s", r.median_seconds),
+                        fmt_cost(r.cost_per_passed_gate),
+                        fmt_cost(r.cost_per_landed_order),
+                        r.landed_orders.to_string(),
+                        format!("{:.1}", r.review_rounds_per_order),
+                    ]
+                })
+                .collect();
+            print!(
+                "{}",
+                table::render(
+                    &[
+                        "kind",
+                        "tier",
+                        "offer",
+                        "attempts",
+                        "first-pass",
+                        "median s",
+                        "cost/pass",
+                        "cost/landed",
+                        "landed",
+                        "rounds/order",
+                    ],
+                    &table_rows
+                )
+            );
+        }
+        Cmd::Verdict {
+            order_id,
+            verdict,
+            by,
+            events,
+        } => {
+            let event = cai::e::VerdictEvent::new(&order_id, &verdict, &by, s::now_secs())?;
+            cai::e::append_verdict(&events, &event)?;
+            println!("verdict {verdict} for order {order_id} by {by}");
+        }
+        Cmd::Cases => {
+            let rows: Vec<Vec<String>> = case::load_all(&cli.cases)?
+                .into_iter()
+                .map(|c| {
+                    let gate = match &c.gate {
+                        case::Gate::Command { .. } => "command",
+                        case::Gate::Findings { .. } => "findings",
+                        case::Gate::Answers { .. } => "answers",
+                    };
+                    vec![
+                        c.id.clone(),
+                        c.bucket.clone(),
+                        yes_no(c.private).to_string(),
+                        gate.to_string(),
+                        c.title.clone(),
+                    ]
+                })
+                .collect();
+            print!(
+                "{}",
+                table::render(&["case", "kind", "private", "gate", "title"], &rows)
+            );
+        }
+        Cmd::Eval {
+            account,
+            model,
+            access,
+            case: only,
+            units,
+            holder,
+            timeout,
+            quota_timeout,
+            max_age,
+            results,
+        } => {
+            let cat = Catalog::load(&cli.vendors, &cli.accounts, &cli.profiles)?;
+            let ledger = Ledger::new(state_dir);
+            let cases = match only {
+                Some(id) => vec![case::load(&cli.cases, &id)?],
+                None => case::load_all(&cli.cases)?,
+            };
+            if cases.is_empty() {
+                bail!("no cases under {}", cli.cases.display());
+            }
+            let opts = EvalOptions {
+                account,
+                model,
+                access,
+                timeout_override: timeout,
+                results_path: results,
+                units,
+                holder,
+                quota_timeout,
+                max_age_secs: max_age,
+            };
+            let ev = run::eval_cases(&cat, &ledger, &cases, &opts, repo_root)?;
+            let mut failed = 0usize;
+            for rec in &ev.records {
+                println!(
+                    "{}  {}  {:.1}s  {}{}",
+                    rec.case,
+                    if rec.pass { "PASS" } else { "FAIL" },
+                    rec.seconds,
+                    rec.detail,
+                    rec.error.map(|e| format!("  [{e}]")).unwrap_or_default()
+                );
+                if !rec.pass {
+                    failed += 1;
+                }
+            }
+            for (cid, reason) in &ev.refused {
+                eprintln!("{cid}  not run: {reason}");
+            }
+            if ev.records.is_empty() && !ev.refused.is_empty() {
+                return Ok(ExitCode::from(2));
+            }
+            if failed > 0 {
+                return Ok(ExitCode::from(1));
+            }
+        }
+        Cmd::Import {
+            models_dev,
+            litellm,
+            fetched_at,
+        } => {
+            let md_raw = std::fs::read_to_string(&models_dev)
+                .with_context(|| format!("cannot read {}", models_dev.display()))?;
+            let lt_raw = std::fs::read_to_string(&litellm)
+                .with_context(|| format!("cannot read {}", litellm.display()))?;
+            let report = cai::i::import_with_report(&md_raw, &lt_raw, &fetched_at)?;
+            let stdout = io::stdout();
+            let mut out = BufWriter::new(stdout.lock());
+            for row in &report.rows {
+                serde_json::to_writer(&mut out, row).context("serialize imported model row")?;
+                out.write_all(b"\n").context("write imported model row")?;
+            }
+            out.flush().context("flush imported model rows")?;
+        }
+        Cmd::Farm { kind, json } => {
+            let entries = match &cli.farm {
+                Some(path) => caif::load(path)?,
+                None => caif::load_embedded()?,
+            };
+            let filtered = caif::filter_by_kind(&entries, kind.as_deref());
+            if json {
+                println!("{}", serde_json::to_string_pretty(&filtered)?);
+                return Ok(ExitCode::SUCCESS);
+            }
+            let rows: Vec<Vec<String>> = filtered
+                .iter()
+                .map(|a| {
+                    vec![
+                        a.vendor.clone(),
+                        a.kinds.join(","),
+                        a.renewal.clone(),
+                        a.claim.clone(),
+                        a.trains_on_prompts.clone(),
+                        a.what.clone(),
+                        a.limits.clone(),
+                    ]
+                })
+                .collect();
+            print!(
+                "{}",
+                table::render(
+                    &[
+                        "vendor", "kinds", "renewal", "claim", "trains", "what", "limits"
+                    ],
+                    &rows
+                )
+            );
+        }
+        Cmd::Harnesses { json, check } => {
+            let cards = cai::h::load_cards(&cli.harnesses_dir)?;
+            if check {
+                let config_path = cli
+                    .launcher_config
+                    .clone()
+                    .or_else(cai::h::default_launcher_config);
+                let launcher_dirs = match &config_path {
+                    Some(path) => cai::h::load_launcher_dirs(path)?,
+                    None => std::collections::BTreeMap::new(),
+                };
+                let missing = cai::h::missing_launchers(&cards, &launcher_dirs, None);
+                if json {
+                    let rows: Vec<_> = missing
+                        .iter()
+                        .map(|(harness, launcher)| {
+                            serde_json::json!({"harness": harness, "launcher": launcher})
+                        })
+                        .collect();
+                    println!("{}", serde_json::to_string_pretty(&rows)?);
+                } else if missing.is_empty() {
+                    println!("all {} harness launchers found", cards.len());
+                } else {
+                    for (harness, launcher) in &missing {
+                        eprintln!("missing launcher for harness {harness}: {launcher}");
+                    }
+                }
+                return Ok(if missing.is_empty() {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::from(1)
+                });
+            }
+            if json {
+                println!("{}", serde_json::to_string_pretty(&cards)?);
+                return Ok(ExitCode::SUCCESS);
+            }
+            let rows: Vec<Vec<String>> = cards
+                .iter()
+                .map(|c| {
+                    vec![
+                        c.harness.clone(),
+                        c.binary.clone(),
+                        c.model_flag.clone(),
+                        c.quota_reading.clone(),
+                    ]
+                })
+                .collect();
+            print!(
+                "{}",
+                table::render(&["harness", "binary", "model_flag", "quota_reading"], &rows)
+            );
+        }
+        Cmd::Kinds { shape, json } => {
+            let vocab = m::load_kinds_vocab(&cli.profiles.join("kinds.toml"))?;
+            let filtered = m::filter_kinds_by_shape(&vocab, shape.as_deref())?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&filtered)?);
+                return Ok(ExitCode::SUCCESS);
+            }
+            let rows: Vec<Vec<String>> = filtered
+                .iter()
+                .map(|k| {
+                    vec![
+                        k.id.clone(),
+                        k.shape.clone(),
+                        k.origin.clone(),
+                        if k.modalities_in.is_empty() {
+                            "-".into()
+                        } else {
+                            k.modalities_in.join(",")
+                        },
+                        k.modalities_out.join(","),
+                        k.label.clone(),
+                    ]
+                })
+                .collect();
+            print!(
+                "{}",
+                table::render(&["id", "shape", "origin", "in", "out", "label"], &rows)
+            );
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn main() -> ExitCode {
+    match run_cli(Cli::parse()) {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!("cai: {e:#}");
+            if let Some(interrupted) = e.downcast_ref::<run::InterruptedError>() {
+                let code = u8::try_from(interrupted.signal).map_or(2, |s| 128u8.saturating_add(s));
+                return ExitCode::from(code);
+            }
+            ExitCode::from(2)
+        }
+    }
+}
