@@ -161,17 +161,22 @@ pub fn is_pgid_alive(pgid: u32) -> bool {
     }
     #[cfg(unix)]
     {
-        let rc = unsafe { libc::kill(-(pgid as libc::pid_t), 0) };
-        if rc == 0 {
-            return !only_ended_processes(pgid);
-        }
-        io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+        // Asked again at the end: a member that has ended may be collected before the table is
+        // read, which then shows nobody.
+        group_reached(pgid) && !only_ended_processes(pgid) && group_reached(pgid)
     }
     #[cfg(not(unix))]
     {
-        let _ = pgid;
         false
     }
+}
+
+/// Whether the system still knows process group `pgid`, ended and uncollected members included.
+#[cfg(unix)]
+fn group_reached(pgid: u32) -> bool {
+    // SAFETY: signal 0 only asks; the caller has checked that `pgid` is a group's number.
+    let rc = unsafe { libc::kill(-(pgid as libc::pid_t), 0) };
+    rc == 0 || io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
 }
 
 /// Whether the process table shows members of group `pgid` and none of them runs. `false`
@@ -2417,6 +2422,30 @@ mod tests {
             "concurrent settle_refresh poisoned cache: {cached:?}"
         );
         assert_eq!(cached.left, Some(80.0));
+    }
+
+    #[test]
+    fn a_group_collected_while_we_ask_is_not_alive() {
+        use std::os::unix::process::CommandExt;
+        for round in 0..30u32 {
+            let mut child = std::process::Command::new("true")
+                .process_group(0)
+                .spawn()
+                .unwrap();
+            let pgid = child.id();
+            while read_proc_stat(pgid).is_ok_and(|stat| is_live_state(stat.state)) {
+                std::thread::yield_now();
+            }
+            // Ended, not collected; collected at another moment of the questions each time.
+            let collector = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_micros(u64::from(round) * 100));
+                child.wait().unwrap();
+            });
+            while !collector.is_finished() {
+                assert!(!is_pgid_alive(pgid), "round {round}");
+            }
+            collector.join().unwrap();
+        }
     }
 
     #[test]
