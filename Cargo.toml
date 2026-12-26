@@ -21,13 +21,13 @@ toml = "1.2.3"
 walkdir = "3.1.1"
 cai-b = { path = "b" }
 cai-e = { path = "e" }
-caih = { git = "https://git.corbet.ch/corbet-ai/caih.git", rev = "c8589ec43d50a01639e027380d19c6482a942422" }
+caih = { git = "https://git.corbet.ch/corbet-ai/caih.git", rev = "322686a444e89563199e4bf6d210bab18b16035c" }
 caii = { path = "i" }
 cai-m = { path = "m" }
 cai-o = { path = "o" }
 cai-s = { path = "s" }
 cai-u = { path = "u" }
-caif = { git = "https://forge.corbet.ch/corbet-ai/caif.git", rev = "f1d2608776aad20fcc63a3a935f133781c20d78e" }
+caif = { git = "https://forge.corbet.ch/corbet-ai/caif.git", rev = "941552ec7439fd3c04ec9fdf30979d353a479dfd" }
 caic = { git = "https://git.corbet.ch/corbet-ai/caic.git", rev = "6d990d968b324c636fff5a62e0018a166b0df64f" }
 sha2 = "0.11"
 rustix = { version = "1", features = ["fs"] }
