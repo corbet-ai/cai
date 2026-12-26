@@ -6,7 +6,7 @@ use std::io::Write;
 use std::path::Path;
 
 use anyhow::{Context, Result};
-use cai_h::ErrorInfo;
+use caih::ErrorInfo;
 use serde::{Deserialize, Serialize};
 
 /// One line of `u/runs.jsonl`. Keeps compatibility with existing `bucket`/`source`/`model` rows

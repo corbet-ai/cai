@@ -19,9 +19,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
-pub use cai_h::error::ErrorKind;
-use cai_h::error::{ErrorInfo, classify_exit};
-use cai_h::proc::{self, Outcome, Spec};
+pub use caih::error::ErrorKind;
+use caih::error::{ErrorInfo, classify_exit};
+use caih::proc::{self, Outcome, Spec};
 use serde::{Deserialize, Serialize};
 
 pub const SCHEMA_VERSION: u32 = 1;
@@ -1163,8 +1163,12 @@ mod tests {
         let read = parse_cache_file(&path).unwrap();
         let kind = |key: &str| read.entries[key].error.map(|e| e.kind);
         assert_eq!(kind("a"), Some(ErrorKind::Unsupported));
-        assert_eq!(kind("b"), Some(ErrorKind::Other));
-        assert_eq!(read.exhausted_offers["o"].reason, ErrorKind::Other);
+        assert!(
+            matches!(kind("b"), Some(ErrorKind::Other(name)) if name.as_str() == "some_later_kind")
+        );
+        assert!(
+            matches!(read.exhausted_offers["o"].reason, ErrorKind::Other(name) if name.as_str() == "another_later_kind")
+        );
     }
 
     use super::*;

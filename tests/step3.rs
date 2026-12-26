@@ -4,7 +4,7 @@
 //!    offer exhausted until reset or declared `retry_after_secs`, skipping it without spending an
 //!    attempt, and recovering after expiry.
 //! 3. Offer floors are enforced as data on `m` (matching) and `s` (admission under `state.lock`).
-//! 4. `h/cards/agy.toml` matches verified models without adding `gemini-pro-orchestrator` (Carbon).
+//! 4. the embedded `agy` card matches verified models, each orchestrator with its own launch.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -886,9 +886,9 @@ fn slot_ledger_enforces_offer_exhaustion_and_meter_floors_under_lock() {
 }
 
 #[test]
-fn agy_card_covers_verified_models_and_keeps_orchestrator_carbon_unmatched() {
+fn agy_card_covers_verified_models_and_tells_the_orchestrators_apart() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let cards = cai::h::load_cards(&root.join("h/cards")).unwrap();
+    let cards = cai::h::embedded_cards().unwrap();
     let agy = cards.iter().find(|c| c.harness == "agy").unwrap();
     let cat = Catalog::load(&root.join("v"), &root.join("a"), &root.join("p")).unwrap();
     let offers = cat.derive_offers();
@@ -917,9 +917,15 @@ fn agy_card_covers_verified_models_and_keeps_orchestrator_carbon_unmatched() {
             "missing launch for {model_id}"
         );
     }
-    let carbon_orch = offers
-        .iter()
-        .find(|o| o.account == "example-google" && o.model == "gemini-pro-orchestrator")
-        .unwrap();
-    assert!(cai::run::pick_launch(agy, carbon_orch).is_none());
+    for (model, launch) in [
+        ("gemini-pro-orchestrator", "agy-carbon-team"),
+        ("gemini-pro-orchestrator-neon", "agy-neon-team"),
+    ] {
+        let offer = offers
+            .iter()
+            .find(|o| o.account == "example-google" && o.model == model)
+            .unwrap();
+        let picked = cai::run::pick_launch(agy, offer).map(|l| l.id.as_str());
+        assert_eq!(picked, Some(launch));
+    }
 }

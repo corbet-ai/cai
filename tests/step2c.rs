@@ -198,6 +198,87 @@ headless_run = "unverified"
     )
 }
 
+fn remote_card_toml() -> &'static str {
+    r#"harness = "claude-remote"
+binary = "claude"
+launcher = "ssh"
+version = "Claude Code on the remote over ssh (same CLI)"
+headless = "ssh remote-host \"cd {workdir} && env -u CLAUDE_CONFIG_DIR timeout {timeout_s} claude -p --dangerously-skip-permissions --output-format json --model {model}\" (brief on stdin; never in argv)"
+model_flag = "--model"
+list_models = "none"
+permissions_flag = "--dangerously-skip-permissions"
+environment = ["CLAUDE_CONFIG_DIR"]
+login = "The CLI must already be signed in on that host; `cai` never holds its credentials."
+quota_reading = "none"
+notes = "Started over ssh with env -u CLAUDE_CONFIG_DIR so the default configuration of the remote is used. Binary is the launcher name `ssh`; the remote command runs `claude`. `remote-host` is a placeholder for your own host."
+review_only = false
+maker = "anthropic"
+
+env_unset = ["CLAUDE_CONFIG_DIR"]
+
+[[launches]]
+id = "claude-remote-ssh"
+maker = "anthropic"
+argv = ["ssh", "{host}", "cd {remote_workdir}/repo && env -u CLAUDE_CONFIG_DIR timeout {timeout_s} claude -p --dangerously-skip-permissions --output-format json --model {model}"]
+brief_via = "stdin"
+output = "claude-json"
+timeout_secs = 1800
+
+[launches.remote]
+host = "remote-host"
+remote_workdir = "/tmp/cai-review/{order_id}"
+prepare_argv = ["ssh", "{host}", "mkdir -p {remote_workdir}"]
+bundle_argv = ["git", "-C", "{workdir}", "bundle", "create", "{bundle_file}", "HEAD"]
+copy_argv = ["scp", "{bundle_file}", "{host}:{remote_workdir}/snapshot.bundle"]
+unpack_argv = ["ssh", "{host}", "git clone {remote_workdir}/snapshot.bundle {remote_workdir}/repo"]
+fetch_argv = ["scp", "{host}:{remote_workdir}/repo/verdict.json", "{workdir}/verdict.json"]
+cleanup_argv = ["ssh", "{host}", "rm -rf {remote_workdir}"]
+
+[usage]
+tokens = "usage.input_tokens / usage.output_tokens when the harness reports them"
+cost = "total_cost_usd when the harness reports it"
+
+[output]
+flag = "--output-format json"
+final_text = "unverified"
+input_tokens = "unverified"
+output_tokens = "unverified"
+cache_tokens = "unverified"
+cost = "unverified"
+duration = "unverified"
+error_kind = "unverified"
+
+[exit_codes]
+headless_run = "unverified"
+
+[origin]
+binary = "unverified"
+version = "unverified"
+headless = "unverified"
+model_flag = "unverified"
+list_models = "unverified"
+permissions_flag = "unverified"
+environment = "unverified"
+login = "unverified"
+quota_reading = "unverified"
+notes = "unverified"
+
+[origin.output]
+flag = "unverified"
+final_text = "unverified"
+input_tokens = "unverified"
+output_tokens = "unverified"
+cache_tokens = "unverified"
+cost = "unverified"
+duration = "unverified"
+error_kind = "unverified"
+
+[origin.exit_codes]
+headless_run = "unverified"
+
+"#
+}
+
 fn metered_single_offer_fixture(
     dir: &Path,
     harness_script: &str,
@@ -832,7 +913,7 @@ model = "m2"
 
 #[test]
 fn defect5_remote_transport_executes_shipped_claude_remote_card_with_stub_ssh_scp() {
-    // Runs the REAL `h/cards/claude-remote.toml` card with stub `ssh` and `scp`
+    // Runs the shipped `claude-remote` card (as a fixture copy) with stub `ssh` and `scp`
     // against a real local git repository and a simulated remote filesystem.
     // Proves:
     //  1. remote_workdir is created BEFORE `scp` copies the bundle (copy fails if parent missing).
@@ -845,6 +926,9 @@ fn defect5_remote_transport_executes_shipped_claude_remote_card_with_stub_ssh_sc
     fs::create_dir_all(&remote_root).unwrap();
     let bin = dir.path().join("bin");
     fs::create_dir_all(&bin).unwrap();
+    let cards = dir.path().join("h/cards");
+    fs::create_dir_all(&cards).unwrap();
+    fs::write(cards.join("claude-remote.toml"), remote_card_toml()).unwrap();
     let log = dir.path().join("transport.log");
 
     // Fake `claude` binary invoked by stub `ssh` inside remote repo:
@@ -932,7 +1016,7 @@ dd if="$s" of="$d" bs=65536 status=none
     git_ok(&["add", "hello.txt"]);
     git_ok(&["commit", "-q", "-m", "init", "--no-gpg-sign"]);
 
-    // Minimal catalog using ONLY `example-claude-second` with real `h/cards/claude-remote.toml`.
+    // Minimal catalog using ONLY `example-claude-second` with the shipped `claude-remote` card.
     let v = dir.path().join("v");
     let a = dir.path().join("a");
     let p = dir.path().join("p/kinds");
@@ -981,7 +1065,7 @@ model = "sonnet"
         .args(["--vendors", v.to_str().unwrap()])
         .args(["--accounts", a.to_str().unwrap()])
         .args(["--profiles", dir.path().join("p").to_str().unwrap()])
-        .args(["--harnesses-dir", root.join("h/cards").to_str().unwrap()])
+        .args(["--harnesses-dir", cards.to_str().unwrap()])
         .args(["--state-dir", state.to_str().unwrap()])
         .args([
             "run",
@@ -1044,7 +1128,7 @@ model = "sonnet"
         .args(["--vendors", v.to_str().unwrap()])
         .args(["--accounts", a.to_str().unwrap()])
         .args(["--profiles", dir.path().join("p").to_str().unwrap()])
-        .args(["--harnesses-dir", root.join("h/cards").to_str().unwrap()])
+        .args(["--harnesses-dir", cards.to_str().unwrap()])
         .args(["--state-dir", state.to_str().unwrap()])
         .args([
             "run",
@@ -1096,7 +1180,7 @@ model = "sonnet"
 #[test]
 fn defect4_e2e_not_maker_longcat_runs_modelscope_provider_never_longcat() {
     // End-to-end reproduction of Review-2 Defect 4:
-    // Using the real `v/modelscope.toml`, `v/longcat.toml`, two free accounts and `h/cards/claude-free.toml`, running with `--not-maker longcat`
+    // Using the real `v/modelscope.toml`, `v/longcat.toml`, two free accounts and the embedded `claude-free` card, running with `--not-maker longcat`
     // MUST invoke `claude-free --provider modelscope` and NEVER `--provider longcat`.
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let dir = tempfile::tempdir().unwrap();
@@ -1192,7 +1276,6 @@ model = "deepseek-ai/DeepSeek-V4.1-Flash-1017"
         .args(["--vendors", v.to_str().unwrap()])
         .args(["--accounts", a.to_str().unwrap()])
         .args(["--profiles", dir.path().join("p").to_str().unwrap()])
-        .args(["--harnesses-dir", root.join("h/cards").to_str().unwrap()])
         .args(["--state-dir", state.to_str().unwrap()])
         .args([
             "run",
@@ -1229,7 +1312,7 @@ model = "deepseek-ai/DeepSeek-V4.1-Flash-1017"
 
 #[test]
 fn defect1_sigterm_during_remote_staging_stops_promptly_cleans_up_and_journals() {
-    // Runs the REAL `h/cards/claude-remote.toml` card with stub `ssh`/`scp` where `scp`
+    // Runs the shipped `claude-remote` card (as a fixture copy) with stub `ssh`/`scp` where `scp`
     // records its PID and hangs during `copy_argv`. SIGTERM must interrupt staging promptly
     // (< 5s, not 300s), kill the scp process group, clean up local bundle and remote staging
     // dir, release the reservation, mark the pool unknown, and journal `killed_by_signal`.
@@ -1239,6 +1322,9 @@ fn defect1_sigterm_during_remote_staging_stops_promptly_cleans_up_and_journals()
     fs::create_dir_all(&remote_root).unwrap();
     let bin = dir.path().join("bin");
     fs::create_dir_all(&bin).unwrap();
+    let cards = dir.path().join("h/cards");
+    fs::create_dir_all(&cards).unwrap();
+    fs::write(cards.join("claude-remote.toml"), remote_card_toml()).unwrap();
     let scp_pid_file = dir.path().join("scp.pid");
 
     write_exe(
@@ -1344,7 +1430,7 @@ model = "sonnet"
         .args(["--vendors", v.to_str().unwrap()])
         .args(["--accounts", a.to_str().unwrap()])
         .args(["--profiles", dir.path().join("p").to_str().unwrap()])
-        .args(["--harnesses-dir", root.join("h/cards").to_str().unwrap()])
+        .args(["--harnesses-dir", cards.to_str().unwrap()])
         .args(["--state-dir", state.to_str().unwrap()])
         .args([
             "run",

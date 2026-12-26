@@ -1,7 +1,7 @@
 //! Plain-data mirrors of the offer, harness-output, and structured-error types `eval` needs.
 //!
 //! These types carry no behaviour beyond classification: the root crate converts its real
-//! `cai-m` offer and `cai-h` parsed output into these views before calling `eval`, so
+//! `cai-m` offer and `caih` parsed output into these views before calling `eval`, so
 //! `cai-b` itself depends on neither crate.
 
 use std::fmt;
@@ -43,7 +43,7 @@ pub enum BriefVia {
     FileArg,
 }
 
-/// How the harness prints what a headless run produced (mirrors `cai-h`'s harness `Output`).
+/// How the harness prints what a headless run produced (mirrors `caih`'s harness `Output`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum OutputFormat {

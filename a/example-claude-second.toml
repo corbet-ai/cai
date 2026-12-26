@@ -3,7 +3,7 @@ vendor = "anthropic"
 form = "subscription"
 zones = ["public", "private"]
 enabled_access = ["claude-remote-ssh"]
-notes = "Second example account on another host, started over ssh (see h/cards/claude-remote.toml)."
+notes = "Second example account on another host, started over ssh."
 
 [[pools]]
 id = "example-claude-second/session"

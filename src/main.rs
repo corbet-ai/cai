@@ -33,9 +33,9 @@ struct Cli {
     /// Path to a free-allowance catalog (default: the catalog embedded in `caif`).
     #[arg(long, global = true)]
     farm: Option<PathBuf>,
-    /// Directory of harness reference cards (`h/cards/`).
-    #[arg(long, global = true, default_value = "h/cards")]
-    harnesses_dir: PathBuf,
+    /// Directory of harness reference cards. Without it, the cards embedded in `caih` are used.
+    #[arg(long, global = true)]
+    harnesses_dir: Option<PathBuf>,
     /// State directory for slot reservations and observation cache (default: $XDG_STATE_HOME/cai).
     #[arg(long, global = true)]
     state_dir: Option<PathBuf>,
@@ -229,7 +229,7 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
-    /// List harness reference cards (`h/cards/`) with binary, model flag, and quota reading.
+    /// List harness reference cards (embedded in `caih` unless `--harnesses-dir` is given) with binary, model flag, and quota reading.
     /// With `--check`, report every card whose launcher cannot be found (local launcher
     /// config, then PATH) and exit non-zero when any is missing.
     Harnesses {
@@ -675,20 +675,9 @@ fn run_cli(cli: Cli) -> Result<ExitCode> {
         } => {
             let cat = Catalog::load(&cli.vendors, &cli.accounts, &cli.profiles)?;
             let ledger = Ledger::new(state_dir);
-            let harnesses = match cai::h::load_cards(&cli.harnesses_dir) {
-                Ok(cards) => cards,
-                // Development builds only: a released binary carries no path of the machine that built it.
-                #[cfg(debug_assertions)]
-                Err(e) if !cli.harnesses_dir.exists() => {
-                    let default_dir =
-                        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("h/cards");
-                    if default_dir.exists() {
-                        cai::h::load_cards(&default_dir)?
-                    } else {
-                        return Err(e);
-                    }
-                }
-                Err(e) => return Err(e),
+            let harnesses = match &cli.harnesses_dir {
+                Some(dir) => cai::h::load_cards(dir)?,
+                None => cai::h::embedded_cards()?,
             };
             let order_id =
                 order_id.unwrap_or_else(|| format!("o-{}-{}", s::now_secs(), std::process::id()));
@@ -944,7 +933,10 @@ fn run_cli(cli: Cli) -> Result<ExitCode> {
             );
         }
         Cmd::Harnesses { json, check } => {
-            let cards = cai::h::load_cards(&cli.harnesses_dir)?;
+            let cards = match &cli.harnesses_dir {
+                Some(dir) => cai::h::load_cards(dir)?,
+                None => cai::h::embedded_cards()?,
+            };
             if check {
                 let config_path = cli
                     .launcher_config

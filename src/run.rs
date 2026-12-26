@@ -23,10 +23,6 @@ use cai_b::gate::{self, GateRunner, RunCompletion, RunOutcome, RunSpec};
 use cai_b::model::{
     BriefVia as OfferBriefVia, OfferView, ParsedView, Zone as OfferZone, parse_output_format,
 };
-use cai_h::error::{ErrorInfo, ErrorKind, classify_outcome};
-use cai_h::harness;
-use cai_h::proc::{self, HarnessOutcome, Spec};
-use cai_h::{BriefViaCard, CardLaunch, HarnessCard};
 use cai_m::{
     BriefVia, Catalog, Decision, Offer, Order, OrderType, PriceLimit, Zone,
     expand_argv_model_and_file, match_order_excluding_access, match_target_offer, offer_key_of,
@@ -34,9 +30,13 @@ use cai_m::{
 use cai_o::{PoolObservation, PoolTarget};
 use cai_s::{HolderProcess, Ledger, Reservation, TakeManyOutcome, TakeOutcome, TakeRequest};
 use cai_u::{RunRecord, append};
+use caih::error::{ErrorInfo, ErrorKind, classify_outcome};
+use caih::harness;
+use caih::proc::{self, HarnessOutcome, Spec};
+use caih::{BriefViaCard, CardLaunch, HarnessCard};
 
 /// Root-side `GateRunner` for `cai-b` gates: converts the plain-data `RunSpec`/`RunOutcome`
-/// seam field-for-field to and from `cai_h::proc` and delegates execution to it, so `cai-b`
+/// seam field-for-field to and from `caih::proc` and delegates execution to it, so `cai-b`
 /// never names a process-runner type.
 struct ProcGateRunner;
 
@@ -51,7 +51,7 @@ fn proc_spec<'a>(spec: &'a RunSpec<'a>) -> Spec<'a> {
     }
 }
 
-fn run_outcome(out: cai_h::proc::Outcome) -> RunOutcome {
+fn run_outcome(out: caih::proc::Outcome) -> RunOutcome {
     RunOutcome {
         code: out.code,
         stdout: out.stdout.clone(),
@@ -61,12 +61,12 @@ fn run_outcome(out: cai_h::proc::Outcome) -> RunOutcome {
     }
 }
 
-fn harness_output(format: cai_b::model::OutputFormat) -> cai_h::harness::Output {
+fn harness_output(format: cai_b::model::OutputFormat) -> caih::harness::Output {
     match format {
-        cai_b::model::OutputFormat::Text => cai_h::harness::Output::Text,
-        cai_b::model::OutputFormat::ClaudeJson => cai_h::harness::Output::ClaudeJson,
-        cai_b::model::OutputFormat::AgyJson => cai_h::harness::Output::AgyJson,
-        cai_b::model::OutputFormat::OpencodeJson => cai_h::harness::Output::OpencodeJson,
+        cai_b::model::OutputFormat::Text => caih::harness::Output::Text,
+        cai_b::model::OutputFormat::ClaudeJson => caih::harness::Output::ClaudeJson,
+        cai_b::model::OutputFormat::AgyJson => caih::harness::Output::AgyJson,
+        cai_b::model::OutputFormat::OpencodeJson => caih::harness::Output::OpencodeJson,
     }
 }
 
@@ -94,7 +94,7 @@ fn error_kind_view(kind: ErrorKind) -> cai_b::model::ErrorKind {
         ErrorKind::ObserverProviderError => cai_b::model::ErrorKind::ObserverProviderError,
         ErrorKind::ObserverRefreshFailed => cai_b::model::ErrorKind::ObserverRefreshFailed,
         ErrorKind::Unsupported => cai_b::model::ErrorKind::Unsupported,
-        ErrorKind::Other => cai_b::model::ErrorKind::Other,
+        ErrorKind::Other(_) => cai_b::model::ErrorKind::Other,
     }
 }
 
@@ -164,7 +164,7 @@ pub struct RunOptions {
     pub max_age_secs: u64,
     /// Explicit order id; generated when empty.
     pub order_id: String,
-    /// Harness cards (`h/cards/`); `cai run` starts workers only from these.
+    /// Harness cards (embedded `caih` cards unless `--harnesses-dir` overrides); `cai run` starts workers only from these.
     pub harnesses: Vec<HarnessCard>,
     /// Poll budget for `wait` orders in seconds (0 = wait until the deadline/earliest reset).
     pub wait_max_secs: u64,
@@ -549,7 +549,7 @@ fn expand_launch_argv(
     workdir: &Path,
     timeout_s: u64,
     order_id: &str,
-    remote: Option<&cai_h::RemoteTransport>,
+    remote: Option<&caih::RemoteTransport>,
 ) -> Vec<String> {
     let remote_host = remote.map(|r| r.host.as_str());
     let remote_workdir = remote.map(|r| r.remote_workdir.replace("{order_id}", order_id));
@@ -577,7 +577,7 @@ fn expand_launch_argv(
 /// `{remote_workdir}` (with `{order_id}`), `{workdir}`, `{bundle_file}`.
 fn expand_remote_argv(
     template: &[String],
-    transport: &cai_h::RemoteTransport,
+    transport: &caih::RemoteTransport,
     workdir: &str,
     order_id: &str,
     bundle_file: &str,
@@ -600,7 +600,7 @@ fn run_transport_command(argv: &[String], cwd: &Path, timeout_secs: u64) -> bool
     if argv.is_empty() {
         return false;
     }
-    let spec = cai_h::proc::Spec {
+    let spec = caih::proc::Spec {
         argv,
         cwd: Some(cwd),
         timeout: Duration::from_secs(timeout_secs.max(1)),
@@ -608,7 +608,7 @@ fn run_transport_command(argv: &[String], cwd: &Path, timeout_secs: u64) -> bool
         env_unset: &[],
         stdin_file: None,
     };
-    match cai_h::proc::run(&spec) {
+    match caih::proc::run(&spec) {
         Ok(out) => out.success(),
         Err(_) => false,
     }
@@ -631,7 +631,7 @@ fn run_transport_command_guarded(
     if argv.is_empty() {
         return TransportOutcome::Ok;
     }
-    let spec = cai_h::proc::Spec {
+    let spec = caih::proc::Spec {
         argv,
         cwd: Some(cwd),
         timeout: Duration::from_secs(timeout_secs.max(1)),
@@ -639,7 +639,7 @@ fn run_transport_command_guarded(
         env_unset: &[],
         stdin_file: None,
     };
-    match cai_h::proc::run_guarded(&spec) {
+    match caih::proc::run_guarded(&spec) {
         Ok(HarnessOutcome::Interrupted { signal, .. }) => TransportOutcome::Interrupted(signal),
         Ok(HarnessOutcome::Completed(out)) => {
             let pending = proc::pending_signal();
@@ -663,7 +663,7 @@ fn run_transport_command_guarded(
 }
 
 fn cleanup_remote_staging(
-    transport: &cai_h::RemoteTransport,
+    transport: &caih::RemoteTransport,
     workdir: &Path,
     order_id: &str,
     bundle_file: Option<&Path>,
@@ -791,18 +791,18 @@ fn run_attempt<'a>(
     let harness_id = card
         .map(|c| c.harness.clone())
         .unwrap_or_else(|| offer.harness.clone());
-    let empty_outcome = cai_h::proc::Outcome {
+    let empty_outcome = caih::proc::Outcome {
         code: None,
         stdout: String::new(),
         stderr: String::new(),
         timed_out: false,
         seconds: 0.0,
     };
-    let empty_parsed = cai_h::Parsed::default();
+    let empty_parsed = caih::Parsed::default();
     let make_record = |pass: bool,
                        seconds: f64,
-                       outcome: &cai_h::proc::Outcome,
-                       parsed: &cai_h::Parsed,
+                       outcome: &caih::proc::Outcome,
+                       parsed: &caih::Parsed,
                        gate: Option<String>,
                        gate_exit: Option<i32>,
                        err: Option<ErrorInfo>|
@@ -838,7 +838,24 @@ fn run_attempt<'a>(
         }
     };
 
-    let remote_transport: Option<cai_h::RemoteTransport> = launch.and_then(|l| l.remote.clone());
+    // A confined launch (or one naming a sandbox profile) runs only inside the sandbox
+    // the card names. `cai` provides no sandbox, so refuse it here -- before the launcher
+    // is resolved and before any slot is taken -- journaled as `start_failed`, and the
+    // caller steps up to the next candidate.
+    if launch.is_some_and(|l| l.confinement.is_some() || l.sandbox_profile.is_some()) {
+        let rec = make_record(
+            false,
+            0.0,
+            &empty_outcome,
+            &empty_parsed,
+            None,
+            None,
+            Some(ErrorInfo::new(ErrorKind::StartFailed)),
+        );
+        return Ok(AttemptResult::StartFailed(Box::new(rec)));
+    }
+
+    let remote_transport: Option<caih::RemoteTransport> = launch.and_then(|l| l.remote.clone());
     let (mut argv, stdin_file, output_format) = if let Some(l) = launch {
         let expanded = expand_launch_argv(
             &l.argv,
@@ -851,7 +868,7 @@ fn run_attempt<'a>(
         );
         let stdin = match l.brief_via {
             BriefViaCard::Stdin => Some(brief_path),
-            _ => None,
+            BriefViaCard::FileArg => None,
         };
         (expanded, stdin, l.output.clone())
     } else if card.is_some() || opts.order.not_maker.is_some() {
@@ -890,8 +907,8 @@ fn run_attempt<'a>(
     // and run the resolved file; a missing launcher is a start failure, journaled before
     // any slot is taken, never counted as the offer's failed attempt.
     if let Some(card) = card {
-        let launcher_name = cai_h::card_launcher(card);
-        match cai_h::resolve_launcher(&launcher_name, &opts.launcher_dirs, None) {
+        let launcher_name = caih::card_launcher(card);
+        match caih::resolve_launcher(&launcher_name, &opts.launcher_dirs, None) {
             Some(resolved) => {
                 if let Some(first) = argv.first_mut() {
                     *first = resolved.to_string_lossy().into_owned();
@@ -1086,14 +1103,14 @@ fn run_attempt<'a>(
                     remote_created,
                 );
             }
-            let empty = cai_h::proc::Outcome {
+            let empty = caih::proc::Outcome {
                 code: None,
                 stdout: String::new(),
                 stderr: String::new(),
                 timed_out: false,
                 seconds: 0.0,
             };
-            let parsed = cai_h::Parsed::default();
+            let parsed = caih::Parsed::default();
             return Ok(AttemptResult::Ran(
                 Box::new(make_record(
                     false,
@@ -3303,14 +3320,9 @@ mod repro_step2b_tests {
 
     #[test]
     fn defect2_unmatched_offer_must_not_fall_back_to_first_launch() {
-        let cards = cai_h::load_cards(
-            Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("h/cards")
-                .as_path(),
-        )
-        .unwrap();
+        let cards = caih::embedded_cards().unwrap();
         let card = cards.iter().find(|c| c.harness == "agy").unwrap();
-        let offer = stub_offer("claude-sonnet-5-5-high", "anthropic");
+        let offer = stub_offer("claude-model-without-a-launch", "anthropic");
         let launch = pick_launch(card, &offer);
         assert!(
             launch.is_none(),
@@ -3323,12 +3335,7 @@ mod repro_step2b_tests {
     fn defect4_modelscope_free_never_routes_to_longcat_provider() {
         // Review-2 Defect 4: `example-free-b` (`maker = "deepseek"`, `access_id = "claude-free-modelscope"`)
         // must pick `claude-free-modelscope` (`--provider modelscope`), NEVER `claude-free-longcat`.
-        let cards = cai_h::load_cards(
-            Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("h/cards")
-                .as_path(),
-        )
-        .unwrap();
+        let cards = caih::embedded_cards().unwrap();
         let card = cards.iter().find(|c| c.harness == "claude-free").unwrap();
         let mut offer = stub_offer("deepseek-ai/DeepSeek-V4.1-Flash-1017", "deepseek");
         offer.account = "example-free-b".into();
@@ -3352,19 +3359,19 @@ mod repro_step2b_tests {
 
     #[test]
     fn ruling1_reviewer_order_never_falls_back_across_all_cards() {
-        // Lead Ruling 1 (data-driven across EVERY card in `h/cards/*.toml`, not one named card):
+        // Lead Ruling 1 (data-driven across EVERY embedded card, not one named card):
         // A reviewer order (`--not-maker`) NEVER falls back: an offer whose card declares no
         // maker, disagrees with the offer's maker, matches `--not-maker`, or has no launch for
-        // the matched model is unusable for it, for EVERY card in `h/cards`.
+        // the matched model is unusable for it, for EVERY embedded card.
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let cards = cai_h::load_cards(&root.join("h/cards")).unwrap();
+        let cards = caih::embedded_cards().unwrap();
         assert!(
             cards.len() >= 8,
-            "expected all repository cards in h/cards, got {}",
+            "expected all embedded cards, got {}",
             cards.len()
         );
 
-        // 1. Walk EVERY card and EVERY launch in `h/cards`:
+        // 1. Walk EVERY card and EVERY launch in the embedded cards:
         for card in &cards {
             // (a) Unmatched model + unmatched access_id with an unrelated maker MUST be refused
             // for every card under `--not-maker` (no fallback to launches.first() or wrong maker).
@@ -3511,11 +3518,17 @@ mod repro_step2b_tests {
 
         // 3. Exact model token check (no substring collision):
         let agy = cards.iter().find(|c| c.harness == "agy").unwrap();
-        let mut prefix_offer = stub_offer("gemini-pro-orchestrator", "google");
+        let mut prefix_offer = stub_offer("gemini-pro", "google");
         prefix_offer.harness = "agy".into();
         prefix_offer.access_id = "agy-cli".into();
         assert!(
             pick_launch(agy, &prefix_offer).is_none(),
+            "gemini-pro must not substring-match gemini-pro-orchestrator"
+        );
+        prefix_offer.model = "gemini-pro-orchestrator".into();
+        assert_eq!(
+            pick_launch(agy, &prefix_offer).map(|l| l.id.as_str()),
+            Some("agy-carbon-team"),
             "gemini-pro-orchestrator must not substring-match gemini-pro-orchestrator-neon"
         );
     }
@@ -3525,8 +3538,8 @@ mod repro_step2b_tests {
 mod remote_transport_tests {
     use super::*;
 
-    fn stub_transport() -> cai_h::RemoteTransport {
-        cai_h::RemoteTransport {
+    fn stub_transport() -> caih::RemoteTransport {
+        caih::RemoteTransport {
             host: "stub-host".into(),
             remote_workdir: "/tmp/cai-review/{order_id}".into(),
             prepare_argv: vec![

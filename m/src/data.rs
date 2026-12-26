@@ -99,7 +99,7 @@ pub enum BriefVia {
     FileArg,
 }
 
-/// Harness stdout format (stored as string to avoid a dependency cycle with `cai-h`).
+/// Harness stdout format (stored as string to avoid a dependency cycle with `caih`).
 fn default_output() -> String {
     "text".into()
 }
@@ -162,7 +162,7 @@ pub struct AccountFloor {
 #[serde(deny_unknown_fields)]
 pub struct Access {
     pub id: String,
-    /// Harness card id (`h/cards/<id>.toml`) that launches this access; defaults to the binary.
+    /// Harness card id that launches this access; defaults to the binary.
     #[serde(default)]
     pub harness: String,
     pub path: AccessPath,

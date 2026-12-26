@@ -1,6 +1,6 @@
 [workspace]
-members = [".", "b", "e", "h", "i", "m", "o", "s", "u"]
-default-members = [".", "b", "e", "h", "i", "m", "o", "s", "u"]
+members = [".", "b", "e", "i", "m", "o", "s", "u"]
+default-members = [".", "b", "e", "i", "m", "o", "s", "u"]
 # The seed cases hold small crates of their own; they are fixtures, not members.
 exclude = ["b/cases"]
 resolver = "3"
@@ -14,16 +14,14 @@ publish = false
 anyhow = "1.0.105"
 clap = { version = "4.6.10", features = ["derive"] }
 libc = "0.2.192"
-nix = { version = "0.32.0", default-features = false, features = ["signal"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 tempfile = "3.27.0"
 toml = "1.2.3"
-wait-timeout = "0.2.1"
 walkdir = "3.1.1"
 cai-b = { path = "b" }
 cai-e = { path = "e" }
-cai-h = { path = "h" }
+caih = { git = "https://git.corbet.ch/corbet-ai/caih.git", rev = "c8589ec43d50a01639e027380d19c6482a942422" }
 caii = { path = "i" }
 cai-m = { path = "m" }
 cai-o = { path = "o" }
@@ -46,7 +44,7 @@ serde_json.workspace = true
 toml.workspace = true
 cai-b.workspace = true
 cai-e.workspace = true
-cai-h.workspace = true
+caih.workspace = true
 caii.workspace = true
 cai-m.workspace = true
 cai-o.workspace = true

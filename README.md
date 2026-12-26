@@ -19,7 +19,7 @@ split out into its own repository:
 | `s/` | crate (`cai-s`) | Atomic file-locked slot reservation ledger (process-liveness holders, protected reserves, one-step settlement under shared `state.lock`) |
 | `i/` | crate (`caii`) | Model and price catalogue importer (`cai import`: `models.dev` + `litellm` snapshots to JSON lines) |
 | `m/` | crate (`cai-m`) | Strict `v`/`a`/`p` loader, offer derivation, order contract, and declared-order matching (no ranking logic) |
-| `h/` | crate (`cai-h`) | Harness cards (`h/cards/*.toml`: binary, argv launch, brief delivery, model choice, timeout, token/cost reading; never a key), safe subprocess execution, structured errors, strict JSON parsing |
+| `h` | crate (`caih`, external git dependency) | Harness cards (embedded in `caih`; binary, argv launch, brief delivery, model choice, timeout, token/cost reading; never a key), safe subprocess execution, structured errors, strict JSON parsing. `cai::h` is a re-export of `caih` |
 | `u/` | crate (`cai-u`) | Usage journal (`u/runs.jsonl`, one line per attempt) and reporting per kind/tier/offer with verdict join |
 | `e/` | crate (`cai-e`) | Verdict events (`u/events.jsonl`): `cai verdict <order> LAND\|FIX --by <reviewer>` |
 | `b/` | crate (`cai-b`) | Known-answer benchmark cases (`b/cases/`), mechanical gates, eval runner, `b/results.jsonl` |

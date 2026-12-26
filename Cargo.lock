@@ -71,12 +71,12 @@ dependencies = [
  "anyhow",
  "cai-b",
  "cai-e",
- "cai-h",
  "cai-m",
  "cai-o",
  "cai-s",
  "cai-u",
  "caif",
+ "caih",
  "caii",
  "clap",
  "serde",
@@ -108,20 +108,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "cai-h"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "libc",
- "nix",
- "serde",
- "serde_json",
- "tempfile",
- "toml",
- "wait-timeout",
-]
-
-[[package]]
 name = "cai-m"
 version = "0.1.0"
 dependencies = [
@@ -139,7 +125,7 @@ name = "cai-o"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "cai-h",
+ "caih",
  "serde",
  "serde_json",
  "tempfile",
@@ -163,7 +149,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "cai-e",
- "cai-h",
+ "caih",
  "libc",
  "serde",
  "serde_json",
@@ -178,6 +164,21 @@ dependencies = [
  "anyhow",
  "clap",
  "serde",
+ "serde_json",
+ "toml",
+]
+
+[[package]]
+name = "caih"
+version = "0.1.0"
+source = "git+https://git.corbet.ch/corbet-ai/caih.git?rev=c8589ec43d50a01639e027380d19c6482a942422#c8589ec43d50a01639e027380d19c6482a942422"
+dependencies = [
+ "anyhow",
+ "cfrgl",
+ "libc",
+ "nix",
+ "serde",
+ "serde_ignored",
  "serde_json",
  "toml",
 ]
@@ -211,6 +212,14 @@ name = "cfg_aliases"
 version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f079e83a288787bcd14a6aea84cee5c87a67c5a3e660c30f557a3d24761b3527"
+
+[[package]]
+name = "cfrgl"
+version = "0.5.5"
+source = "git+https://git.corbet.ch/corbet-forge/cidl.git?rev=aae407c850c359b06bdcced5457e442c8a6a5aaa#aae407c850c359b06bdcced5457e442c8a6a5aaa"
+dependencies = [
+ "serde_json",
+]
 
 [[package]]
 name = "clap"
@@ -450,6 +459,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "serde_ignored"
+version = "0.1.14"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "115dffd5f3853e06e746965a20dcbae6ee747ae30b543d91b0e089668bb07798"
+dependencies = [
+ "serde",
+ "serde_core",
+]
+
+[[package]]
 name = "serde_json"
 version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -557,15 +576,6 @@ name = "utf8parse"
 version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "06abde3611657adf66d383f00b093d7faecc7fa57071cce2578660c9f1010821"
-
-[[package]]
-name = "wait-timeout"
-version = "0.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "09ac3b126d3914f9849036f826e054cbabdc8519970b8998ddaf3b5bd3c65f11"
-dependencies = [
- "libc",
-]
 
 [[package]]
 name = "walkdir"

@@ -1,13 +1,11 @@
 use std::collections::HashSet;
-use std::path::Path;
 use std::process::Command;
 
-use cai::h::{HarnessCard, load_cards};
+use cai::h::{HarnessCard, embedded_cards, load_cards};
 
 #[test]
 fn repo_harness_cards_parse_and_have_unique_ids() {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("h/cards");
-    let cards = load_cards(&dir).expect("h/cards must parse and validate");
+    let cards = embedded_cards().expect("embedded cards must parse and validate");
     assert_eq!(cards.len(), 8, "expected 8 harness cards");
 
     let ids: HashSet<&str> = cards.iter().map(|c| c.harness.as_str()).collect();
@@ -18,7 +16,7 @@ fn repo_harness_cards_parse_and_have_unique_ids() {
         "claude-fla",
         "claude-free",
         "claude-go",
-        "claude-remote",
+        "claude-notebook",
         "codex",
         "opencode",
     ] {
@@ -36,12 +34,9 @@ fn repo_harness_cards_parse_and_have_unique_ids() {
 
 #[test]
 fn cai_harnesses_lists_binary_model_flag_and_quota_reading() {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("h/cards");
-    let cards = load_cards(&dir).unwrap();
+    let cards = embedded_cards().unwrap();
 
     let out = Command::new(env!("CARGO_BIN_EXE_cai"))
-        .arg("--harnesses-dir")
-        .arg(&dir)
         .args(["harnesses"])
         .output()
         .expect("run cai harnesses");
@@ -68,8 +63,6 @@ fn cai_harnesses_lists_binary_model_flag_and_quota_reading() {
     }
 
     let out_json = Command::new(env!("CARGO_BIN_EXE_cai"))
-        .arg("--harnesses-dir")
-        .arg(&dir)
         .args(["harnesses", "--json"])
         .output()
         .expect("run cai harnesses --json");
