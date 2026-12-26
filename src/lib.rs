@@ -10,5 +10,6 @@ pub use caif;
 pub use caih as h;
 pub use caii as i;
 
+pub mod job;
 pub mod run;
 pub mod table;

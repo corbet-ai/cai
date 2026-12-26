@@ -113,6 +113,18 @@ enum Cmd {
     },
     /// Evaluate the root order contract (dry-run shows matching offers and planned slot).
     Order(OrderArgs),
+    /// Take one job-request file, run it (through --cage), write one result file.
+    Job {
+        #[arg(long)]
+        request: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+        /// Program every harness is started through: `PROGRAM <working directory> <harness> <arguments>`.
+        #[arg(long)]
+        cage: PathBuf,
+        #[arg(long, default_value = "u/runs.jsonl", alias = "journal")]
+        runs: PathBuf,
+    },
     /// Match an order, take a slot, run headless with brief via stdin/file, gate, refresh, step up once.
     Run {
         #[arg(long)]
@@ -562,6 +574,41 @@ fn run_cli(cli: Cli) -> Result<ExitCode> {
                 }
             }
         }
+        Cmd::Job {
+            request,
+            out,
+            cage,
+            runs,
+        } => {
+            let cat = Catalog::load(&cli.vendors, &cli.accounts, &cli.profiles)?;
+            let ledger = Ledger::new(state_dir);
+            let harnesses = match &cli.harnesses_dir {
+                Some(dir) => cai::h::load_cards(dir)?,
+                None => cai::h::embedded_cards()?,
+            };
+            let launcher_config = cli
+                .launcher_config
+                .clone()
+                .or_else(cai::h::default_launcher_config);
+            let launcher_dirs = match &launcher_config {
+                Some(path) => cai::h::load_launcher_dirs(path)?,
+                None => std::collections::BTreeMap::new(),
+            };
+            let order_id = format!("o-{}-{}", s::now_secs(), std::process::id());
+            let args = cai::job::JobArgs {
+                request,
+                out,
+                cage,
+                runs,
+                catalog: cat,
+                ledger,
+                harnesses,
+                launcher_dirs,
+                repo_root: repo_root.map(PathBuf::from),
+                order_id,
+            };
+            return cai::job::run(args);
+        }
         Cmd::Order(args) => {
             if !args.dry_run {
                 bail!("pass --dry-run to inspect matches, or use `cai run` to execute");
@@ -717,6 +764,8 @@ fn run_cli(cli: Cli) -> Result<ExitCode> {
                 runs_path: runs,
                 quota_timeout,
                 max_age_secs: max_age,
+                cage: None,
+                answer_gate: false,
             };
             let records = run::execute(&cat, &ledger, &opts, repo_root)?;
             println!("order {order_id}");

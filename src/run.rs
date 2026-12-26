@@ -170,6 +170,14 @@ pub struct RunOptions {
     pub wait_max_secs: u64,
     /// Launcher NAME -> directory (local config); launchers are found here, then on PATH.
     pub launcher_dirs: std::collections::BTreeMap<String, PathBuf>,
+    /// Cage program for `cai job`: every harness start is
+    /// `PROGRAM <absolute work dir> <harness argv...>` with the working
+    /// directory set to that work dir. `None` for `cai run` (unchanged).
+    pub cage: Option<PathBuf>,
+    /// Job gate: the answer (parsed response text) is the gate. When set, the
+    /// shell gate command is not run; a non-empty trimmed answer passes.
+    /// The passing answer text is kept for the caller (see [`AttemptOutcome`]).
+    pub answer_gate: bool,
 }
 
 /// Outcome of a declared-pool `cai slot take` operation.
@@ -265,6 +273,19 @@ impl fmt::Display for InterruptedError {
 }
 
 impl std::error::Error for InterruptedError {}
+
+/// Returned when an order ends before any harness started: no eligible offer, or the time an
+/// order may wait ran out.
+#[derive(Debug, Clone)]
+pub struct NoOffer(pub String);
+
+impl fmt::Display for NoOffer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NoOffer {}
 
 /// Single entry point in the workspace for starting a model harness. Requires an admitted
 /// `SlotGuard` whose reservations record the harness's process group and will be settled under
@@ -530,8 +551,23 @@ struct AttemptCtx<'a> {
     catalog: &'a Catalog,
 }
 
+/// What a finished attempt reported beyond its journal record.
+#[derive(Debug, Default)]
+struct AttemptExtra {
+    answer: Option<String>,
+    session_id: Option<String>,
+    reported_model: Option<String>,
+    retry_after_secs: Option<u64>,
+    reset_at_epoch: Option<u64>,
+}
+
 enum AttemptResult<'a> {
-    Ran(Box<RunRecord>, SlotGuard<'a>, Option<(u64, ErrorKind)>),
+    Ran(
+        Box<RunRecord>,
+        SlotGuard<'a>,
+        Option<(u64, ErrorKind)>,
+        Option<AttemptExtra>,
+    ),
     Interrupted(Box<RunRecord>, SlotGuard<'a>, i32),
     SlotRefused,
     /// Launcher cannot be found (or no card launch matches this offer): journaled as
@@ -838,11 +874,52 @@ fn run_attempt<'a>(
         }
     };
 
+    // Second money check, right before the harness starts: with `NothingExtra`
+    // a job may use only a `Free` or `Subscription` offer. Matching already
+    // filters by form; re-check here so a candidate that reached the launch
+    // with any other form (e.g. `Credits`, which `IncludedOnly` lets through)
+    // is refused as `start_failed`.
+    if matches!(opts.order.price_limit, PriceLimit::NothingExtra)
+        && !matches!(
+            offer.form,
+            cai_m::BillingForm::Free | cai_m::BillingForm::Subscription
+        )
+    {
+        let rec = make_record(
+            false,
+            0.0,
+            &empty_outcome,
+            &empty_parsed,
+            None,
+            None,
+            Some(ErrorInfo::new(ErrorKind::StartFailed)),
+        );
+        return Ok(AttemptResult::StartFailed(Box::new(rec)));
+    }
+
     // A confined launch (or one naming a sandbox profile) runs only inside the sandbox
     // the card names. `cai` provides no sandbox, so refuse it here -- before the launcher
     // is resolved and before any slot is taken -- journaled as `start_failed`, and the
-    // caller steps up to the next candidate.
-    if launch.is_some_and(|l| l.confinement.is_some() || l.sandbox_profile.is_some()) {
+    // caller steps up to the next candidate. With a cage set, the cage is what the
+    // launch asks for, so it may be started (inside the cage).
+    if opts.cage.is_none()
+        && launch.is_some_and(|l| l.confinement.is_some() || l.sandbox_profile.is_some())
+    {
+        let rec = make_record(
+            false,
+            0.0,
+            &empty_outcome,
+            &empty_parsed,
+            None,
+            None,
+            Some(ErrorInfo::new(ErrorKind::StartFailed)),
+        );
+        return Ok(AttemptResult::StartFailed(Box::new(rec)));
+    }
+
+    // A launch with `remote` is never used by a job: refuse it as start_failed
+    // before anything is taken or started.
+    if opts.cage.is_some() && launch.is_some_and(|l| l.remote.is_some()) {
         let rec = make_record(
             false,
             0.0,
@@ -927,6 +1004,16 @@ fn run_attempt<'a>(
                 return Ok(AttemptResult::StartFailed(Box::new(rec)));
             }
         }
+    }
+
+    // Cage (jobs only): `PROGRAM <absolute work dir> <harness argv...>`.
+    // The working directory of the start is the work dir itself (opts.dir).
+    if let Some(cage) = &opts.cage {
+        let mut caged: Vec<String> = Vec::with_capacity(argv.len() + 2);
+        caged.push(cage.to_string_lossy().into_owned());
+        caged.push(opts.dir.to_string_lossy().into_owned());
+        caged.extend(argv);
+        argv = caged;
     }
 
     // Environment from the card: named extras copied from the parent, named unset removed.
@@ -1123,6 +1210,7 @@ fn run_attempt<'a>(
                 )),
                 guard,
                 None,
+                None,
             ));
         }
     };
@@ -1236,6 +1324,48 @@ fn run_attempt<'a>(
             )),
             guard,
             exhausted,
+            Some(AttemptExtra {
+                answer: None,
+                session_id: parsed.session_id.clone(),
+                reported_model: parsed.model.clone(),
+                retry_after_secs: parsed.retry_after_secs.or(err.retry_after_secs),
+                reset_at_epoch: parsed.reset_at_epoch,
+            }),
+        ));
+    }
+
+    // Job gate: no shell gate; the answer text itself is the gate.
+    if opts.answer_gate {
+        let pass = !parsed.response.trim().is_empty();
+        let answer = if pass {
+            Some(parsed.response.clone())
+        } else {
+            None
+        };
+        let err = if pass {
+            None
+        } else {
+            Some(ErrorInfo::new(ErrorKind::HarnessError))
+        };
+        return Ok(AttemptResult::Ran(
+            Box::new(make_record(
+                pass,
+                seconds,
+                &out,
+                &parsed,
+                Some(if pass { "pass".into() } else { "fail".into() }),
+                None,
+                err,
+            )),
+            guard,
+            None,
+            Some(AttemptExtra {
+                answer,
+                session_id: parsed.session_id.clone(),
+                reported_model: parsed.model.clone(),
+                retry_after_secs: parsed.retry_after_secs,
+                reset_at_epoch: parsed.reset_at_epoch,
+            }),
         ));
     }
 
@@ -1282,6 +1412,13 @@ fn run_attempt<'a>(
                 )),
                 guard,
                 None,
+                Some(AttemptExtra {
+                    answer: None,
+                    session_id: parsed.session_id.clone(),
+                    reported_model: parsed.model.clone(),
+                    retry_after_secs: parsed.retry_after_secs,
+                    reset_at_epoch: parsed.reset_at_epoch,
+                }),
             ))
         }
         Err(_) => Ok(AttemptResult::Ran(
@@ -1295,6 +1432,7 @@ fn run_attempt<'a>(
                 Some(ErrorInfo::new(ErrorKind::GateStartFailed)),
             )),
             guard,
+            None,
             None,
         )),
     }
@@ -1319,11 +1457,26 @@ fn generate_order_id() -> String {
     )
 }
 
+/// One attempt's outcome for job callers: the journal record plus, where they
+/// can be told apart, what the harness reported (session id, model it named,
+/// retry delay / reset hint) and, for a passing attempt under the answer gate,
+/// the answer text. The text is never journaled.
+#[derive(Debug)]
+pub struct AttemptOutcome {
+    pub record: RunRecord,
+    pub answer: Option<String>,
+    pub session_id: Option<String>,
+    pub reported_model: Option<String>,
+    pub retry_after_secs: Option<u64>,
+    pub reset_at_epoch: Option<u64>,
+}
+
 fn execute_with_backend<B: RunBackend>(
     catalog: &Catalog,
     ledger: &Ledger,
     opts: &RunOptions,
     backend: &mut B,
+    mut outcomes: Option<&mut Vec<AttemptOutcome>>,
 ) -> Result<Vec<RunRecord>> {
     let mut opts_owned;
     let opts: &RunOptions = if opts.order_id.is_empty() {
@@ -1335,7 +1488,14 @@ fn execute_with_backend<B: RunBackend>(
     };
     let brief_text = std::fs::read_to_string(&opts.brief_path)
         .with_context(|| format!("cannot read brief {}", opts.brief_path.display()))?;
-    let (_brief_dir, safe_brief_path) = write_brief_file(&brief_text)?;
+    // A cage shows its harness the working directory and no temporary file of ours: there the
+    // brief stays where the caller put it, below `dir`.
+    let (_brief_dir, safe_brief_path) = if opts.cage.is_some() {
+        (None, opts.brief_path.clone())
+    } else {
+        let (dir, path) = write_brief_file(&brief_text)?;
+        (Some(dir), path)
+    };
 
     let mut obs = backend.initial_obs()?;
     let ctx = AttemptCtx {
@@ -1369,7 +1529,7 @@ fn execute_with_backend<B: RunBackend>(
             SelectedDecision::Run(offer, tier) => {
                 attempt = attempt.saturating_add(1);
                 match run_attempt(&offer, &tier, attempt, &ctx)? {
-                    AttemptResult::Ran(rec, guard, exhausted) => {
+                    AttemptResult::Ran(rec, guard, exhausted, extra) => {
                         let passed = rec.pass;
                         let append_res = append(&opts.runs_path, &rec);
                         let settle_res = backend.settle(guard);
@@ -1398,6 +1558,18 @@ fn execute_with_backend<B: RunBackend>(
                                 }
                                 return Err(settle_err);
                             }
+                        }
+                        let extra = extra.unwrap_or_default();
+                        // At once, so that the caller has them also when the order ends in an error.
+                        if let Some(list) = outcomes.as_deref_mut() {
+                            list.push(AttemptOutcome {
+                                record: (*rec).clone(),
+                                answer: extra.answer,
+                                session_id: extra.session_id,
+                                reported_model: extra.reported_model,
+                                retry_after_secs: extra.retry_after_secs,
+                                reset_at_epoch: extra.reset_at_epoch,
+                            });
                         }
                         records.push(*rec);
                         if passed {
@@ -1451,10 +1623,14 @@ fn execute_with_backend<B: RunBackend>(
                             if let Some(end) = end
                                 && now >= end
                             {
-                                bail!(
+                                let said = format!(
                                     "wait order lost the lane race on tier {tier} and the wait budget expired (waited {}s)",
                                     now - wait_started
                                 );
+                                if records.is_empty() {
+                                    return Err(NoOffer(said).into());
+                                }
+                                bail!(said);
                             }
                             let sleep_s = match end {
                                 Some(end) => (end - now).clamp(1, 5),
@@ -1499,11 +1675,15 @@ fn execute_with_backend<B: RunBackend>(
                 if let Some(end) = end
                     && now >= end
                 {
-                    bail!(
+                    let said = format!(
                         "order decision is wait on tier {tier}: {reason} (earliest_reset_at={}, waited {}s)",
                         earliest_reset_at.as_deref().unwrap_or("unknown"),
                         now - wait_started
                     );
+                    if records.is_empty() {
+                        return Err(NoOffer(said).into());
+                    }
+                    bail!(said);
                 }
                 let sleep_s = match end {
                     Some(end) => (end - now).clamp(1, 5),
@@ -1514,7 +1694,11 @@ fn execute_with_backend<B: RunBackend>(
             }
             SelectedDecision::NoEligible { reason } => {
                 if records.is_empty() {
-                    bail!("no eligible offer for kind {}: {reason}", opts.order.kind);
+                    return Err(NoOffer(format!(
+                        "no eligible offer for kind {}: {reason}",
+                        opts.order.kind
+                    ))
+                    .into());
                 }
                 return Ok(records);
             }
@@ -1539,7 +1723,7 @@ where
         initial: Some(initial_obs),
         refresh: refresh_obs,
     };
-    execute_with_backend(catalog, ledger, opts, &mut backend)
+    execute_with_backend(catalog, ledger, opts, &mut backend, None)
 }
 
 /// Live execution using shared `state.lock` observation, admission, and one-step settlement.
@@ -1556,7 +1740,26 @@ pub fn execute(
         quota_timeout: opts.quota_timeout,
         repo_root,
     };
-    execute_with_backend(catalog, ledger, opts, &mut backend)
+    execute_with_backend(catalog, ledger, opts, &mut backend, None)
+}
+
+/// Live execution collecting per-attempt outcomes (answer text for a passing
+/// job attempt, session/model/retry hints) alongside the journal records.
+pub fn execute_with_outcomes(
+    catalog: &Catalog,
+    ledger: &Ledger,
+    opts: &RunOptions,
+    repo_root: Option<&Path>,
+    outcomes: &mut Vec<AttemptOutcome>,
+) -> Result<Vec<RunRecord>> {
+    let mut backend = LiveBackend {
+        ledger,
+        targets: catalog.pool_targets(),
+        max_age_secs: opts.max_age_secs,
+        quota_timeout: opts.quota_timeout,
+        repo_root,
+    };
+    execute_with_backend(catalog, ledger, opts, &mut backend, Some(outcomes))
 }
 
 /// Settings for `cai eval` using the same admission, reservation, and settlement path as `cai run`.
@@ -1941,6 +2144,8 @@ model = "m3"
             harnesses: Vec::new(),
             wait_max_secs: 3,
             launcher_dirs: std::collections::BTreeMap::new(),
+            cage: None,
+            answer_gate: false,
         }
     }
 
