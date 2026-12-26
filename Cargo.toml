@@ -29,7 +29,7 @@ cai-s = { path = "s" }
 cai-u = { path = "u" }
 caif = { git = "https://forge.corbet.ch/corbet-ai/caif.git", rev = "f1d2608776aad20fcc63a3a935f133781c20d78e" }
 caic = { git = "https://git.corbet.ch/corbet-ai/caic.git", rev = "6d990d968b324c636fff5a62e0018a166b0df64f" }
-sha2 = "0.10"
+sha2 = "0.11"
 rustix = { version = "1", features = ["fs"] }
 
 [package]
