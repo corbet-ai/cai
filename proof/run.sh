@@ -399,6 +399,7 @@ harness = "mock-ok-h"
 path = "h"
 tools = true
 output = "claude-json"
+timeout_secs = 1800
 argv = ["mock-ok", "--model", "{model}"]
 brief_via = "stdin"
 [[access]]
@@ -407,6 +408,7 @@ harness = "mock-noop-h"
 path = "h"
 tools = true
 output = "claude-json"
+timeout_secs = 1800
 argv = ["mock-noop", "--model", "{model}"]
 brief_via = "stdin"
 [[access]]
@@ -415,6 +417,7 @@ harness = "mock-429-h"
 path = "h"
 tools = true
 output = "claude-json"
+timeout_secs = 1800
 argv = ["mock-obj429", "--model", "{model}"]
 brief_via = "stdin"
 [[access]]
@@ -442,6 +445,7 @@ harness = "mock-ok-h"
 path = "h"
 tools = true
 output = "claude-json"
+timeout_secs = 1800
 argv = ["mock-ok", "--model", "{model}"]
 brief_via = "stdin"
 [[models]]
@@ -798,7 +802,7 @@ print("price-limit free-only (unmetered): ok")
 
 echo "== offline cai run check (429 structured error + no free text + step-up + pinned gate) =="
 printf "SECRET_BRIEF_TOKEN_ABC: Fix src/lib.rs so cargo test passes.\n" >"$TMP/brief.txt"
-cp -r "$ROOT/b/cases/rote-fix-duration/crate" "$TMP/w1"
+cp -r "$ROOT/cases/rote-fix-duration/crate" "$TMP/w1"
 GATE="printf '%s\n' '7525744b8b25c67c71f3a437c70003e658a97f89d6bcbd87133c01718f6615ef  Cargo.toml' '05dd763187f73d821b9af473c8d53ba1976afc34abb5891e3f596c7d40cbe978  tests/duration.rs' | sha256sum -c --status && cargo test --offline --test duration --quiet"
 RUNS="$TMP/runs.jsonl"
 RUN_OUT="$(CAI_PATH="$TMP/bin" "$CAI" --vendors "$TMP/v" --accounts "$TMP/a" --profiles "$TMP/p" --harnesses-dir "$TMP/h/cards" --state-dir "$TMP/state" \

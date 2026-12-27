@@ -13,8 +13,8 @@ use std::process::ExitCode;
 
 use anyhow::{Context, Result, bail};
 use cai_m::{Catalog, Order, OrderType, PriceLimit, Zone};
-use cai_s::Ledger;
 use caih::error::ErrorKind;
+use cais::Ledger;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -109,9 +109,9 @@ fn retry_after(
     now: u64,
 ) -> Option<String> {
     if let Some(ep) = reset_at_epoch {
-        return Some(cai_o::time::format_rfc3339(ep));
+        return Some(caio::time::format_rfc3339(ep));
     }
-    retry_after_secs.map(|s| cai_o::time::format_rfc3339(now.saturating_add(s)))
+    retry_after_secs.map(|s| caio::time::format_rfc3339(now.saturating_add(s)))
 }
 
 fn write_result(out_dir: &Path, result: &Value) -> Result<()> {
@@ -483,7 +483,7 @@ pub fn run(args: JobArgs) -> Result<ExitCode> {
         .as_ref()
         .is_err_and(|e| e.is::<crate::run::InterruptedError>());
 
-    let now = cai_s::now_secs();
+    let now = cais::now_secs();
     // The last attempt that ran; one that could not start is in the journal only.
     let last = outcomes.last();
     let Some(outcome) = last else {

@@ -113,6 +113,7 @@ title = "V"
 id = "a1"
 path = "h"
 output = "claude-json"
+timeout_secs = 1800
 argv = {harness_argv_toml}
 brief_via = "stdin"
 [[models]]

@@ -17,23 +17,23 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
-use cai_b::case::Case;
-use cai_b::eval::{self, Record as EvalRecord, write_brief_file};
-use cai_b::gate::{self, GateRunner, RunCompletion, RunOutcome, RunSpec};
-use cai_b::model::{
-    BriefVia as OfferBriefVia, OfferView, ParsedView, Zone as OfferZone, parse_output_format,
-};
 use cai_m::{
     BriefVia, Catalog, Decision, Offer, Order, OrderType, PriceLimit, Zone,
     expand_argv_model_and_file, match_order_excluding_access, match_target_offer, offer_key_of,
 };
-use cai_o::{PoolObservation, PoolTarget};
-use cai_s::{HolderProcess, Ledger, Reservation, TakeManyOutcome, TakeOutcome, TakeRequest};
-use cai_u::{RunRecord, append};
+use caib::case::Case;
+use caib::eval::{self, Record as EvalRecord, write_brief_file};
+use caib::gate::{self, GateRunner, RunCompletion, RunOutcome, RunSpec};
+use caib::model::{
+    BriefVia as OfferBriefVia, OfferView, ParsedView, Zone as OfferZone, parse_output_format,
+};
 use caih::error::{ErrorInfo, ErrorKind, classify_outcome};
 use caih::harness;
 use caih::proc::{self, HarnessOutcome, Spec};
 use caih::{BriefViaCard, CardLaunch, HarnessCard};
+use caio::{PoolObservation, PoolTarget};
+use cais::{HolderProcess, Ledger, Reservation, TakeManyOutcome, TakeOutcome, TakeRequest};
+use caiu::{RunRecord, append};
 
 /// Root-side `GateRunner` for `cai-b` gates: converts the plain-data `RunSpec`/`RunOutcome`
 /// seam field-for-field to and from `caih::proc` and delegates execution to it, so `cai-b`
@@ -51,58 +51,12 @@ fn proc_spec<'a>(spec: &'a RunSpec<'a>) -> Spec<'a> {
     }
 }
 
-fn run_outcome(out: caih::proc::Outcome) -> RunOutcome {
-    RunOutcome {
-        code: out.code,
-        stdout: out.stdout.clone(),
-        stderr: out.stderr.clone(),
-        timed_out: out.timed_out,
-        seconds: out.seconds,
-    }
-}
-
-fn harness_output(format: cai_b::model::OutputFormat) -> caih::harness::Output {
+fn harness_output(format: caib::model::OutputFormat) -> caih::harness::Output {
     match format {
-        cai_b::model::OutputFormat::Text => caih::harness::Output::Text,
-        cai_b::model::OutputFormat::ClaudeJson => caih::harness::Output::ClaudeJson,
-        cai_b::model::OutputFormat::AgyJson => caih::harness::Output::AgyJson,
-        cai_b::model::OutputFormat::OpencodeJson => caih::harness::Output::OpencodeJson,
-    }
-}
-
-fn error_kind_view(kind: ErrorKind) -> cai_b::model::ErrorKind {
-    match kind {
-        ErrorKind::StartFailed => cai_b::model::ErrorKind::StartFailed,
-        ErrorKind::TimedOut => cai_b::model::ErrorKind::TimedOut,
-        ErrorKind::NonZeroExit => cai_b::model::ErrorKind::NonZeroExit,
-        ErrorKind::KilledBySignal => cai_b::model::ErrorKind::KilledBySignal,
-        ErrorKind::RateLimit => cai_b::model::ErrorKind::RateLimit,
-        ErrorKind::PaymentRequired => cai_b::model::ErrorKind::PaymentRequired,
-        ErrorKind::QuotaExceeded => cai_b::model::ErrorKind::QuotaExceeded,
-        ErrorKind::AuthError => cai_b::model::ErrorKind::AuthError,
-        ErrorKind::NetworkError => cai_b::model::ErrorKind::NetworkError,
-        ErrorKind::HarnessError => cai_b::model::ErrorKind::HarnessError,
-        ErrorKind::Unparsable => cai_b::model::ErrorKind::Unparsable,
-        ErrorKind::GateFailed => cai_b::model::ErrorKind::GateFailed,
-        ErrorKind::GateTimedOut => cai_b::model::ErrorKind::GateTimedOut,
-        ErrorKind::GateStartFailed => cai_b::model::ErrorKind::GateStartFailed,
-        ErrorKind::ObserverMissingBinary => cai_b::model::ErrorKind::ObserverMissingBinary,
-        ErrorKind::ObserverMisconfigured => cai_b::model::ErrorKind::ObserverMisconfigured,
-        ErrorKind::ObserverTaskFailed => cai_b::model::ErrorKind::ObserverTaskFailed,
-        ErrorKind::ObserverProviderMissing => cai_b::model::ErrorKind::ObserverProviderMissing,
-        ErrorKind::ObserverGroupMissing => cai_b::model::ErrorKind::ObserverGroupMissing,
-        ErrorKind::ObserverProviderError => cai_b::model::ErrorKind::ObserverProviderError,
-        ErrorKind::ObserverRefreshFailed => cai_b::model::ErrorKind::ObserverRefreshFailed,
-        ErrorKind::Unsupported => cai_b::model::ErrorKind::Unsupported,
-        ErrorKind::Other(_) => cai_b::model::ErrorKind::Other,
-    }
-}
-
-fn error_info_view(err: &ErrorInfo) -> cai_b::model::ErrorInfo {
-    cai_b::model::ErrorInfo {
-        kind: error_kind_view(err.kind),
-        exit_code: err.exit_code,
-        length: err.length,
+        caib::model::OutputFormat::Text => caih::harness::Output::Text,
+        caib::model::OutputFormat::ClaudeJson => caih::harness::Output::ClaudeJson,
+        caib::model::OutputFormat::AgyJson => caih::harness::Output::AgyJson,
+        caib::model::OutputFormat::OpencodeJson => caih::harness::Output::OpencodeJson,
     }
 }
 
@@ -133,12 +87,12 @@ fn offer_view(offer: &Offer) -> OfferView {
 
 impl GateRunner for ProcGateRunner {
     fn run(&self, spec: &RunSpec<'_>) -> anyhow::Result<RunOutcome> {
-        Ok(run_outcome(proc::run(&proc_spec(spec))?))
+        proc::run(&proc_spec(spec))
     }
 
     fn run_guarded(&self, spec: &RunSpec<'_>) -> anyhow::Result<RunCompletion> {
         Ok(match proc::run_guarded(&proc_spec(spec))? {
-            HarnessOutcome::Completed(out) => RunCompletion::Completed(run_outcome(out)),
+            HarnessOutcome::Completed(out) => RunCompletion::Completed(out),
             HarnessOutcome::Interrupted { signal, seconds } => {
                 RunCompletion::Interrupted { signal, seconds }
             }
@@ -452,11 +406,11 @@ fn acquire_offer_slots<'a>(
         ));
     }
     let process = HolderProcess::current()?;
-    let floors: Vec<cai_s::PoolFloor> = offer
+    let floors: Vec<cais::PoolFloor> = offer
         .floors
         .iter()
         .filter(|f| f.kind == "*" || f.kind == order_kind)
-        .map(|f| cai_s::PoolFloor {
+        .map(|f| cais::PoolFloor {
             meter: f.meter,
             min_percent: f.min_percent,
         })
@@ -827,7 +781,7 @@ fn run_attempt<'a>(
     let pool_id = offer.quota_pools.first().cloned();
     let pools = offer.quota_pools.clone();
     let started_epoch = now_secs();
-    let started_at = cai_o::time::format_rfc3339(started_epoch);
+    let started_at = caio::time::format_rfc3339(started_epoch);
     let harness_id = card
         .map(|c| c.harness.clone())
         .unwrap_or_else(|| offer.harness.clone());
@@ -859,6 +813,10 @@ fn run_attempt<'a>(
             pools: pools.clone(),
             attempt,
             order_id: opts.order_id.clone(),
+            slice_id: String::new(),
+            request_id: String::new(),
+            step: None,
+            reviews: String::new(),
             offer: offer_key_of(offer),
             harness: harness_id.clone(),
             maker: offer.maker.clone(),
@@ -875,6 +833,7 @@ fn run_attempt<'a>(
             gate_exit_code: gate_exit,
             error: err,
             inflight: false,
+            time_limit_secs: None,
         }
     };
 
@@ -1147,6 +1106,7 @@ fn run_attempt<'a>(
     let intent = make_record(false, 0.0, &empty_outcome, &empty_parsed, None, None, None);
     let mut intent = intent;
     intent.inflight = true;
+    intent.time_limit_secs = Some(secs.saturating_add(opts.gate_timeout));
     let _ = append(&opts.runs_path, &intent);
 
     let out = match start_admitted_harness(
@@ -1518,7 +1478,7 @@ fn execute_with_backend<B: RunBackend>(
         .order
         .deadline
         .as_deref()
-        .and_then(cai_o::time::parse_rfc3339);
+        .and_then(caio::time::parse_rfc3339);
 
     loop {
         match select_offer(
@@ -1684,7 +1644,7 @@ fn execute_with_backend<B: RunBackend>(
                 }
                 if let Some(r) = earliest_reset_at
                     .as_deref()
-                    .and_then(cai_o::time::parse_rfc3339)
+                    .and_then(caio::time::parse_rfc3339)
                     && r > wait_started
                 {
                     caps.push(r);
@@ -1919,15 +1879,14 @@ fn eval_cases_with_backend<B: RunBackend>(
                     tokens_in: parsed.tokens_in,
                     tokens_out: parsed.tokens_out,
                     tokens_cached: parsed.tokens_cached,
-                    error: parsed.error.as_ref().map(error_info_view),
+                    error: parsed.error,
                 };
-                let outcome = run_outcome(out);
                 eval::grade_outcome(
                     &ProcGateRunner,
                     &offer_view,
                     c,
                     &parsed_view,
-                    &outcome,
+                    &out,
                     prepared.scratch_path(),
                 )
             }
@@ -2008,7 +1967,7 @@ pub fn eval_cases(
 mod tests {
     use super::*;
     use cai_m::{OrderType, PriceLimit, Zone};
-    use cai_o::ObservationStatus;
+    use caio::ObservationStatus;
 
     fn test_catalog(dir: &Path, first_cmd: &str, second_cmd: &str, third_cmd: &str) -> Catalog {
         let v = dir.join("v");
@@ -2027,18 +1986,21 @@ title = "V"
 id = "a1"
 path = "h"
 output = "claude-json"
+timeout_secs = 1800
 argv = {first_cmd}
 brief_via = "stdin"
 [[access]]
 id = "a2"
 path = "h"
 output = "claude-json"
+timeout_secs = 1800
 argv = {second_cmd}
 brief_via = "stdin"
 [[access]]
 id = "a3"
 path = "h"
 output = "claude-json"
+timeout_secs = 1800
 argv = {third_cmd}
 brief_via = "stdin"
 [[models]]
@@ -2120,7 +2082,7 @@ model = "m3"
             protected_reserve: 10.0,
             left: Some(left),
             resets_at: resets_at.map(str::to_owned),
-            observed_at: cai_o::time::format_rfc3339(now_secs()),
+            observed_at: caio::time::format_rfc3339(now_secs()),
             age_secs: 0,
             source: "mock".into(),
             status: ObservationStatus::Ok,
@@ -2328,11 +2290,13 @@ title = "V"
 id = "a-fast"
 path = "h"
 output = "claude-json"
+timeout_secs = 1800
 argv = ["sh", "-c", "touch ran_fast; printf '{\"result\":\"ok\"}'"]
 [[access]]
 id = "a-std"
 path = "h"
 output = "claude-json"
+timeout_secs = 1800
 argv = ["sh", "-c", "touch ran_standard; printf '{\"result\":\"ok\"}'"]
 [[models]]
 id = "m-fast"
@@ -2400,8 +2364,8 @@ model = "m-std"
         let ledger = Ledger::new(dir.path().join("state"));
         let mut opts = base_opts(dir.path(), brief, dir.path().join("runs.jsonl"), "true");
         opts.order.order_type = OrderType::DeadlineThenUpgrade;
-        let reset_ts = cai_o::time::format_rfc3339(now_secs() + 3600);
-        let deadline_ts = cai_o::time::format_rfc3339(now_secs() + 7200);
+        let reset_ts = caio::time::format_rfc3339(now_secs() + 3600);
+        let deadline_ts = caio::time::format_rfc3339(now_secs() + 7200);
         opts.order.deadline = Some(deadline_ts);
 
         let err = execute_with_observer(
@@ -2528,6 +2492,7 @@ title = "V"
 id = "a1"
 path = "h"
 output = "claude-json"
+timeout_secs = 1800
 argv = ["sh", "-c", {cmd:?}]
 [[models]]
 id = "m1"
@@ -2666,6 +2631,7 @@ title = "V"
 [[access]]
 id = "a1"
 path = "h"
+timeout_secs = 1800
 argv = ["true"]
 [[models]]
 id = "m1"
@@ -2731,7 +2697,7 @@ model = "m1"
         )
         .unwrap();
 
-        let state_lock = cai_o::StateLock::acquire(&state).unwrap();
+        let state_lock = caio::StateLock::acquire(&state).unwrap();
 
         let state_clone = state.clone();
         let handle = std::thread::spawn(move || {
@@ -3113,7 +3079,7 @@ model = "m1"
             |_| anyhow::bail!("simulated refresh failure"),
         );
         assert!(err.is_err());
-        let cached = cai_o::read_cached_pool(&state, "acc1/g1", now_secs())
+        let cached = caio::read_cached_pool(&state, "acc1/g1", now_secs())
             .unwrap()
             .expect("unknown marker must be written to cache");
         assert_eq!(cached.status, ObservationStatus::Error);
@@ -3151,7 +3117,7 @@ model = "m1"
 
         // Wait until worker entered refresh_obs (after taking slot & finishing harness).
         entered_rx.recv().unwrap();
-        let state_lock = cai_o::StateLock::acquire(&state).unwrap();
+        let state_lock = caio::StateLock::acquire(&state).unwrap();
         locked_tx.send(()).unwrap();
         std::thread::sleep(Duration::from_millis(150));
 
@@ -3171,7 +3137,7 @@ model = "m1"
         let caught = worker.join().unwrap();
         assert!(caught.is_err(), "expected panic to be caught");
 
-        let cached_after = cai_o::read_cached_pool(&state, "acc1/g1", now_secs())
+        let cached_after = caio::read_cached_pool(&state, "acc1/g1", now_secs())
             .unwrap()
             .expect("unknown marker must be written on panic");
         assert_eq!(cached_after.status, ObservationStatus::Error);
@@ -3213,7 +3179,7 @@ model = "m1"
             &opts1,
             || Ok(vec![fresh_obs("acc1/g1", 50.0, None)]),
             |_| {
-                let cp = cai_o::cache_path(&state1_cb);
+                let cp = caio::cache_path(&state1_cb);
                 std::fs::remove_file(&cp).unwrap();
                 std::fs::create_dir(&cp).unwrap();
                 anyhow::bail!("simulated refresh failure");
@@ -3237,7 +3203,7 @@ model = "m1"
             &opts2,
             || Ok(vec![fresh_obs("acc1/g1", 50.0, None)]),
             |_| {
-                let cp = cai_o::cache_path(&state2_cb);
+                let cp = caio::cache_path(&state2_cb);
                 std::fs::remove_file(&cp).unwrap();
                 std::fs::create_dir(&cp).unwrap();
                 Ok(vec![fresh_obs("acc1/g1", 49.0, None)])
@@ -3278,7 +3244,7 @@ model = "m1"
             &eval_opts,
             || Ok(vec![fresh_obs("acc1/g1", 50.0, None)]),
             |_| {
-                let cp = cai_o::cache_path(&state3_cb);
+                let cp = caio::cache_path(&state3_cb);
                 std::fs::remove_file(&cp).unwrap();
                 std::fs::create_dir(&cp).unwrap();
                 anyhow::bail!("simulated eval refresh failure");
@@ -3315,6 +3281,7 @@ title = "V"
 [[access]]
 id = "a1"
 path = "h"
+timeout_secs = 1800
 argv = ["true"]
 [[models]]
 id = "m1"
@@ -3372,7 +3339,7 @@ model = "m1"
         let cat_t2 = cat.clone();
         let state_t2 = state.clone();
         let t2 = std::thread::spawn(move || {
-            let pre = cai_o::read_cached_pool(&state_t2, "acc1/g1", now_secs())
+            let pre = caio::read_cached_pool(&state_t2, "acc1/g1", now_secs())
                 .unwrap()
                 .unwrap();
             assert_eq!(pre.left, Some(26.0));

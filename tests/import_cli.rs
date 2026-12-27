@@ -6,8 +6,8 @@ use cai::i::{ModelRow, import_with_report};
 #[test]
 fn cai_import_prints_valid_jsonl_matching_library() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let md_path = root.join("i/tests/fixtures/models_dev.json");
-    let lt_path = root.join("i/tests/fixtures/litellm.json");
+    let md_path = root.join("tests/fixtures/models_dev.json");
+    let lt_path = root.join("tests/fixtures/litellm.json");
     let fetched_at = "2030-12-20T00:00:00Z";
 
     let output = Command::new(env!("CARGO_BIN_EXE_cai"))

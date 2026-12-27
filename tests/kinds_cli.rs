@@ -59,6 +59,7 @@ title = "V"
 [[access]]
 id = "a1"
 path = "h"
+timeout_secs = 1800
 argv = ["true", "{model}"]
 [[models]]
 id = "m1"

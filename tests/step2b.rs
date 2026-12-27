@@ -52,6 +52,7 @@ harness = "stub"
 path = "h"
 output = "claude-json"
 lanes = {lanes}
+timeout_secs = 1800
 argv = ["stubbin", "--model", "{{model}}"]
 brief_via = "stdin"
 [[models]]
@@ -383,6 +384,7 @@ harness = "stub"
 path = "h"
 output = "claude-json"
 lanes = 1
+timeout_secs = 1800
 argv = ["stubbin", "--model", "{model}"]
 brief_via = "stdin"
 [[access]]
@@ -391,6 +393,7 @@ harness = "stub2"
 path = "h"
 output = "claude-json"
 lanes = 1
+timeout_secs = 1800
 argv = ["stub2bin", "--model", "{model}"]
 brief_via = "stdin"
 [[models]]

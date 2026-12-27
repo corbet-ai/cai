@@ -143,6 +143,7 @@ path = "h"
 output = "text"
 lanes = 2
 retry_after_secs = {retry_after_secs}
+timeout_secs = 1800
 argv = ["firstbin", "--model", "{{model}}"]
 brief_via = "stdin"
 [[access]]
@@ -151,6 +152,7 @@ harness = "second"
 path = "h"
 output = "claude-json"
 lanes = 2
+timeout_secs = 1800
 argv = ["secondbin", "--model", "{{model}}"]
 brief_via = "stdin"
 [[models]]
@@ -255,6 +257,7 @@ harness = "stub"
 path = "h"
 output = "claude-json"
 lanes = 4
+timeout_secs = 1800
 argv = ["stubbin", "--model", "{model}"]
 brief_via = "stdin"
 [[models]]

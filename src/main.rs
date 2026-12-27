@@ -27,8 +27,8 @@ struct Cli {
     /// Directory of profile declarations (`p/`).
     #[arg(long, global = true, default_value = "p")]
     profiles: PathBuf,
-    /// Directory of benchmark cases (`b/cases/`).
-    #[arg(long, global = true, default_value = "b/cases")]
+    /// Directory of benchmark cases (`cases/`).
+    #[arg(long, global = true, default_value = "cases")]
     cases: PathBuf,
     /// Path to a free-allowance catalog (default: the catalog embedded in `caif`).
     #[arg(long, global = true)]
@@ -194,13 +194,19 @@ enum Cmd {
         order_id: String,
         /// LAND or FIX.
         verdict: String,
-        /// Reviewer identity recorded on the event.
+        /// Reviewer identity recorded on the event (`<login>@<forge host>` in lower case).
         #[arg(long)]
         by: String,
+        /// Piece of the order that was reviewed (required by `caie` when an order id is set).
+        #[arg(long)]
+        slice_id: Option<String>,
+        /// Request of the attempt reviewed (required by `caie` when an order id is set).
+        #[arg(long)]
+        request_id: Option<String>,
         #[arg(long, default_value = "u/events.jsonl")]
         events: PathBuf,
     },
-    /// List known-answer benchmark cases (`b/cases/`).
+    /// List known-answer benchmark cases (`cases/`).
     Cases,
     /// Run benchmark cases against an account and model; append to `b/results.jsonl`.
     Eval {
@@ -792,7 +798,16 @@ fn run_cli(cli: Cli) -> Result<ExitCode> {
             results,
             events,
         } => {
-            let rows = report::summarize_with_events(&runs, &results, &events)?;
+            let summary = report::summarize_joined(&runs, &results, &events)?;
+            for broken in &summary.broken_lines {
+                eprintln!(
+                    "cai: {}:{}: ignored broken line ({})",
+                    broken.path.display(),
+                    broken.line,
+                    broken.reason
+                );
+            }
+            let rows = summary.rows;
             if rows.is_empty() {
                 println!("no runs recorded");
                 return Ok(ExitCode::SUCCESS);
@@ -802,6 +817,8 @@ fn run_cli(cli: Cli) -> Result<ExitCode> {
                 .map(|r| {
                     let fp = match r.first_pass_rate {
                         Some(pct) => format!("{pct:.0}% ({}/{})", r.first_passes, r.first_attempts),
+                        None if r.attempts == 0 && r.runs_in_flight > 0 => "N/A (in flight)".into(),
+                        None if r.attempts == 0 => "N/A (never ended)".into(),
                         None => "N/A (retry only)".into(),
                     };
                     let fmt_cost = |v: Option<f64>| match v {
@@ -816,7 +833,7 @@ fn run_cli(cli: Cli) -> Result<ExitCode> {
                         fp,
                         format!("{:.1}s", r.median_seconds),
                         fmt_cost(r.cost_per_passed_gate),
-                        fmt_cost(r.cost_per_landed_order),
+                        fmt_cost(r.cost_per_landed_when_started_here),
                         r.landed_orders.to_string(),
                         format!("{:.1}", r.review_rounds_per_order),
                     ]
@@ -845,10 +862,15 @@ fn run_cli(cli: Cli) -> Result<ExitCode> {
             order_id,
             verdict,
             by,
+            slice_id,
+            request_id,
             events,
         } => {
-            let event = cai::e::VerdictEvent::new(&order_id, &verdict, &by, s::now_secs())?;
-            cai::e::append_verdict(&events, &event)?;
+            let mut event = cai::e::VerdictEvent::new(&verdict, &by, s::now_secs())?;
+            event.order_id = Some(order_id.clone());
+            event.slice_id = slice_id;
+            event.request_id = request_id;
+            let _ = cai::e::append_verdict(&events, &event)?;
             println!("verdict {verdict} for order {order_id} by {by}");
         }
         Cmd::Cases => {
