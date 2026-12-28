@@ -29,6 +29,7 @@ caif = { git = "https://forge.corbet.ch/corbet-ai/caif.git", rev = "0b184af9f2da
 caic = { git = "https://git.corbet.ch/corbet-ai/caic.git", rev = "753ee47dcdbd2301f7a4c0d06a3913bda565b83c" }
 sha2 = "0.11"
 rustix = { version = "1", features = ["fs"] }
+data-encoding = "2.11.1"
 
 [package]
 name = "cai"
@@ -55,6 +56,7 @@ caif.workspace = true
 caic.workspace = true
 sha2.workspace = true
 rustix.workspace = true
+data-encoding.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

@@ -19,6 +19,10 @@ use serde::Deserialize as _;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+use crate::approval::{
+    ApprovalUrl, JobPriceLimit, WantedFile, format_microusd_to_usd, load_wanted_file,
+    parse_usd_to_microusd,
+};
 use crate::job_files::{Folders, Want};
 
 /// Settings for `cai job` passed from `main.rs`.
@@ -28,6 +32,8 @@ pub struct JobArgs {
     pub cage: PathBuf,
     /// Journal of every attempt, the same file `cai run` writes.
     pub runs: PathBuf,
+    /// Optional JSON file describing `wanted`, `max_calls`, and `max_rounds` for paid approvals.
+    pub wanted: Option<PathBuf>,
     pub catalog: Catalog,
     pub ledger: Ledger,
     pub harnesses: Vec<caih::HarnessCard>,
@@ -125,6 +131,8 @@ fn write_result(out_dir: &Path, result: &Value) -> Result<()> {
 struct JobRequest {
     order_id: String,
     slice_id: String,
+    item_id: String,
+    step: String,
     request_id: String,
     kind: String,
     tier: Option<String>,
@@ -137,7 +145,7 @@ struct JobRequest {
     inputs: Vec<(String, String, String, String)>,
     has_workspace: bool,
     has_repository: bool,
-    price_present: bool,
+    price_limit: JobPriceLimit,
     model: Option<String>,
     seed: Option<u64>,
     want: Option<Want>,
@@ -167,9 +175,23 @@ fn parse_request(value: &Value) -> Result<JobRequest> {
         }
         _ => Vec::new(),
     };
+    let price_limit = match get("price_limit") {
+        None | Some(Value::Null) => JobPriceLimit::None,
+        Some(Value::String(w)) if w == "any" => JobPriceLimit::Any,
+        Some(Value::Object(obj)) => {
+            let amount = obj
+                .get("amount")
+                .and_then(Value::as_str)
+                .context("price_limit.amount is missing or not a string")?;
+            JobPriceLimit::AmountMicroUsd(parse_usd_to_microusd(amount)?)
+        }
+        Some(_) => bail!("invalid price_limit"),
+    };
     Ok(JobRequest {
         order_id: s("order_id")?,
         slice_id: s("slice_id")?,
+        item_id: s("item_id")?,
+        step: s("step")?,
         request_id: s("request_id")?,
         kind: s("kind")?,
         tier: get("tier").and_then(Value::as_str).map(str::to_owned),
@@ -197,10 +219,7 @@ fn parse_request(value: &Value) -> Result<JobRequest> {
         inputs,
         has_workspace: get("workspace").is_some(),
         has_repository: get("repository").is_some(),
-        price_present: match get("price_limit") {
-            None | Some(Value::Null) => false,
-            Some(_) => true,
-        },
+        price_limit,
         model: get("model").and_then(Value::as_str).map(str::to_owned),
         seed: get("seed").and_then(Value::as_u64),
         want: get("want")
@@ -230,6 +249,7 @@ pub fn run(args: JobArgs) -> Result<ExitCode> {
         out,
         cage,
         runs,
+        wanted,
         mut catalog,
         ledger,
         harnesses,
@@ -290,6 +310,49 @@ pub fn run(args: JobArgs) -> Result<ExitCode> {
     };
     let job_id = order_id.clone();
 
+    // Validate optional --wanted FILE and deadline before creating the output directory.
+    let wanted_file = match wanted {
+        Some(path) => match load_wanted_file(&path) {
+            Ok(wf) => wf,
+            Err(e) => {
+                eprintln!("cai job: {e:#}");
+                return Ok(ExitCode::from(2));
+            }
+        },
+        None => WantedFile::default(),
+    };
+    let deadline_epoch = match req.deadline.as_deref() {
+        Some(d) => match caio::time::parse_rfc3339(d) {
+            Some(ep) => Some(ep),
+            None => {
+                eprintln!("cai job: invalid RFC 3339 deadline {d:?}");
+                return Ok(ExitCode::from(2));
+            }
+        },
+        None => None,
+    };
+
+    // Only validate CAI_APPROVAL_URL when price_limit is present. When absent,
+    // the approval service is never contacted.
+    let approval_url = if req.price_limit != JobPriceLimit::None {
+        match std::env::var("CAI_APPROVAL_URL") {
+            Ok(raw) => match ApprovalUrl::parse(&raw) {
+                Ok(url) => Some(url),
+                Err(e) => {
+                    eprintln!("cai job: {e:#}");
+                    return Ok(ExitCode::from(2));
+                }
+            },
+            Err(std::env::VarError::NotPresent) => None,
+            Err(std::env::VarError::NotUnicode(_)) => {
+                eprintln!("cai job: CAI_APPROVAL_URL is not valid UTF-8");
+                return Ok(ExitCode::from(2));
+            }
+        }
+    } else {
+        None
+    };
+
     // Files: read once and compare the hash; those same bytes are written below. A refusal leaves
     // nothing behind, so the same request can be sent again to the same directory.
     let req_dir = request
@@ -341,8 +404,8 @@ pub fn run(args: JobArgs) -> Result<ExitCode> {
         Ok(ExitCode::from(code))
     };
 
-    // Money: only absent/null price_limit is run.
-    if req.price_present {
+    // Money: without CAI_APPROVAL_URL, paid work is not possible yet.
+    if req.price_limit != JobPriceLimit::None && approval_url.is_none() {
         eprintln!("cai job: paid work is not possible yet");
         let result = base_result(&req, &job_id, "no_offer", "none");
         return finish(&result);
@@ -404,13 +467,18 @@ pub fn run(args: JobArgs) -> Result<ExitCode> {
     } else if let Some(seed) = req.seed {
         brief_for_model.push_str(&format!("\n\nSeed: {seed}\n"));
     }
+    let paid_inputs = if approval_url.is_some() {
+        Some(input_bytes.clone())
+    } else {
+        None
+    };
     let mut folders = Folders::new(
         out.clone(),
         input_bytes
             .into_iter()
             .map(|(path, _media, _role, bytes)| (path, bytes))
             .collect(),
-        brief_for_model,
+        brief_for_model.clone(),
         req.want.clone(),
     );
     let work_abs = match folders.fresh() {
@@ -473,14 +541,73 @@ pub fn run(args: JobArgs) -> Result<ExitCode> {
     );
     if let Err(e) = &records {
         // A result, not a refusal: the sender has to learn what became of it.
-        eprintln!("cai job: {e:#}");
         if let Some(none) = e.downcast_ref::<crate::run::NoOffer>() {
+            if let (Some(url), Some(inputs)) = (approval_url.as_ref(), paid_inputs.as_deref()) {
+                let caller_file = std::env::var_os("CAI_CALLER_FILE").map(PathBuf::from);
+                let paid = crate::approval::run_paid_job(crate::approval::PaidJobInput {
+                    url,
+                    caller_file: caller_file.as_deref(),
+                    catalog: &catalog,
+                    out_dir: &out,
+                    runs_path: &opts.runs_path,
+                    starting_attempt: outcomes.len().min(u8::MAX as usize) as u8,
+                    job_id: &job_id,
+                    order_id: &req.order_id,
+                    slice_id: &req.slice_id,
+                    request_id: &req.request_id,
+                    item_id: &req.item_id,
+                    step: &req.step,
+                    kind: &req.kind,
+                    tier: req.tier.as_deref(),
+                    wait: &req.wait,
+                    deadline_epoch,
+                    zone,
+                    exclude_makers: &req.exclude_makers,
+                    price_limit: req.price_limit,
+                    brief_for_model: &brief_for_model,
+                    inputs,
+                    want: req.want.as_ref(),
+                    seed: req.seed,
+                    wanted_file: &wanted_file,
+                });
+                let mut result = base_result(&req, &job_id, paid.execution, paid.failure_class);
+                if let Some(maker) = paid.maker {
+                    result["maker"] = json!(maker);
+                }
+                if let Some(model) = paid.model {
+                    result["model"] = json!(model);
+                }
+                if let Some(sid) = paid.session_id {
+                    result["session_id"] = json!(sid);
+                }
+                let cost = paid.cost_microusd.map(|c| {
+                    json!({
+                        "amount": format_microusd_to_usd(c),
+                        "currency": "USD",
+                    })
+                });
+                result["usage"] = json!({
+                    "tokens_in": Value::Null,
+                    "tokens_out": Value::Null,
+                    "tokens_cached": Value::Null,
+                    "cost": cost,
+                });
+                if let Some(output) = paid.output {
+                    result["output"] = output;
+                }
+                if let Some(outputs) = paid.outputs {
+                    result["outputs"] = json!(outputs);
+                }
+                return finish(&result);
+            }
+            eprintln!("cai job: {e:#}");
             let mut result = base_result(&req, &job_id, "no_offer", "none");
             if let Some(at) = &none.retry_at {
                 result["retry_after"] = json!(at);
             }
             return finish(&result);
         }
+        eprintln!("cai job: {e:#}");
     }
     let interrupted = records
         .as_ref()

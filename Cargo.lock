@@ -169,6 +169,7 @@ dependencies = [
  "cais",
  "caiu",
  "clap",
+ "data-encoding",
  "rustix",
  "serde",
  "serde_json",

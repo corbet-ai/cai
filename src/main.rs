@@ -125,6 +125,9 @@ enum Cmd {
         /// Journal of all attempts [default: runs.jsonl in the state directory]
         #[arg(long, alias = "journal")]
         runs: Option<PathBuf>,
+        /// Optional JSON file describing `wanted`, `max_calls`, and `max_rounds` for paid approvals.
+        #[arg(long)]
+        wanted: Option<PathBuf>,
     },
     /// Match an order, take a slot, run headless with brief via stdin/file, gate, refresh, step up to the next eligible offer until one passes.
     Run {
@@ -620,6 +623,7 @@ fn run_cli(cli: Cli) -> Result<ExitCode> {
             out,
             cage,
             runs,
+            wanted,
         } => {
             let cat = Catalog::load(&cli.vendors, &cli.accounts, &cli.profiles)?;
             let runs = runs.unwrap_or_else(|| state_dir.join("runs.jsonl"));
@@ -642,6 +646,7 @@ fn run_cli(cli: Cli) -> Result<ExitCode> {
                 out,
                 cage,
                 runs,
+                wanted,
                 catalog: cat,
                 ledger,
                 harnesses,

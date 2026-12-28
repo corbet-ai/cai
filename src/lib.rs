@@ -10,6 +10,7 @@ pub use caio as o;
 pub use cais as s;
 pub use caiu as u;
 
+pub mod approval;
 pub mod job;
 mod job_files;
 pub mod run;

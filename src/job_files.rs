@@ -371,6 +371,38 @@ fn collect(work: &Path, want: &Want) -> std::result::Result<Vec<Found>, &'static
     Ok(found)
 }
 
+/// Validate raw bytes returned by the approval service against `want` using the
+/// same header inspection and wish checks as harness files.
+pub(crate) fn accept_bytes(
+    bytes: Vec<u8>,
+    want: &Want,
+) -> std::result::Result<Accepted, &'static str> {
+    if want.count != 1 {
+        return Err("only a single output file can be accepted from one paid call");
+    }
+    let measured = measure(&bytes).ok_or("a file has no media type that is recognised")?;
+    if let Some(why) = want.miss(&measured) {
+        return Err(why);
+    }
+    let ext = match measured.media_type {
+        "image/png" => "png",
+        "image/jpeg" => "jpg",
+        "image/webp" => "webp",
+        "audio/mpeg" => "mp3",
+        "audio/wav" => "wav",
+        "audio/flac" => "flac",
+        "audio/ogg" => "ogg",
+        "video/mp4" => "mp4",
+        "video/webm" => "webm",
+        _ => "bin",
+    };
+    Ok(Accepted(vec![Found {
+        name: format!("output.{ext}"),
+        bytes,
+        measured,
+    }]))
+}
+
 /// The accepted files of the attempt that passed.
 pub(crate) struct Accepted(Vec<Found>);
 

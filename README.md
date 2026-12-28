@@ -52,7 +52,7 @@ cai outcome [--from FILE] [--events FILE]
 cai report [--runs FILE] [--results FILE] [--events FILE]
 cai cases
 cai eval --account A --model M [--access ID] [--case ID] [--results FILE]
-cai job --request FILE --out DIR --cage PROGRAM [--runs FILE]
+cai job --request FILE --out DIR --cage PROGRAM [--runs FILE] [--wanted FILE]
 ```
 
 `cai job` takes one job-request file (a work-contract message), runs it through
@@ -63,12 +63,21 @@ cai job --request FILE --out DIR --cage PROGRAM [--runs FILE]
 the inputs below `inputs/`, copied after their hashes check out, so no attempt sees what an
 earlier one left. The answer of a completed run lands in `DIR/answer.txt`. The journal
 (`runs.jsonl` in the state directory) records every attempt with the request's `order_id`,
-`slice_id`, and `request_id`, and never the answer. Only
-requests without a price limit run, and only free or plan offers are used; paid work, work in
+`slice_id`, and `request_id`, and never the answer. Free
+and plan offers come first; paid work needs a person's yes (below). Work in
 a repository, an unknown kind or an unknown tier get a `no_offer` result. `model` asks for
 that model or `no_offer`. The result names the model and the usage of the last attempt; the
 journal has them all. Exit 0 when completed, 1 when a result was written with
 anything else, 2 when nothing ran and there is no result.
+
+Paid work: a request with a `price_limit` for which no free or plan offer is left becomes a
+question to an approval service (`CAI_APPROVAL_URL`, this computer only; the caller's secret in
+the file `CAI_CALLER_FILE` names). `cai job` prints the link to the question, waits without any
+model running, and starts nothing before a person has said yes there. No flag, brief or request
+field counts as a yes. The service calls the provider and books the cost; `price_limit` can only
+lower what the person allowed. A call with an unclear end is never repeated. Whoever gives up
+after a yes ends the approval. `--wanted` describes the work for the price (kind of output, size,
+number of calls). Without `CAI_APPROVAL_URL` paid work is `no_offer`.
 
 A request with `want` orders files. The brief gets a short section saying what is wanted (and
 `seed`, when given; for text jobs `seed` is appended on its own) and

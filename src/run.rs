@@ -113,6 +113,76 @@ impl GateRunner for ProcGateRunner {
     }
 }
 
+/// Shared inputs for constructing one `RunRecord` for `runs.jsonl`, used by
+/// both harness runs and approval-service paid calls so there is one shape.
+pub(crate) struct RunRecordInput<'a> {
+    pub(crate) kind: &'a str,
+    pub(crate) tier: &'a str,
+    pub(crate) account: &'a str,
+    pub(crate) model: &'a str,
+    pub(crate) pool: Option<String>,
+    pub(crate) pools: Vec<String>,
+    pub(crate) attempt: u8,
+    pub(crate) order_id: &'a str,
+    pub(crate) slice_id: &'a str,
+    pub(crate) request_id: &'a str,
+    pub(crate) offer: String,
+    pub(crate) harness: String,
+    pub(crate) maker: &'a str,
+    pub(crate) started_at: String,
+    pub(crate) exit_code: Option<i32>,
+    pub(crate) gate: Option<String>,
+    pub(crate) pass: bool,
+    pub(crate) seconds: f64,
+    pub(crate) tokens_in: Option<u64>,
+    pub(crate) tokens_out: Option<u64>,
+    pub(crate) tokens_cached: Option<u64>,
+    pub(crate) cost: Option<f64>,
+    pub(crate) gate_exit_code: Option<i32>,
+    pub(crate) error: Option<ErrorInfo>,
+}
+
+pub(crate) fn build_run_record(input: RunRecordInput<'_>) -> RunRecord {
+    RunRecord {
+        ts: now_secs(),
+        kind: Some(input.kind.to_owned()),
+        tier: Some(input.tier.to_owned()),
+        bucket: input.kind.to_owned(),
+        account: Some(input.account.to_owned()),
+        source: input.account.to_owned(),
+        model: input.model.to_owned(),
+        pool: input.pool,
+        pools: input.pools,
+        attempt: input.attempt,
+        order_id: input.order_id.to_owned(),
+        slice_id: input.slice_id.to_owned(),
+        request_id: input.request_id.to_owned(),
+        step: None,
+        reviews: String::new(),
+        offer: input.offer,
+        harness: input.harness,
+        maker: input.maker.to_owned(),
+        started_at: input.started_at,
+        exit_code: input.exit_code,
+        gate: input.gate,
+        pass: input.pass,
+        seconds: input.seconds,
+        tokens_in: input.tokens_in,
+        tokens_out: input.tokens_out,
+        tokens_cached: input.tokens_cached,
+        cost: input.cost,
+        winner: input.pass,
+        gate_exit_code: input.gate_exit_code,
+        error: input.error,
+        inflight: false,
+        time_limit_secs: None,
+    }
+}
+
+pub(crate) fn append_run_record(runs_path: &Path, rec: &RunRecord) -> Result<()> {
+    append(runs_path, rec)
+}
+
 /// Settings for `cai run`.
 #[derive(Debug, Clone)]
 pub struct RunOptions {
@@ -839,25 +909,20 @@ fn run_attempt<'a>(
                        gate_exit: Option<i32>,
                        err: Option<ErrorInfo>|
      -> RunRecord {
-        RunRecord {
-            ts: now_secs(),
-            kind: Some(opts.order.kind.clone()),
-            tier: Some(tier.to_owned()),
-            bucket: opts.order.kind.clone(),
-            account: Some(offer.account.clone()),
-            source: offer.account.clone(),
-            model: offer.model.clone(),
+        build_run_record(RunRecordInput {
+            kind: &opts.order.kind,
+            tier,
+            account: &offer.account,
+            model: &offer.model,
             pool: pool_id.clone(),
             pools: pools.clone(),
             attempt,
-            order_id: opts.order_id.clone(),
-            slice_id: opts.slice_id.clone(),
-            request_id: opts.request_id.clone(),
-            step: None,
-            reviews: String::new(),
+            order_id: &opts.order_id,
+            slice_id: &opts.slice_id,
+            request_id: &opts.request_id,
             offer: offer_key_of(offer),
             harness: harness_id.clone(),
-            maker: offer.maker.clone(),
+            maker: &offer.maker,
             started_at: started_at.clone(),
             exit_code: outcome.code,
             gate,
@@ -867,12 +932,9 @@ fn run_attempt<'a>(
             tokens_out: parsed.tokens_out,
             tokens_cached: parsed.tokens_cached,
             cost: parsed.cost,
-            winner: pass,
             gate_exit_code: gate_exit,
             error: err,
-            inflight: false,
-            time_limit_secs: None,
-        }
+        })
     };
 
     // A review-only harness never builds. Not a refused slot: waiting would not change it.
