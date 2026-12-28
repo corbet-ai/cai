@@ -24,15 +24,13 @@ use cai_m::{
 use caib::case::Case;
 use caib::eval::{self, Record as EvalRecord, write_brief_file};
 use caib::gate::{self, GateRunner, RunCompletion, RunOutcome, RunSpec};
-use caib::model::{
-    BriefVia as OfferBriefVia, OfferView, ParsedView, Zone as OfferZone, parse_output_format,
-};
+use caib::model::{BriefVia as OfferBriefVia, OfferView, ParsedView, Zone as OfferZone};
 use caih::error::{ErrorInfo, ErrorKind, classify_outcome};
 use caih::harness;
 use caih::proc::{self, HarnessOutcome, Spec};
 use caih::{BriefViaCard, CardLaunch, HarnessCard};
 use caio::{PoolObservation, PoolTarget};
-use cais::{HolderProcess, Ledger, Reservation, TakeManyOutcome, TakeOutcome, TakeRequest};
+use cais::{DeclaredPool, HolderProcess, Ledger, TakeManyOutcome, TakeRequest};
 use caiu::{RunRecord, append};
 
 /// Root-side `GateRunner` for `cai-b` gates: converts the plain-data `RunSpec`/`RunOutcome`
@@ -51,15 +49,6 @@ fn proc_spec<'a>(spec: &'a RunSpec<'a>) -> Spec<'a> {
     }
 }
 
-fn harness_output(format: caib::model::OutputFormat) -> caih::harness::Output {
-    match format {
-        caib::model::OutputFormat::Text => caih::harness::Output::Text,
-        caib::model::OutputFormat::ClaudeJson => caih::harness::Output::ClaudeJson,
-        caib::model::OutputFormat::AgyJson => caih::harness::Output::AgyJson,
-        caib::model::OutputFormat::OpencodeJson => caih::harness::Output::OpencodeJson,
-    }
-}
-
 fn offer_view(offer: &Offer) -> OfferView {
     OfferView {
         account: offer.account.clone(),
@@ -67,7 +56,6 @@ fn offer_view(offer: &Offer) -> OfferView {
         access_id: offer.access_id.clone(),
         runnable: offer.runnable,
         argv: offer.argv.clone(),
-        output: offer.output.clone(),
         timeout_secs: offer.timeout_secs,
         brief_via: match offer.brief_via {
             BriefVia::Stdin => OfferBriefVia::Stdin,
@@ -218,11 +206,7 @@ pub struct RunOptions {
 }
 
 /// Outcome of a declared-pool `cai slot take` operation.
-#[derive(Debug)]
-pub enum DeclaredTakeOutcome {
-    Granted(Reservation),
-    Refused(String),
-}
+pub use cais::DeclaredTakeOutcome;
 
 /// Reserve `units` on a declared pool using ONLY its declared metadata from `a/`. Everything
 /// (reaping dead holders, reading the newest cached balance, checking age, subtracting active
@@ -239,19 +223,19 @@ pub fn take_declared_slot(
         .pool_decl(pool)
         .with_context(|| format!("unknown pool {pool:?} (must be declared under a/)"))?;
 
-    match ledger.take(&TakeRequest::pool_only(
-        pool.to_owned(),
+    cais::take_declared_slot(
+        ledger,
+        pool,
         units,
-        holder.to_owned(),
-        decl.capacity,
-        decl.protected_reserve,
-        decl.max_age_secs,
-        decl.unmetered,
+        holder,
+        DeclaredPool {
+            capacity: decl.capacity,
+            protected_reserve: decl.protected_reserve,
+            max_age_secs: decl.max_age_secs,
+            unmetered: decl.unmetered,
+        },
         process,
-    ))? {
-        TakeOutcome::Granted(res) => Ok(DeclaredTakeOutcome::Granted(res)),
-        TakeOutcome::Refused(err) => Ok(DeclaredTakeOutcome::Refused(err.to_string())),
-    }
+    )
 }
 
 /// Active reservation guard for an admitted harness launch.
@@ -1294,7 +1278,7 @@ fn run_attempt<'a>(
         if let Some(signal) = fetch_sig {
             let seconds = (out.seconds * 10.0).round() / 10.0;
             let parsed = harness::parse(
-                harness_output(parse_output_format(&output_format)),
+                harness::Output::from_name(&output_format).unwrap_or_default(),
                 &out.stdout,
             );
             return Ok(AttemptResult::Interrupted(
@@ -1314,7 +1298,7 @@ fn run_attempt<'a>(
     }
 
     let parsed = harness::parse(
-        harness_output(parse_output_format(&output_format)),
+        harness::Output::from_name(&output_format).unwrap_or_default(),
         &out.stdout,
     );
     let seconds = (out.seconds * 10.0).round() / 10.0;
@@ -2022,7 +2006,7 @@ fn eval_cases_with_backend<B: RunBackend>(
         ) {
             Ok(HarnessOutcome::Completed(out)) => {
                 let parsed = harness::parse(
-                    harness_output(parse_output_format(&offer.output)),
+                    harness::Output::from_name(&offer.output).unwrap_or_default(),
                     &out.stdout,
                 );
                 let parsed_view = ParsedView {
@@ -3002,7 +2986,7 @@ model = "m1"
                         floors: Vec::new(),
                     })
                     .unwrap();
-                competing_refused = matches!(competing, TakeOutcome::Refused(_));
+                competing_refused = matches!(competing, cais::TakeOutcome::Refused(_));
                 Ok(vec![fresh_obs("acc1/g1", 10.0, None)])
             },
         )
@@ -3788,12 +3772,17 @@ model = "m1"
         let ledger = Ledger::new(dir.path().join("state"));
         let mut targets = cat.pool_targets();
         targets.truncate(1);
-        targets[0].observer = toml::from_str(
-            r#"kind = "agy-usage"
-               group = "G"
-               argv = ["printf", "%b", "G\tWindow\t50%\t2099-01-01T00:00:00Z\n"]"#,
-        )
-        .unwrap();
+        targets[0].observer = caio::ObserverConfig {
+            kind: caio::ObserverKind::AgyUsage,
+            provider: None,
+            group: Some("G".into()),
+            argv: vec![
+                "printf".into(),
+                "%b".into(),
+                "G\tWindow\t50%\t2099-01-01T00:00:00Z\n".into(),
+            ],
+            timeout_secs: 25,
+        };
         let mut old = fresh_obs(&targets[0].pool, 0.0, None);
         old.observed_at = caio::time::format_rfc3339(now_secs() - 1);
         ledger.publish_observations(&[old]).unwrap();

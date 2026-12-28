@@ -175,33 +175,32 @@ dependencies = [
  "serde_json",
  "sha2",
  "tempfile",
- "toml",
 ]
 
 [[package]]
 name = "cai-m"
 version = "0.1.0"
-source = "git+https://git.corbet.ch/corbet-ai/caim.git?rev=a9ed4b8dcd2b4d2f8511a677966d48854260a0dd#a9ed4b8dcd2b4d2f8511a677966d48854260a0dd"
+source = "git+https://git.corbet.ch/corbet-ai/caim.git?rev=ce14e83fc7bdac64f652bf259c58b0bbea483fce#ce14e83fc7bdac64f652bf259c58b0bbea483fce"
 dependencies = [
  "anyhow",
  "caih",
  "caio",
+ "caip",
  "cais",
  "caiv",
  "clap",
  "serde",
  "serde_json",
- "toml",
 ]
 
 [[package]]
 name = "caib"
 version = "0.1.0"
-source = "git+https://git.corbet.ch/corbet-ai/caib.git?rev=91a497c9a00e1adc192d4f9a9d19ed73d83592c7#91a497c9a00e1adc192d4f9a9d19ed73d83592c7"
+source = "git+https://git.corbet.ch/corbet-ai/caib.git?rev=b5efc6d3c20f9461fc274ac1a7fd5e2916437863#b5efc6d3c20f9461fc274ac1a7fd5e2916437863"
 dependencies = [
  "anyhow",
  "caih",
- "caiz 0.1.0 (git+https://git.corbet.ch/corbet-ai/caiz.git?rev=506b3f1ed939c05602f8dd7e3d4319c039a7a68d)",
+ "caiz 0.1.0 (git+https://git.corbet.ch/corbet-ai/caiz.git?rev=e6a10602448b4b75b1783f86fd1dd8650b129a08)",
  "serde",
  "serde_json",
  "tempfile",
@@ -212,7 +211,7 @@ dependencies = [
 [[package]]
 name = "caic"
 version = "0.1.0"
-source = "git+https://git.corbet.ch/corbet-ai/caic.git?rev=753ee47dcdbd2301f7a4c0d06a3913bda565b83c#753ee47dcdbd2301f7a4c0d06a3913bda565b83c"
+source = "git+https://git.corbet.ch/corbet-ai/caic.git?rev=3125a8988e6e13b00ef83e6ae982eaede9746679#3125a8988e6e13b00ef83e6ae982eaede9746679"
 dependencies = [
  "anyhow",
  "caiz 0.1.0 (git+https://git.corbet.ch/corbet-ai/caiz.git?rev=11fb4bfca1711edf9e3fa6b5662f00720278c3a1)",
@@ -226,7 +225,7 @@ dependencies = [
 [[package]]
 name = "caie"
 version = "0.1.0"
-source = "git+https://git.corbet.ch/corbet-ai/caie.git?rev=d9aa179ec5bbb98aee8afacfcc76bfcb66c12ac0#d9aa179ec5bbb98aee8afacfcc76bfcb66c12ac0"
+source = "git+https://git.corbet.ch/corbet-ai/caie.git?rev=606f2c1b23ffa2c016846f166379ae0221c23f35#606f2c1b23ffa2c016846f166379ae0221c23f35"
 dependencies = [
  "anyhow",
  "serde",
@@ -236,7 +235,7 @@ dependencies = [
 [[package]]
 name = "caif"
 version = "0.1.0"
-source = "git+https://forge.corbet.ch/corbet-ai/caif.git?rev=0b184af9f2da66cb496dcea8c6cdd58f74f7588c#0b184af9f2da66cb496dcea8c6cdd58f74f7588c"
+source = "git+https://forge.corbet.ch/corbet-ai/caif.git?rev=7ea767c11bb174390323a7bf753307974d3f04c1#7ea767c11bb174390323a7bf753307974d3f04c1"
 dependencies = [
  "anyhow",
  "clap",
@@ -251,7 +250,7 @@ dependencies = [
 [[package]]
 name = "caih"
 version = "0.1.0"
-source = "git+https://git.corbet.ch/corbet-ai/caih.git?rev=61938889db029767b7d3f15426ef0ff39d83e31c#61938889db029767b7d3f15426ef0ff39d83e31c"
+source = "git+https://git.corbet.ch/corbet-ai/caih.git?rev=662181500d6b277462bde1a7d772204da3971be1#662181500d6b277462bde1a7d772204da3971be1"
 dependencies = [
  "anyhow",
  "cfrgl",
@@ -265,7 +264,7 @@ dependencies = [
 [[package]]
 name = "caii"
 version = "0.1.0"
-source = "git+https://git.corbet.ch/corbet-ai/caii.git?rev=9ba0565e8c42992dd5a994e7fddd0086f0785edc#9ba0565e8c42992dd5a994e7fddd0086f0785edc"
+source = "git+https://git.corbet.ch/corbet-ai/caii.git?rev=dcc5c86111e3581db691b1f67b1a86b9923e2d8a#dcc5c86111e3581db691b1f67b1a86b9923e2d8a"
 dependencies = [
  "serde",
  "serde_json",
@@ -274,7 +273,7 @@ dependencies = [
 [[package]]
 name = "caio"
 version = "0.1.0"
-source = "git+https://git.corbet.ch/corbet-ai/caio.git?rev=529902ec216cc79a9c96d21674ffc7df06636a22#529902ec216cc79a9c96d21674ffc7df06636a22"
+source = "git+https://git.corbet.ch/corbet-ai/caio.git?rev=b1e21d357824762f3332a1304c66fa578491222f#b1e21d357824762f3332a1304c66fa578491222f"
 dependencies = [
  "anyhow",
  "caih",
@@ -285,9 +284,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "caip"
+version = "0.1.0"
+source = "git+https://git.corbet.ch/corbet-ai/caip.git?rev=630bbbae0ac9bf93fe40050ce10b8c1e002c1ac3#630bbbae0ac9bf93fe40050ce10b8c1e002c1ac3"
+dependencies = [
+ "anyhow",
+ "caiv",
+ "clap",
+ "serde",
+ "serde_json",
+ "toml",
+]
+
+[[package]]
 name = "cais"
 version = "0.1.0"
-source = "git+https://git.corbet.ch/corbet-ai/cais.git?rev=af12361133ee9408021e1115f311c58d01eab706#af12361133ee9408021e1115f311c58d01eab706"
+source = "git+https://git.corbet.ch/corbet-ai/cais.git?rev=f00d3c1ec854fca4b4de8c8370e3f8956436fe98#f00d3c1ec854fca4b4de8c8370e3f8956436fe98"
 dependencies = [
  "anyhow",
  "caih",
@@ -300,12 +312,11 @@ dependencies = [
 [[package]]
 name = "caiu"
 version = "0.1.0"
-source = "git+https://git.corbet.ch/corbet-ai/caiu.git?rev=6c525371d1f30136b5f7512544f0921245274780#6c525371d1f30136b5f7512544f0921245274780"
+source = "git+https://git.corbet.ch/corbet-ai/caiu.git?rev=707e5ca73e33bdbc92b4b38d383d01f50b507a81#707e5ca73e33bdbc92b4b38d383d01f50b507a81"
 dependencies = [
  "anyhow",
  "caie",
  "caih",
- "libc",
  "serde",
  "serde_json",
 ]
@@ -313,7 +324,7 @@ dependencies = [
 [[package]]
 name = "caiv"
 version = "0.1.0"
-source = "git+https://git.corbet.ch/corbet-ai/caiv.git?rev=42ba29ae603609dc9e62656d57f6204c2deda2b4#42ba29ae603609dc9e62656d57f6204c2deda2b4"
+source = "git+https://git.corbet.ch/corbet-ai/caiv.git?rev=d026405496fc9bc8e1f14e31a5d936d60f871295#d026405496fc9bc8e1f14e31a5d936d60f871295"
 dependencies = [
  "anyhow",
  "caio",
@@ -337,7 +348,7 @@ dependencies = [
 [[package]]
 name = "caiz"
 version = "0.1.0"
-source = "git+https://git.corbet.ch/corbet-ai/caiz.git?rev=506b3f1ed939c05602f8dd7e3d4319c039a7a68d#506b3f1ed939c05602f8dd7e3d4319c039a7a68d"
+source = "git+https://git.corbet.ch/corbet-ai/caiz.git?rev=e6a10602448b4b75b1783f86fd1dd8650b129a08#e6a10602448b4b75b1783f86fd1dd8650b129a08"
 dependencies = [
  "anyhow",
  "clap",
@@ -450,10 +461,91 @@ dependencies = [
 ]
 
 [[package]]
+name = "darling"
+version = "0.24.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ed17f5901b6630b993ca003def43f2f8ef4014fc13b047b57aad617ff32bc2ec"
+dependencies = [
+ "darling_core",
+ "darling_macro",
+]
+
+[[package]]
+name = "darling_core"
+version = "0.24.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6837e2cf7485aaae18f86181d2f0e9a7ed297a025e220aeabf63fdebd3a2ddff"
+dependencies = [
+ "ident_case",
+ "proc-macro2",
+ "quote",
+ "strsim",
+ "syn 3.0.10",
+]
+
+[[package]]
+name = "darling_macro"
+version = "0.24.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2ac7135c3ef02b2f7833bbeb1be5ba7f966dcde8a87c6b87f65a778d71a02785"
+dependencies = [
+ "darling_core",
+ "quote",
+ "syn 3.0.10",
+]
+
+[[package]]
 name = "data-encoding"
 version = "2.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4583a4551df46e2792f82ceeac45e850d2e2d5debba0b91f102385cda5b11f06"
+
+[[package]]
+name = "diesel"
+version = "2.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1ac315e5813dd853251e69c1606af087992f6018c73a9e9d19d3b75ff676d35e"
+dependencies = [
+ "diesel_derives",
+ "downcast-rs",
+ "jiff",
+ "serde_json",
+ "sqlstate",
+]
+
+[[package]]
+name = "diesel_attribute_parser"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "de6c008369e0bc4e26f385874b8d1da517112b4ebe2f8e6b1e3331c781039d71"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+]
+
+[[package]]
+name = "diesel_derives"
+version = "2.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bc832d4506caa226aca5e05ac947428b5896643aa9105fa11ee1c716f2def476"
+dependencies = [
+ "diesel_attribute_parser",
+ "diesel_table_macro_syntax",
+ "dsl_auto_type",
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+]
+
+[[package]]
+name = "diesel_table_macro_syntax"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d05c7977b58892eda3f17d46fd57fb23e865d1e54f59b224a6cc09935013747c"
+dependencies = [
+ "syn 3.0.10",
+]
 
 [[package]]
 name = "digest"
@@ -467,11 +559,38 @@ dependencies = [
 ]
 
 [[package]]
-name = "email_address"
-version = "0.2.10"
+name = "downcast-rs"
+version = "2.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5ab6bbd053d3cdc62ba3de82aae11530a97bbd5b3a572fbdbcd0f0e545e3ff21"
+checksum = "117240f60069e65410b3ae1bb213295bd828f707b5bec6596a1afc8793ce0cbc"
+
+[[package]]
+name = "dsl_auto_type"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cc51ea5a4c1cfac05a51e51cdbb6a5471bbb88091fcb045a27ff13b38e9a3204"
 dependencies = [
+ "darling",
+ "either",
+ "heck",
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+]
+
+[[package]]
+name = "either"
+version = "1.19.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
+
+[[package]]
+name = "email_address"
+version = "0.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5ac312ad587ffc81c0295a636520aff8b16a5f925c2a9f6a6b2f40453c25b1bc"
+dependencies = [
+ "diesel",
  "serde",
 ]
 
@@ -593,6 +712,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "ident_case"
+version = "1.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b9e0384b61958566e926dc50660321d12159025e767c18e043daf26b70104c39"
+
+[[package]]
 name = "indexmap"
 version = "2.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -615,6 +740,41 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
+name = "jiff"
+version = "1.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9d5393684dfd5427b4d4082e58d89fcbf1d7ed781ccb099fa4abd2274a77c2ec"
+dependencies = [
+ "jiff-core",
+ "jiff-static",
+ "log",
+ "portable-atomic",
+ "portable-atomic-util",
+ "serde_core",
+]
+
+[[package]]
+name = "jiff-core"
+version = "1.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b1f918f02a7e79250969f68b51dd20caaf737427f9d48d66067690338cbce62c"
+dependencies = [
+ "log",
+]
+
+[[package]]
+name = "jiff-static"
+version = "1.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b59343d353d716f83000dd6cb7aad197cdb44001e4ada78d71f93d4e57bb851b"
+dependencies = [
+ "jiff-core",
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+]
+
+[[package]]
 name = "js-sys"
 version = "0.3.108"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -627,9 +787,9 @@ dependencies = [
 
 [[package]]
 name = "jsonschema"
-version = "0.67.0"
+version = "0.68.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "061b5844292e0a0d04dd380535a212efb4bf30a8fc1bb08bbef2a91f2dd880fd"
+checksum = "0bde09721535a56a68031fd6ff75500413f23945ddc8b27f4581aa2d3c60bf58"
 dependencies = [
  "ahash",
  "bytecount",
@@ -655,9 +815,9 @@ dependencies = [
 
 [[package]]
 name = "jsonschema-graph"
-version = "0.67.0"
+version = "0.68.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "562c65aecec1eaa9953d8e7bda8d1c45a62f99a25604bd40d7fb25013c9f185d"
+checksum = "854a083fe3af81d6798a6daf1e1b9f531f72056e265554c95bd4da4b84c619f7"
 dependencies = [
  "ahash",
  "jsonschema-value",
@@ -667,18 +827,18 @@ dependencies = [
 
 [[package]]
 name = "jsonschema-regex"
-version = "0.67.0"
+version = "0.68.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5b5be83ca0dc377cc2faa38cfe82265c72a27fb84f520c86f0c3840624320b45"
+checksum = "0ebd53ca62dedb2970a7a9c09a3987ef9ea52f5974febbf3e62c17585e0fdc2f"
 dependencies = [
  "regex-syntax",
 ]
 
 [[package]]
 name = "jsonschema-value"
-version = "0.67.0"
+version = "0.68.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "19679c4dfd7c10a27432b8159b09c5ab068b16e3f4d345553923cf52b5faaec2"
+checksum = "6551a557d619e698c982358d9d40a5fd4e3fbe871ec3293fc4d17444e9476847"
 dependencies = [
  "ahash",
  "bytecount",
@@ -708,6 +868,12 @@ checksum = "224399e74b87b5f3557511d98dff8b14089b3dadafcab6bb93eab67d3aace965"
 dependencies = [
  "scopeguard",
 ]
+
+[[package]]
+name = "log"
+version = "0.4.35"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "memchr"
@@ -813,6 +979,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
+name = "portable-atomic"
+version = "1.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "05c8b63e8d9609db387f0324918f81d68fe27748f084ef092fb35954d0539a85"
+
+[[package]]
+name = "portable-atomic-util"
+version = "0.2.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "10ab3eb7f3becc3a1cbc4f2c6f20267996cfc1a6467a873763411b136a122715"
+dependencies = [
+ "portable-atomic",
+]
+
+[[package]]
 name = "proc-macro2"
 version = "1.0.107"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -867,9 +1048,9 @@ dependencies = [
 
 [[package]]
 name = "referencing"
-version = "0.67.0"
+version = "0.68.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "99d1575e5d3d1e095cf0ef4921d921074813f9599aa22ce3b2b9ed70a07d7c2d"
+checksum = "2623d13b3da649916a37e147e99adabca3e52770095f351474e2e00c6d60e2ec"
 dependencies = [
  "ahash",
  "fluent-uri",
@@ -1064,6 +1245,12 @@ name = "smallvec"
 version = "1.16.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a45c9b37f353e2af7d6d19bee9af91fb0c46dec0cdf92fa014e882ee916cb56b"
+
+[[package]]
+name = "sqlstate"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "858cea190fe7555971c35a5eb336858f1bf962a2bd7ceb8704fb1759b36af2cd"
 
 [[package]]
 name = "strsim"

@@ -14,4 +14,4 @@ pub mod approval;
 pub mod job;
 mod job_files;
 pub mod run;
-pub mod table;
+pub use caiu::table;
