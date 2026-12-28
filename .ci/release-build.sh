@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The file of a cai release, made by the release run (`cidr release build`; the tests ran on the commit):
 #   cai   one static x86_64 Linux binary with the default commands (musl, linked by the toolchain's own rust-lld), named
-#          cai-v<version>-x86_64-unknown-linux-musl. Its declaration directories (v/, a/, p/, b/cases/) are not part of the release.
+#          cai-v<version>-x86_64-unknown-linux-musl. Its declaration directories (v/, a/, p/, cases/) are not part of the release.
 # The version and the output directory come from the release run; promotion adds SHA256SUMS.
 set -euo pipefail
 : "${CIDR_RELEASE_DIR:?run by cidr release build}"

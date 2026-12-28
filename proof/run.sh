@@ -39,7 +39,7 @@ print(f"tier-only deep offers: {len(offers)} verified")
 '
 
 echo "== cai import, farm, harnesses, kinds =="
-"$CAI" import i/tests/fixtures/models_dev.json i/tests/fixtures/litellm.json 2030-12-20T00:00:00Z | python3 -I -c '
+"$CAI" import tests/fixtures/models_dev.json tests/fixtures/litellm.json 2030-12-20T00:00:00Z | python3 -I -c '
 import json, sys
 rows = [json.loads(line) for line in sys.stdin if line.strip()]
 assert len(rows) > 0 and all(r["fetched_at"] == "2030-12-20T00:00:00Z" for r in rows)
@@ -752,9 +752,9 @@ print("order this-tier-wait: ok")
 # deadline-then-upgrade with exhausted fast tier (fresh observations!).
 mkdir -p "$TMP/wait_state"
 python3 -I -c '
-import calendar, json, sys, time
+import json, sys, time
 now = int(time.time())
-reset_ep = calendar.timegm((2026, 12, 27, 0, 0, 0, 0, 0, 0))
+reset_ep = now + 86400
 cache = {
   "schema_version": 2,
   "entries": {
@@ -817,6 +817,13 @@ for blob in (text, stdout):
     for forbidden in ("dXNlcjpwYXNz", "customtok", "SECRET_BRIEF_TOKEN_ABC"):
         assert forbidden not in blob, (forbidden, blob)
 all_rows = [json.loads(l) for l in text.splitlines() if l.strip()]
+first_line = stdout.splitlines()[0].split()
+assert first_line[0] == "order" and first_line[1] == "o-proof-1", first_line
+assert first_line[2] == "slice" and first_line[3] == "o-proof-1", first_line
+assert first_line[4] == "request" and first_line[5].startswith("r-"), first_line
+req_id = first_line[5]
+for r in all_rows:
+    assert r["order_id"] == "o-proof-1" and r["slice_id"] == "o-proof-1" and r["request_id"] == req_id, r
 rows = [r for r in all_rows if not r.get("inflight")]
 assert len(rows) == 4, rows
 assert rows[0]["attempt"] == 1 and rows[0]["pass"] is False and rows[0]["error"] == {"kind": "rate_limit"}, rows[0]
@@ -861,26 +868,38 @@ assert len(rows) == 1 and rows[0]["pass"] is True and rows[0]["model"] == "m-fas
 print("eval quota admission & protected reserve enforcement: ok")
 ' "$EVAL_RES"
 
-echo "== offline cai verdict + report join (cost per landed order, rounds) =="
+echo "== offline cai verdict + outcome + report join (cost per landed order, rounds) =="
 EVENTS="$TMP/events.jsonl"
-"$CAI" verdict o-proof-1 FIX --by reviewer-proto --events "$EVENTS"
-"$CAI" verdict o-proof-1 LAND --by reviewer-proto --events "$EVENTS"
-if "$CAI" verdict o-proof-1 MAYBE --by reviewer-proto --events "$EVENTS" >/dev/null 2>&1; then
+SLICE_ID="$(printf '%s\n' "$RUN_OUT" | python3 -I -c 'import sys; print(sys.stdin.readline().split()[3])')"
+REQUEST_ID="$(printf '%s\n' "$RUN_OUT" | python3 -I -c 'import sys; print(sys.stdin.readline().split()[5])')"
+BASE_COMMIT="1111111111111111111111111111111111111111"
+TIP_COMMIT="2222222222222222222222222222222222222222"
+LANDED_COMMIT="3333333333333333333333333333333333333333"
+"$CAI" verdict o-proof-1 FIX --by reviewer@git.example.org --slice-id "$SLICE_ID" --request-id "$REQUEST_ID" \
+  --base "$BASE_COMMIT" --tip "$TIP_COMMIT" --maker beta --session-id s-proof-1 --events "$EVENTS"
+"$CAI" verdict o-proof-1 LAND --by reviewer@git.example.org --slice-id "$SLICE_ID" --request-id "$REQUEST_ID" \
+  --base "$BASE_COMMIT" --tip "$TIP_COMMIT" --maker beta --session-id s-proof-2 --events "$EVENTS"
+if "$CAI" verdict o-proof-1 MAYBE --by reviewer@git.example.org --slice-id "$SLICE_ID" --request-id "$REQUEST_ID" --events "$EVENTS" >/dev/null 2>&1; then
   echo "FAIL: invalid verdict accepted" >&2; exit 1
 fi
+printf '{"version":1,"order_id":"o-proof-1","slice_id":"%s","request_id":"%s","landed_commit":"%s"}\n' \
+  "$SLICE_ID" "$REQUEST_ID" "$LANDED_COMMIT" | "$CAI" outcome --events "$EVENTS"
 REPORT_OUT="$("$CAI" report --runs "$RUNS" --results "$TMP/none.jsonl" --events "$EVENTS")"
 printf '%s\n' "$REPORT_OUT"
 printf '%s' "$REPORT_OUT" | python3 -I -c '
 import sys
 out = sys.stdin.read()
 assert "cost/pass" in out and "cost/landed" in out and "rounds/order" in out, out
-lines = [l for l in out.splitlines() if "priv-acc/m-fast" in l]
-assert lines, out
-# Winning offer (priv-acc/m-fast) carries landed=1 and rounds/order 2.0 (FIX then LAND);
-# the failed free offers carry landed=0.
-winner = lines[0]
-assert " 1 " in winner or winner.rstrip().endswith("1") or "landed" in winner.lower(), winner
-print("report verdict join columns + winner attribution: ok")
+# Offer rows only; the last two columns are `landed` and `rounds/order`.
+rows = [r for r in (l.split() for l in out.splitlines()) if len(r) > 3 and r[2].count("/") >= 2]
+assert len(rows) == 4, out
+by_offer = {r[2]: r[-2:] for r in rows}
+winner_key = [k for k in by_offer if "priv-acc/m-fast/" in k]
+assert len(winner_key) == 1 and by_offer[winner_key[0]] == ["1", "0.0"], out
+assert by_offer["free-acc/auto/run-429"] == ["0", "2.0"], out
+others = [v for k, v in by_offer.items() if k not in (winner_key[0], "free-acc/auto/run-429")]
+assert others == [["0", "0.0"], ["0", "0.0"]], out
+print("report verdict + outcome join (landed=1 on winner, rounds/order=2.0 on starter): ok")
 '
 python3 -I -c '
 import sys

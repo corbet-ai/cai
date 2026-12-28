@@ -5,6 +5,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use sha2::{Digest, Sha256};
+
 const CAI_BIN: &str = env!("CARGO_BIN_EXE_cai");
 
 fn write_exe(path: &Path, script: &str) {
@@ -18,87 +20,9 @@ fn write_exe(path: &Path, script: &str) {
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
-    sha256(bytes).iter().map(|b| format!("{b:02x}")).collect()
-}
-
-fn sha256(data: &[u8]) -> Vec<u8> {
-    const K: [u32; 64] = [
-        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
-        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
-        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
-        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
-        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
-        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
-        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
-        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
-        0xc67178f2,
-    ];
-    let mut h: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
-        0x5be0cd19,
-    ];
-    let bitlen = (data.len() as u64).wrapping_mul(8);
-    let mut msg = data.to_vec();
-    msg.push(0x80);
-    while msg.len() % 64 != 56 {
-        msg.push(0);
-    }
-    msg.extend_from_slice(&bitlen.to_be_bytes());
-    for chunk in msg.chunks(64) {
-        let mut w = [0u32; 64];
-        for i in 0..16 {
-            w[i] = u32::from_be_bytes([
-                chunk[i * 4],
-                chunk[i * 4 + 1],
-                chunk[i * 4 + 2],
-                chunk[i * 4 + 3],
-            ]);
-        }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16]
-                .wrapping_add(s0)
-                .wrapping_add(w[i - 7])
-                .wrapping_add(s1);
-        }
-        let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh) =
-            (h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]);
-        for i in 0..64 {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ (!e & g);
-            let t1 = hh
-                .wrapping_add(s1)
-                .wrapping_add(ch)
-                .wrapping_add(K[i])
-                .wrapping_add(w[i]);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let t2 = s0.wrapping_add(maj);
-            hh = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(t1);
-            d = c;
-            c = b;
-            b = a;
-            a = t1.wrapping_add(t2);
-        }
-        h[0] = h[0].wrapping_add(a);
-        h[1] = h[1].wrapping_add(b);
-        h[2] = h[2].wrapping_add(c);
-        h[3] = h[3].wrapping_add(d);
-        h[4] = h[4].wrapping_add(e);
-        h[5] = h[5].wrapping_add(f);
-        h[6] = h[6].wrapping_add(g);
-        h[7] = h[7].wrapping_add(hh);
-    }
-    let mut out = Vec::new();
-    for v in h {
-        out.extend_from_slice(&v.to_be_bytes());
-    }
-    out
+    let mut h = Sha256::new();
+    h.update(bytes);
+    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn minimal_card(
@@ -297,6 +221,17 @@ model = "m1"
     }
 }
 
+/// A fixture whose harness writes the log the fixture names: a start cannot go unseen.
+fn logging_fixture(form: &str) -> Fixture {
+    let mut fx = fixture(form, "", "");
+    fx.harness_log = fx.dir.path().join("harness.log");
+    write_exe(
+        &fx.bin.join("stubbin"),
+        &good_harness_script(&fx.harness_log),
+    );
+    fx
+}
+
 fn request_json(fx: &Fixture, brief_sha: &str, extra: &str) -> PathBuf {
     let input_content = b"reference-bytes";
     let input_path = fx.work_req.join("inputs/ref.txt");
@@ -408,9 +343,16 @@ fn good_path_writes_answer_and_result_and_uses_cage() {
     );
     assert!(cage_line.contains("stubbin"), "cage args: {cage_line}");
     assert!(cage_line.contains("--model m1"), "cage args: {cage_line}");
-    // The journal never carries the answer text.
+    // The journal never carries the answer text, and uses the request's own three ids.
     let journal = fs::read_to_string(fx.dir.path().join("runs.jsonl")).unwrap();
     assert!(!journal.contains("hello answer"), "journal: {journal}");
+    assert!(!journal.is_empty());
+    for line in journal.lines() {
+        let row: serde_json::Value = serde_json::from_str(line).unwrap();
+        assert_eq!(row["order_id"], "ord-0001", "{row}");
+        assert_eq!(row["slice_id"], "slc-0001", "{row}");
+        assert_eq!(row["request_id"], "req-0001", "{row}");
+    }
     // The brief the model got lists the inputs.
     let brief = fs::read_to_string(out.join("work/brief.md")).unwrap();
     assert!(brief.contains("- inputs/inputs/ref.txt (reference)"));
@@ -422,11 +364,7 @@ fn good_path_writes_answer_and_result_and_uses_cage() {
 
 #[test]
 fn paid_price_limit_is_no_offer_and_never_starts() {
-    let fx = fixture(
-        "subscription",
-        &good_harness_script(Path::new("/tmp/nope.log")),
-        "",
-    );
+    let fx = logging_fixture("subscription");
     let brief_sha = sha256_hex(b"do the work\n");
     let req = request_json(
         &fx,
@@ -445,11 +383,7 @@ fn paid_price_limit_is_no_offer_and_never_starts() {
 
 #[test]
 fn any_price_limit_is_no_offer_and_never_starts() {
-    let fx = fixture(
-        "subscription",
-        &good_harness_script(Path::new("/tmp/nope.log")),
-        "",
-    );
+    let fx = logging_fixture("subscription");
     let brief_sha = sha256_hex(b"do the work\n");
     let req = request_json(&fx, &brief_sha, ",\n  \"price_limit\": \"any\"");
     let out = fx.dir.path().join("out");
@@ -457,15 +391,12 @@ fn any_price_limit_is_no_offer_and_never_starts() {
     assert_eq!(output.status.code(), Some(1));
     assert_eq!(read_result(&out)["execution"], "no_offer");
     assert!(!fx.cage_log.exists());
+    assert!(!fx.harness_log.exists());
 }
 
 #[test]
 fn workspace_is_no_offer_and_never_starts() {
-    let fx = fixture(
-        "subscription",
-        &good_harness_script(Path::new("/tmp/nope.log")),
-        "",
-    );
+    let fx = logging_fixture("subscription");
     let brief_sha = sha256_hex(b"do the work\n");
     let req = request_json(
         &fx,
@@ -478,15 +409,12 @@ fn workspace_is_no_offer_and_never_starts() {
     assert_eq!(read_result(&out)["execution"], "no_offer");
     assert!(String::from_utf8_lossy(&output.stderr).contains("repository is not possible yet"));
     assert!(!fx.cage_log.exists());
+    assert!(!fx.harness_log.exists());
 }
 
 #[test]
 fn repository_is_no_offer_and_never_starts() {
-    let fx = fixture(
-        "subscription",
-        &good_harness_script(Path::new("/tmp/nope.log")),
-        "",
-    );
+    let fx = logging_fixture("subscription");
     let brief_sha = sha256_hex(b"do the work\n");
     let req = request_json(
         &fx,
@@ -498,15 +426,12 @@ fn repository_is_no_offer_and_never_starts() {
     assert_eq!(output.status.code(), Some(1));
     assert_eq!(read_result(&out)["execution"], "no_offer");
     assert!(!fx.cage_log.exists());
+    assert!(!fx.harness_log.exists());
 }
 
 #[test]
 fn credits_alone_is_no_offer_and_never_starts() {
-    let fx = fixture(
-        "credits",
-        &good_harness_script(Path::new("/tmp/nope.log")),
-        "",
-    );
+    let fx = logging_fixture("credits");
     let brief_sha = sha256_hex(b"do the work\n");
     let req = request_json(&fx, &brief_sha, "");
     let out = fx.dir.path().join("out");
@@ -524,11 +449,7 @@ fn credits_alone_is_no_offer_and_never_starts() {
 
 #[test]
 fn metered_alone_is_no_offer_and_never_starts() {
-    let fx = fixture(
-        "metered",
-        &good_harness_script(Path::new("/tmp/nope.log")),
-        "",
-    );
+    let fx = logging_fixture("metered");
     let brief_sha = sha256_hex(b"do the work\n");
     let req = request_json(&fx, &brief_sha, "");
     let out = fx.dir.path().join("out");
@@ -541,6 +462,7 @@ fn metered_alone_is_no_offer_and_never_starts() {
     );
     assert_eq!(read_result(&out)["execution"], "no_offer");
     assert!(!fx.cage_log.exists());
+    assert!(!fx.harness_log.exists());
 }
 
 #[test]
@@ -548,11 +470,7 @@ fn unknown_zone_is_no_offer_and_never_starts() {
     // The schema allows only the three zones; an unknown zone is refused by
     // validation (exit 2, no result). The job code maps any other zone string
     // to no_offer as defence in depth.
-    let fx = fixture(
-        "subscription",
-        &good_harness_script(Path::new("/tmp/nope.log")),
-        "",
-    );
+    let fx = logging_fixture("subscription");
     let brief_sha = sha256_hex(b"do the work\n");
     let mut req = request_json(&fx, &brief_sha, "");
     let body = fs::read_to_string(&req)
@@ -564,16 +482,13 @@ fn unknown_zone_is_no_offer_and_never_starts() {
     assert_eq!(output.status.code(), Some(2));
     assert!(!out.join("result.json").exists());
     assert!(!fx.cage_log.exists());
+    assert!(!fx.harness_log.exists());
     let _ = &mut req;
 }
 
 #[test]
 fn unknown_kind_is_no_offer_and_never_starts() {
-    let fx = fixture(
-        "subscription",
-        &good_harness_script(Path::new("/tmp/nope.log")),
-        "",
-    );
+    let fx = logging_fixture("subscription");
     let brief_sha = sha256_hex(b"do the work\n");
     let req = request_json(&fx, &brief_sha, "");
     let body = fs::read_to_string(&req)
@@ -585,6 +500,7 @@ fn unknown_kind_is_no_offer_and_never_starts() {
     assert_eq!(output.status.code(), Some(1));
     assert_eq!(read_result(&out)["execution"], "no_offer");
     assert!(!fx.cage_log.exists());
+    assert!(!fx.harness_log.exists());
 }
 
 #[test]
@@ -628,11 +544,7 @@ fn timeout_is_timed_out() {
 
 #[test]
 fn symlinked_input_is_refused_and_never_starts() {
-    let fx = fixture(
-        "subscription",
-        &good_harness_script(Path::new("/tmp/nope.log")),
-        "",
-    );
+    let fx = logging_fixture("subscription");
     let brief_sha = sha256_hex(b"do the work\n");
     let req = request_json(&fx, &brief_sha, "");
     // Replace the input file with a symlink to a target outside the request dir.
@@ -652,11 +564,7 @@ fn symlinked_input_is_refused_and_never_starts() {
 
 #[test]
 fn symlinked_input_directory_is_refused_and_never_starts() {
-    let fx = fixture(
-        "subscription",
-        &good_harness_script(Path::new("/tmp/nope.log")),
-        "",
-    );
+    let fx = logging_fixture("subscription");
     let brief_sha = sha256_hex(b"do the work\n");
     let req = request_json(&fx, &brief_sha, "");
     let real = fx.dir.path().join("real-inputs");
@@ -670,15 +578,12 @@ fn symlinked_input_directory_is_refused_and_never_starts() {
     let output = run_job(&fx, &req, &out);
     assert_eq!(output.status.code(), Some(2));
     assert!(!fx.cage_log.exists());
+    assert!(!fx.harness_log.exists());
 }
 
 #[test]
 fn wrong_hash_is_refused_and_never_starts() {
-    let fx = fixture(
-        "subscription",
-        &good_harness_script(Path::new("/tmp/nope.log")),
-        "",
-    );
+    let fx = logging_fixture("subscription");
     let req = request_json(&fx, &"0".repeat(64), "");
     let out = fx.dir.path().join("out");
     let output = run_job(&fx, &req, &out);
@@ -693,11 +598,7 @@ fn wrong_hash_is_refused_and_never_starts() {
 
 #[test]
 fn wrong_input_hash_is_refused_and_never_starts() {
-    let fx = fixture(
-        "subscription",
-        &good_harness_script(Path::new("/tmp/nope.log")),
-        "",
-    );
+    let fx = logging_fixture("subscription");
     let brief_sha = sha256_hex(b"do the work\n");
     let req = request_json(&fx, &brief_sha, "");
     // Corrupt the input after the request was written.
@@ -706,6 +607,7 @@ fn wrong_input_hash_is_refused_and_never_starts() {
     let output = run_job(&fx, &req, &out);
     assert_eq!(output.status.code(), Some(2));
     assert!(!fx.cage_log.exists());
+    assert!(!fx.harness_log.exists());
 }
 
 #[test]
@@ -733,11 +635,7 @@ fn confined_launch_runs_inside_cage() {
 
 #[test]
 fn existing_out_dir_is_refused() {
-    let fx = fixture(
-        "subscription",
-        &good_harness_script(Path::new("/tmp/nope.log")),
-        "",
-    );
+    let fx = logging_fixture("subscription");
     let brief_sha = sha256_hex(b"do the work\n");
     let req = request_json(&fx, &brief_sha, "");
     let out = fx.dir.path().join("out");
@@ -745,15 +643,12 @@ fn existing_out_dir_is_refused() {
     let output = run_job(&fx, &req, &out);
     assert_eq!(output.status.code(), Some(2));
     assert!(!fx.cage_log.exists());
+    assert!(!fx.harness_log.exists());
 }
 
 #[test]
 fn invalid_request_is_refused_without_result() {
-    let fx = fixture(
-        "subscription",
-        &good_harness_script(Path::new("/tmp/nope.log")),
-        "",
-    );
+    let fx = logging_fixture("subscription");
     let req = fx.work_req.join("job.json");
     fs::write(&req, "{\"version\": 2}\n").unwrap();
     let out = fx.dir.path().join("out");
@@ -761,6 +656,7 @@ fn invalid_request_is_refused_without_result() {
     assert_eq!(output.status.code(), Some(2));
     assert!(!out.join("result.json").exists());
     assert!(!fx.cage_log.exists());
+    assert!(!fx.harness_log.exists());
 }
 
 /// The only offer runs into its quota and the order would rather wait: the sender learns that it
@@ -877,4 +773,363 @@ fn a_signal_gives_cancelled_with_the_model_that_ran() {
     let result = read_result(&out);
     assert_eq!(result["execution"], "cancelled");
     assert_eq!(result["model"], "m1");
+}
+
+/// Width and height are all a PNG needs to be measured here.
+fn png(width: u32, height: u32) -> Vec<u8> {
+    [
+        b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".as_slice(),
+        &width.to_be_bytes(),
+        &height.to_be_bytes(),
+    ]
+    .concat()
+}
+
+/// Shell words that write `bytes` to `path`.
+fn put(path: &str, bytes: &[u8]) -> String {
+    let escaped: String = bytes.iter().map(|b| format!("\\{b:03o}")).collect();
+    format!("printf '{escaped}' > '{path}'\n")
+}
+
+const REPLY: &str = r#"printf '%s' '{"result":"","session_id":"ses-f","usage":{"input_tokens":1,"output_tokens":1}}'"#;
+
+/// A harness that notes its model in `log`, runs `body` and answers with no words.
+fn file_harness(fx: &Fixture, body: &str) {
+    let script = format!(
+        "#!/usr/bin/env bash\nprintf '%s\\n' \"$2\" >> \"{}\"\ncat > /dev/null\n{body}\n{REPLY}\n",
+        fx.harness_log.display()
+    );
+    write_exe(&fx.bin.join("stubbin"), &script);
+}
+
+fn file_fixture(body: &str) -> Fixture {
+    let fx = logging_fixture("subscription");
+    file_harness(&fx, body);
+    fx
+}
+
+fn add_second_model(fx: &Fixture) {
+    let mut vendor = fs::read_to_string(fx.v.join("vend.toml")).unwrap();
+    vendor.push_str(
+        "[[models]]\nid = \"m2\"\nmaker = \"mk1\"\naccess = [\"a1\"]\nquota_group = \"g1\"\n",
+    );
+    fs::write(fx.v.join("vend.toml"), vendor).unwrap();
+    let kind = fx.p.join("kinds/rote.toml");
+    let mut text = fs::read_to_string(&kind).unwrap();
+    text.push_str("[[tiers.candidates]]\naccount = \"acc1\"\nmodel = \"m2\"\n");
+    fs::write(kind, text).unwrap();
+}
+
+/// Run a request with `extra` fields; the exit code, the result and the output folder.
+fn order(fx: &Fixture, extra: &str) -> (i32, serde_json::Value, PathBuf) {
+    let req = request_json(fx, &sha256_hex(b"do the work\n"), extra);
+    let out = fx.dir.path().join("out");
+    let output = run_job(fx, &req, &out);
+    eprintln!("{}", String::from_utf8_lossy(&output.stderr));
+    (output.status.code().unwrap(), read_result(&out), out)
+}
+
+const ONE_PNG: &str =
+    r#", "want": {"media_types": ["image/png"], "count": 1, "aspect": "16:9", "min_width": 640}"#;
+
+#[test]
+fn wanted_files_come_back_measured_and_the_brief_says_what_was_wanted() {
+    let picture = png(1280, 720);
+    let fx = file_fixture(&put("files/my cover.bin", &picture));
+    let (code, result, out) = order(&fx, &format!(r#"{ONE_PNG}, "seed": 7"#));
+    assert_eq!(code, 0);
+    assert_eq!(result["execution"], "completed");
+    assert_eq!(result["session_id"], "ses-f");
+    assert_eq!(
+        result["outputs"],
+        serde_json::json!([{
+            "path": "files/my_cover.bin",
+            "sha256": sha256_hex(&picture),
+            "media_type": "image/png",
+            "size": picture.len(),
+            "width": 1280,
+            "height": 720,
+        }])
+    );
+    assert!(result.get("output").is_none());
+    assert_eq!(fs::read(out.join("files/my_cover.bin")).unwrap(), picture);
+    let brief = fs::read_to_string(out.join("work/brief.md")).unwrap();
+    assert!(brief.starts_with("do the work\n"), "{brief}");
+    for line in [
+        "- number of files: 1\n",
+        "- media type: image/png\n",
+        "- shape (width:height): 16:9\n",
+        "- width: at least 640 pixels\n",
+        "- seed: 7\n",
+        "folder `files/`",
+    ] {
+        assert!(brief.contains(line), "{line:?} in {brief}");
+    }
+    assert!(!brief.contains("seconds") && !brief.contains("voice"));
+}
+
+#[test]
+fn a_file_that_misses_a_wish_fails_the_attempt() {
+    let good = png(1280, 720);
+    let cases = [
+        ("shape", put("files/a.png", &png(720, 720))),
+        ("narrow", put("files/a.png", &png(320, 180))),
+        ("type", put("files/a.png", b"OggS\0")),
+        ("unknown", put("files/a.png", b"a picture, honestly")),
+        ("none", String::new()),
+        (
+            "too many",
+            put("files/a.png", &good) + &put("files/b.png", &good),
+        ),
+        ("folder", "mkdir files/a.png".to_owned()),
+        (
+            "link",
+            put("real.png", &good) + "ln -s ../real.png files/a.png",
+        ),
+        (
+            "second name",
+            put("real.png", &good) + "ln real.png files/a.png",
+        ),
+        (
+            "linked folder",
+            "mkdir other\n".to_owned()
+                + &put("other/a.png", &good)
+                + "rmdir files\nln -s other files",
+        ),
+    ];
+    for (what, body) in cases {
+        let fx = file_fixture(&body);
+        let (code, result, out) = order(&fx, ONE_PNG);
+        assert_eq!(code, 1, "{what}");
+        assert_eq!(result["execution"], "failed", "{what}");
+        assert_eq!(result["failure_class"], "harness", "{what}");
+        assert!(result.get("outputs").is_none(), "{what}");
+        assert!(!out.join("files").exists(), "{what}");
+        let journal = fs::read_to_string(fx.dir.path().join("runs.jsonl")).unwrap();
+        let last: serde_json::Value =
+            serde_json::from_str(journal.lines().last().unwrap()).unwrap();
+        assert_eq!(last["pass"], false, "{what}: {last}");
+    }
+}
+
+#[test]
+fn exact_size_and_length_are_checked_where_they_can_be_measured() {
+    let exact =
+        r#", "want": {"media_types": ["image/png"], "count": 1, "width": 64, "height": 32}"#;
+    for (height, code) in [(32, 0), (33, 1)] {
+        let fx = file_fixture(&put("files/a.png", &png(64, height)));
+        assert_eq!(order(&fx, exact).0, code, "height {height}");
+    }
+    // Two seconds of sound at 100 bytes a second.
+    let wav = [
+        b"RIFF\0\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x64\0\0\0\x64\0\0\0\x01\0\x08\0".as_slice(),
+        b"data\xc8\0\0\0",
+        &[0; 200],
+    ]
+    .concat();
+    for (seconds, code) in [("2.05", 0), ("3", 1)] {
+        let fx = file_fixture(&put("files/a.wav", &wav));
+        let want = format!(
+            r#", "want": {{"media_types": ["audio/wav"], "count": 1, "seconds": {seconds}}}"#
+        );
+        let (got, result, _) = order(&fx, &want);
+        assert_eq!(got, code, "{seconds}");
+        if code == 0 {
+            assert_eq!(result["outputs"][0]["seconds"], 2.0);
+        }
+    }
+    // The length of an MP3 is not measured, so it is not claimed.
+    let fx = file_fixture(&put("files/a.mp3", b"ID3\x04\0\0\0\0"));
+    let want = r#", "want": {"media_types": ["audio/mpeg"], "count": 1, "seconds": 9}"#;
+    let (code, result, _) = order(&fx, want);
+    assert_eq!(code, 0);
+    assert!(result["outputs"][0].get("seconds").is_none());
+}
+
+/// The second attempt gets the original brief and inputs, and nothing the first one left.
+#[test]
+fn the_next_offer_starts_in_a_fresh_folder() {
+    let good = put("files/good.png", &png(1280, 720));
+    let bad = put("files/bad.png", &png(10, 10));
+    let body = format!(
+        "if [ \"$2\" = m1 ]; then\n{bad}echo changed > brief.md\necho changed > inputs/inputs/ref.txt\necho x > left-over\nelse\n[ ! -e left-over ] && [ ! -e files/bad.png ] && grep -q 'do the work' brief.md && grep -q reference-bytes inputs/inputs/ref.txt || exit 1\n{good}fi"
+    );
+    let fx = file_fixture(&body);
+    add_second_model(&fx);
+    let (code, result, out) = order(&fx, ONE_PNG);
+    assert_eq!(code, 0);
+    assert_eq!(result["model"], "m2");
+    assert_eq!(result["outputs"][0]["path"], "files/good.png");
+    assert_eq!(fs::read_to_string(&fx.harness_log).unwrap(), "m1\nm2\n");
+    assert!(out.join("work2/files/good.png").exists());
+    assert_eq!(fs::read_dir(out.join("files")).unwrap().count(), 1);
+}
+
+/// The same for a text order.
+#[test]
+fn a_text_retry_does_not_see_the_first_attempts_changes() {
+    let fx = logging_fixture("subscription");
+    add_second_model(&fx);
+    let script = "#!/usr/bin/env bash\ncat > /dev/null\nif [ \"$2\" = m1 ]; then echo changed > brief.md; a=''; else a=$(cat brief.md | head -1); fi\nprintf '{\"result\":\"%s\",\"session_id\":\"s\"}' \"$a\"\n";
+    write_exe(&fx.bin.join("stubbin"), script);
+    let (code, result, out) = order(&fx, "");
+    assert_eq!(code, 0);
+    assert_eq!(result["model"], "m2");
+    assert_eq!(
+        fs::read_to_string(out.join("answer.txt")).unwrap(),
+        "do the work"
+    );
+    assert!(!out.join("work2/files").exists());
+}
+
+#[test]
+fn a_named_model_is_that_model_or_no_offer() {
+    let fx = file_fixture(&put("files/a.png", &png(1280, 720)));
+    add_second_model(&fx);
+    let (code, result, _) = order(&fx, &format!(r#"{ONE_PNG}, "model": "m2""#));
+    assert_eq!(code, 0);
+    assert_eq!(result["model"], "m2");
+    assert_eq!(fs::read_to_string(&fx.harness_log).unwrap(), "m2\n");
+
+    // Asked for one that fails: no other is tried.
+    let fx = file_fixture("");
+    add_second_model(&fx);
+    let (code, result, _) = order(&fx, &format!(r#"{ONE_PNG}, "model": "m1""#));
+    assert_eq!(code, 1);
+    assert_eq!(result["execution"], "failed");
+    assert_eq!(fs::read_to_string(&fx.harness_log).unwrap(), "m1\n");
+
+    let fx = logging_fixture("subscription");
+    let (code, result, _) = order(&fx, r#", "model": "m9""#);
+    assert_eq!(code, 1);
+    assert_eq!(result["execution"], "no_offer");
+    assert!(!fx.harness_log.exists());
+}
+
+#[test]
+fn an_unknown_tier_is_no_offer() {
+    let fx = logging_fixture("subscription");
+    let req = request_json(&fx, &sha256_hex(b"do the work\n"), "");
+    let body = fs::read_to_string(&req)
+        .unwrap()
+        .replace("\"tier\": \"fast\"", "\"tier\": \"nosuchtier\"");
+    fs::write(&req, body).unwrap();
+    let out = fx.dir.path().join("out");
+    assert_eq!(run_job(&fx, &req, &out).status.code(), Some(1));
+    assert_eq!(read_result(&out)["execution"], "no_offer");
+    assert!(!fx.cage_log.exists());
+    assert!(!fx.harness_log.exists());
+}
+
+#[test]
+fn a_type_that_cannot_be_checked_is_no_offer() {
+    let fx = logging_fixture("subscription");
+    let want = r#", "want": {"media_types": ["image/gif"], "count": 1}"#;
+    let (code, result, _) = order(&fx, want);
+    assert_eq!(code, 1);
+    assert_eq!(result["execution"], "no_offer");
+    assert!(!fx.harness_log.exists());
+}
+
+fn order_with_stderr(fx: &Fixture, extra: &str) -> (i32, serde_json::Value, PathBuf, String) {
+    let req = request_json(fx, &sha256_hex(b"do the work\n"), extra);
+    let out = fx.dir.path().join("out");
+    let output = run_job(fx, &req, &out);
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    (
+        output.status.code().unwrap(),
+        read_result(&out),
+        out,
+        stderr,
+    )
+}
+
+fn unchecked_lines(stderr: &str) -> Vec<&str> {
+    stderr
+        .lines()
+        .filter_map(|l| l.strip_prefix("cai job: not checked: "))
+        .collect()
+}
+
+#[test]
+fn seed_in_brief_and_unchecked_wishes_reported_on_stderr() {
+    let (_, schema) = caic::work_contract::SCHEMAS
+        .iter()
+        .find(|(name, _)| *name == "result")
+        .unwrap();
+    let validator = caic::work_contract::validator(schema).unwrap();
+
+    // Film MP4 with every wish plus seed: all appear in brief.md, all reported on stderr.
+    let fx = file_fixture(&put("files/clip.mp4", b"\0\0\0\x18ftypisom"));
+    let extra = r#", "seed": 42, "want": {"media_types": ["video/mp4"], "count": 1, "aspect": "16:9", "min_width": 640, "width": 1280, "height": 720, "seconds": 5, "tempo": 120, "sound": true, "language": "en", "voice": "alto"}"#;
+    let (code, result, out, stderr) = order_with_stderr(&fx, extra);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(validator.is_valid(&result), "{result}");
+    let brief = fs::read_to_string(out.join("work/brief.md")).unwrap();
+    assert!(brief.contains("- seed: 42\n"), "{brief}");
+    assert_eq!(
+        unchecked_lines(&stderr),
+        vec![
+            "seed",
+            "aspect",
+            "min_width",
+            "width",
+            "height",
+            "seconds",
+            "tempo",
+            "sound",
+            "language",
+            "voice",
+        ]
+    );
+
+    // Film WebM length and size are unchecked too.
+    let fx = file_fixture(&put("files/clip.webm", b"\x1a\x45\xdf\xa3\x42\x82\x84webm"));
+    let extra =
+        r#", "want": {"media_types": ["video/webm"], "count": 1, "aspect": "16:9", "seconds": 4}"#;
+    let (code, result, _, stderr) = order_with_stderr(&fx, extra);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(validator.is_valid(&result), "{result}");
+    assert_eq!(unchecked_lines(&stderr), vec!["aspect", "seconds"]);
+
+    // MP3 and OGG lengths are unchecked.
+    for (name, bytes, mime) in [
+        ("a.mp3", &b"ID3\x04\0\0\0\0"[..], "audio/mpeg"),
+        ("a.ogg", &b"OggS\0\0\0\0"[..], "audio/ogg"),
+    ] {
+        let fx = file_fixture(&put(&format!("files/{name}"), bytes));
+        let extra = format!(r#", "want": {{"media_types": ["{mime}"], "count": 1, "seconds": 3}}"#);
+        let (code, _, _, stderr) = order_with_stderr(&fx, &extra);
+        assert_eq!(code, 0, "{mime}: {stderr}");
+        assert_eq!(unchecked_lines(&stderr), vec!["seconds"], "{mime}");
+    }
+
+    // Text job with seed puts seed in brief and reports seed as not checked.
+    let fx = logging_fixture("subscription");
+    let (code, result, out, stderr) = order_with_stderr(&fx, r#", "seed": 9"#);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(validator.is_valid(&result), "{result}");
+    let brief = fs::read_to_string(out.join("work/brief.md")).unwrap();
+    assert!(brief.contains("Seed: 9\n"), "{brief}");
+    assert_eq!(unchecked_lines(&stderr), vec!["seed"]);
+
+    // Right cases: PNG dimensions and WAV length are checked, so nothing is reported unchecked.
+    let fx = file_fixture(&put("files/ok.png", &png(1280, 720)));
+    let (code, _, _, stderr) = order_with_stderr(&fx, ONE_PNG);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(unchecked_lines(&stderr).is_empty(), "{stderr}");
+
+    let wav = [
+        b"RIFF\0\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x64\0\0\0\x64\0\0\0\x01\0\x08\0".as_slice(),
+        b"data\xc8\0\0\0",
+        &[0; 200],
+    ]
+    .concat();
+    let fx = file_fixture(&put("files/ok.wav", &wav));
+    let (code, _, _, stderr) = order_with_stderr(
+        &fx,
+        r#", "want": {"media_types": ["audio/wav"], "count": 1, "seconds": 2}"#,
+    );
+    assert_eq!(code, 0, "{stderr}");
+    assert!(unchecked_lines(&stderr).is_empty(), "{stderr}");
 }

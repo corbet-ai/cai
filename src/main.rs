@@ -102,7 +102,7 @@ enum Cmd {
         /// Per-command timeout override in seconds.
         #[arg(long)]
         timeout: Option<u64>,
-        /// Emit the stable v1 JSON schema (see o/SCHEMA.md).
+        /// Emit the stable v1 JSON schema (defined by `caio`).
         #[arg(long)]
         json: bool,
     },
@@ -126,7 +126,7 @@ enum Cmd {
         #[arg(long, alias = "journal")]
         runs: Option<PathBuf>,
     },
-    /// Match an order, take a slot, run headless with brief via stdin/file, gate, refresh, step up once.
+    /// Match an order, take a slot, run headless with brief via stdin/file, gate, refresh, step up to the next eligible offer until one passes.
     Run {
         #[arg(long)]
         kind: String,
@@ -163,6 +163,12 @@ enum Cmd {
         /// Explicit order id (generated when omitted).
         #[arg(long = "order-id")]
         order_id: Option<String>,
+        /// Piece of the order that lands [default: the order id].
+        #[arg(long = "slice-id")]
+        slice_id: Option<String>,
+        /// Request id of this attempt [default: a new r-<seconds>-<pid> per run].
+        #[arg(long = "request-id")]
+        request_id: Option<String>,
         #[arg(long, default_value_t = 1.0)]
         units: f64,
         #[arg(long, default_value = "cai-run")]
@@ -175,18 +181,22 @@ enum Cmd {
         quota_timeout: Option<u64>,
         #[arg(long, default_value_t = 0)]
         max_age: u64,
-        #[arg(long, default_value = "u/runs.jsonl", alias = "journal")]
-        runs: PathBuf,
+        /// Journal of all attempts [default: runs.jsonl in the state directory].
+        #[arg(long, alias = "journal")]
+        runs: Option<PathBuf>,
     },
     /// Per kind, tier and offer: attempts, first-pass rate, median seconds, cost per passed
     /// gate and per LANDED order, review rounds per order.
     Report {
-        #[arg(long, default_value = "u/runs.jsonl", alias = "journal")]
-        runs: PathBuf,
-        #[arg(long, default_value = "b/results.jsonl")]
-        results: PathBuf,
-        #[arg(long, default_value = "u/events.jsonl")]
-        events: PathBuf,
+        /// Journal of all attempts [default: runs.jsonl in the state directory].
+        #[arg(long, alias = "journal")]
+        runs: Option<PathBuf>,
+        /// Eval results journal [default: results.jsonl in the state directory].
+        #[arg(long)]
+        results: Option<PathBuf>,
+        /// Events journal [default: events.jsonl in the state directory].
+        #[arg(long)]
+        events: Option<PathBuf>,
     },
     /// Append a reviewer verdict (LAND|FIX) for an order; `cai report` joins it.
     Verdict {
@@ -203,12 +213,35 @@ enum Cmd {
         /// Request of the attempt reviewed (required by `caie` when an order id is set).
         #[arg(long)]
         request_id: Option<String>,
-        #[arg(long, default_value = "u/events.jsonl")]
-        events: PathBuf,
+        /// Full id of the commit the reviewed change starts from; --base, --tip, --maker and
+        /// --session-id come together and with --request-id.
+        #[arg(long)]
+        base: Option<String>,
+        /// Full id of the reviewed commit.
+        #[arg(long)]
+        tip: Option<String>,
+        /// Maker of the model that reviewed.
+        #[arg(long)]
+        maker: Option<String>,
+        /// Session that reviewed.
+        #[arg(long)]
+        session_id: Option<String>,
+        /// Events journal [default: events.jsonl in the state directory].
+        #[arg(long)]
+        events: Option<PathBuf>,
+    },
+    /// Record the factory's final outcome of an attempt from its JSON report.
+    Outcome {
+        /// The report file; standard input when absent or "-".
+        #[arg(long, value_name = "FILE")]
+        from: Option<PathBuf>,
+        /// Events journal [default: events.jsonl in the state directory].
+        #[arg(long)]
+        events: Option<PathBuf>,
     },
     /// List known-answer benchmark cases (`cases/`).
     Cases,
-    /// Run benchmark cases against an account and model; append to `b/results.jsonl`.
+    /// Run benchmark cases against an account and model; append to `results.jsonl` in the state directory.
     Eval {
         #[arg(long)]
         account: String,
@@ -228,8 +261,9 @@ enum Cmd {
         quota_timeout: Option<u64>,
         #[arg(long, default_value_t = 0)]
         max_age: u64,
-        #[arg(long, default_value = "b/results.jsonl")]
-        results: PathBuf,
+        /// Eval results journal [default: results.jsonl in the state directory].
+        #[arg(long)]
+        results: Option<PathBuf>,
     },
     /// Import and merge models.dev and litellm catalogues as JSON lines.
     Import {
@@ -720,6 +754,8 @@ fn run_cli(cli: Cli) -> Result<ExitCode> {
             not_maker,
             wait_timeout,
             order_id,
+            slice_id,
+            request_id,
             units,
             holder,
             timeout,
@@ -729,13 +765,17 @@ fn run_cli(cli: Cli) -> Result<ExitCode> {
             runs,
         } => {
             let cat = Catalog::load(&cli.vendors, &cli.accounts, &cli.profiles)?;
+            let runs = runs.unwrap_or_else(|| state_dir.join("runs.jsonl"));
             let ledger = Ledger::new(state_dir);
             let harnesses = match &cli.harnesses_dir {
                 Some(dir) => cai::h::load_cards(dir)?,
                 None => cai::h::embedded_cards()?,
             };
-            let order_id =
-                order_id.unwrap_or_else(|| format!("o-{}-{}", s::now_secs(), std::process::id()));
+            let now = s::now_secs();
+            let pid = std::process::id();
+            let order_id = order_id.unwrap_or_else(|| format!("o-{now}-{pid}"));
+            let slice_id = slice_id.unwrap_or_else(|| order_id.clone());
+            let request_id = request_id.unwrap_or_else(|| format!("r-{now}-{pid}"));
             let launcher_config = cli
                 .launcher_config
                 .clone()
@@ -746,6 +786,8 @@ fn run_cli(cli: Cli) -> Result<ExitCode> {
             };
             let opts = RunOptions {
                 order_id: order_id.clone(),
+                slice_id: slice_id.clone(),
+                request_id: request_id.clone(),
                 harnesses,
                 wait_max_secs: wait_timeout,
                 launcher_dirs,
@@ -776,7 +818,7 @@ fn run_cli(cli: Cli) -> Result<ExitCode> {
                 answer_gate: false,
             };
             let records = run::execute(&cat, &ledger, &opts, repo_root)?;
-            println!("order {order_id}");
+            println!("order {order_id}  slice {slice_id}  request {request_id}");
             for r in &records {
                 let outcome = if r.pass { "PASS" } else { "FAIL" };
                 let detail = match (r.error, r.gate_exit_code) {
@@ -798,6 +840,9 @@ fn run_cli(cli: Cli) -> Result<ExitCode> {
             results,
             events,
         } => {
+            let runs = runs.unwrap_or_else(|| state_dir.join("runs.jsonl"));
+            let results = results.unwrap_or_else(|| state_dir.join("results.jsonl"));
+            let events = events.unwrap_or_else(|| state_dir.join("events.jsonl"));
             let summary = report::summarize_joined(&runs, &results, &events)?;
             for broken in &summary.broken_lines {
                 eprintln!(
@@ -831,7 +876,8 @@ fn run_cli(cli: Cli) -> Result<ExitCode> {
                         r.offer.clone(),
                         r.attempts.to_string(),
                         fp,
-                        format!("{:.1}s", r.median_seconds),
+                        r.median_seconds
+                            .map_or_else(|| "-".into(), |s| format!("{s:.1}s")),
                         fmt_cost(r.cost_per_passed_gate),
                         fmt_cost(r.cost_per_landed_when_started_here),
                         r.landed_orders.to_string(),
@@ -864,14 +910,44 @@ fn run_cli(cli: Cli) -> Result<ExitCode> {
             by,
             slice_id,
             request_id,
+            base,
+            tip,
+            maker,
+            session_id,
             events,
         } => {
+            let events = events.unwrap_or_else(|| state_dir.join("events.jsonl"));
             let mut event = cai::e::VerdictEvent::new(&verdict, &by, s::now_secs())?;
             event.order_id = Some(order_id.clone());
             event.slice_id = slice_id;
             event.request_id = request_id;
+            event.base = base;
+            event.tip = tip;
+            event.maker = maker;
+            event.session_id = session_id;
             let _ = cai::e::append_verdict(&events, &event)?;
             println!("verdict {verdict} for order {order_id} by {by}");
+        }
+        Cmd::Outcome { from, events } => {
+            let events = events.unwrap_or_else(|| state_dir.join("events.jsonl"));
+            let text = match from {
+                Some(path) if path != std::path::Path::new("-") => {
+                    std::fs::read_to_string(&path)
+                        .with_context(|| format!("cannot read {}", path.display()))?
+                }
+                _ => {
+                    let mut text = String::new();
+                    io::Read::read_to_string(&mut io::stdin(), &mut text)
+                        .context("cannot read standard input")?;
+                    text
+                }
+            };
+            let report = cai::e::OutcomeEvent::from_report(&text)?;
+            let done = match cai::e::record_outcome(&events, &report, s::now_secs())? {
+                cai::e::Recorded::Appended => "recorded",
+                cai::e::Recorded::AlreadyRecorded => "already recorded",
+            };
+            println!("outcome of request {} {done}", report.request_id);
         }
         Cmd::Cases => {
             let rows: Vec<Vec<String>> = case::load_all(&cli.cases)?
@@ -909,6 +985,7 @@ fn run_cli(cli: Cli) -> Result<ExitCode> {
             results,
         } => {
             let cat = Catalog::load(&cli.vendors, &cli.accounts, &cli.profiles)?;
+            let results = results.unwrap_or_else(|| state_dir.join("results.jsonl"));
             let ledger = Ledger::new(state_dir);
             let cases = match only {
                 Some(id) => vec![case::load(&cli.cases, &id)?],
@@ -946,11 +1023,12 @@ fn run_cli(cli: Cli) -> Result<ExitCode> {
             for (cid, reason) in &ev.refused {
                 eprintln!("{cid}  not run: {reason}");
             }
-            if ev.records.is_empty() && !ev.refused.is_empty() {
-                return Ok(ExitCode::from(2));
-            }
             if failed > 0 {
                 return Ok(ExitCode::from(1));
+            }
+            // A case that gave no result is no success, whatever the others did.
+            if !ev.refused.is_empty() {
+                return Ok(ExitCode::from(2));
             }
         }
         Cmd::Import {

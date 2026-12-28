@@ -92,6 +92,42 @@ impl Drop for ChildCleanup {
     }
 }
 
+/// `cai run` starts workers from cards only: one that runs the access' own command.
+fn write_card(dir: &Path, harness_argv_toml: &str) {
+    let mut argv: Vec<String> = serde_json::from_str(harness_argv_toml).unwrap();
+    let launcher = argv[0].clone();
+    argv.push("{model}".into());
+    let argv = serde_json::to_string(&argv).unwrap();
+    let mut card = format!(
+        "harness = \"stub\"\nbinary = \"{launcher}\"\nlauncher = \"{launcher}\"\n\
+         environment = []\n\
+         [[launches]]\nid = \"a1\"\nargv = {argv}\nbrief_via = \"stdin\"\n\
+         output = \"claude-json\"\ntimeout_secs = 1800\n"
+    );
+    let texts =
+        "version headless model_flag list_models permissions_flag login quota_reading notes";
+    let output = "flag final_text input_tokens output_tokens cache_tokens cost duration error_kind";
+    let table = |card: &mut String, name: &str, keys: &str| {
+        card.push_str(&format!("[{name}]\n"));
+        for key in keys.split(' ') {
+            card.push_str(&format!("{key} = \"unverified\"\n"));
+        }
+    };
+    let top: String = texts
+        .split(' ')
+        .map(|k| format!("{k} = \"stub\"\n"))
+        .collect();
+    card.insert_str(0, &top);
+    table(&mut card, "usage", "tokens");
+    table(&mut card, "output", output);
+    table(&mut card, "exit_codes", "headless_run");
+    table(&mut card, "origin", &format!("binary environment {texts}"));
+    table(&mut card, "origin.output", output);
+    table(&mut card, "origin.exit_codes", "headless_run");
+    fs::create_dir_all(dir.join("cards")).unwrap();
+    fs::write(dir.join("cards/stub.toml"), card).unwrap();
+}
+
 fn write_catalog(
     dir: &Path,
     harness_argv_toml: &str,
@@ -112,6 +148,7 @@ title = "V"
 [[access]]
 id = "a1"
 path = "h"
+harness = "stub"
 output = "claude-json"
 timeout_secs = 1800
 argv = {harness_argv_toml}
@@ -125,6 +162,8 @@ quota_group = "g1"
         ),
     )
     .unwrap();
+
+    write_card(dir, harness_argv_toml);
 
     let obs_cmd = format!(r#"["printf", "%b", "G1\tW\t{observer_left}%\t2030-12-27T00:00:00Z\n"]"#);
     fs::write(
@@ -414,6 +453,8 @@ fn b2_sigterm_and_sigint_forward_to_harness_group_wait_and_settle_unknown() {
                 p.to_str().unwrap(),
                 "--state-dir",
                 state.to_str().unwrap(),
+                "--harnesses-dir",
+                dir.path().join("cards").to_str().unwrap(),
                 "run",
                 "--kind",
                 "rote",
@@ -530,6 +571,8 @@ fn b2_sigkill_kills_harness_via_pdeathsig_and_keeps_reservation_while_group_live
             p.to_str().unwrap(),
             "--state-dir",
             state.to_str().unwrap(),
+            "--harnesses-dir",
+            dir.path().join("cards").to_str().unwrap(),
             "run",
             "--kind",
             "rote",
@@ -805,6 +848,8 @@ fn b2_run_timeout_kill_still_kills_harness_group() {
             p.to_str().unwrap(),
             "--state-dir",
             state.to_str().unwrap(),
+            "--harnesses-dir",
+            dir.path().join("cards").to_str().unwrap(),
             "run",
             "--kind",
             "rote",

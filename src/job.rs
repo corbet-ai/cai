@@ -15,25 +15,11 @@ use anyhow::{Context, Result, bail};
 use cai_m::{Catalog, Order, OrderType, PriceLimit, Zone};
 use caih::error::ErrorKind;
 use cais::Ledger;
+use serde::Deserialize as _;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-/// Refused request (exit 2): invalid request, bad hash, a link in a path, a
-/// missing cage, an existing output directory.
-#[derive(Debug)]
-pub struct Refused(pub String);
-
-impl std::fmt::Display for Refused {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for Refused {}
-
-fn refused<T>(msg: impl Into<String>) -> Result<T> {
-    Err(Refused(msg.into()).into())
-}
+use crate::job_files::{Folders, Want};
 
 /// Settings for `cai job` passed from `main.rs`.
 pub struct JobArgs {
@@ -50,13 +36,13 @@ pub struct JobArgs {
     pub order_id: String,
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     let mut h = Sha256::new();
     h.update(bytes);
     h.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn create_dir_0700(path: &Path) -> Result<()> {
+pub(crate) fn create_dir_0700(path: &Path) -> Result<()> {
     std::fs::DirBuilder::new()
         .mode(0o700)
         .create(path)
@@ -73,7 +59,7 @@ fn read_no_link(base: &Path, rel: &Path) -> Result<Vec<u8>> {
     let mut parts = rel.components().peekable();
     while let Some(part) = parts.next() {
         let std::path::Component::Normal(name) = part else {
-            return refused(format!("path {rel:?} is not a plain spelling"));
+            bail!("path {rel:?} is not a plain spelling");
         };
         let flags = if parts.peek().is_some() {
             folder | OFlags::NOFOLLOW
@@ -86,7 +72,7 @@ fn read_no_link(base: &Path, rel: &Path) -> Result<Vec<u8>> {
     }
     let mut file = std::fs::File::from(at);
     if !file.metadata()?.is_file() {
-        return refused(format!("{rel:?} is not a regular file"));
+        bail!("{rel:?} is not a regular file");
     }
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)
@@ -152,6 +138,9 @@ struct JobRequest {
     has_workspace: bool,
     has_repository: bool,
     price_present: bool,
+    model: Option<String>,
+    seed: Option<u64>,
+    want: Option<Want>,
 }
 
 fn parse_request(value: &Value) -> Result<JobRequest> {
@@ -212,6 +201,12 @@ fn parse_request(value: &Value) -> Result<JobRequest> {
             None | Some(Value::Null) => false,
             Some(_) => true,
         },
+        model: get("model").and_then(Value::as_str).map(str::to_owned),
+        seed: get("seed").and_then(Value::as_u64),
+        want: get("want")
+            .map(Want::deserialize)
+            .transpose()
+            .context("request field \"want\" cannot be read")?,
     })
 }
 
@@ -235,7 +230,7 @@ pub fn run(args: JobArgs) -> Result<ExitCode> {
         out,
         cage,
         runs,
-        catalog,
+        mut catalog,
         ledger,
         harnesses,
         launcher_dirs,
@@ -306,7 +301,7 @@ pub fn run(args: JobArgs) -> Result<ExitCode> {
     let read_checked = |rel: &Path, want: &str| -> Result<Vec<u8>> {
         let bytes = read_no_link(&req_dir, rel)?;
         if sha256_hex(&bytes) != want {
-            return refused(format!("sha256 of {rel:?} does not match the request"));
+            bail!("sha256 of {rel:?} does not match the request");
         }
         Ok(bytes)
     };
@@ -372,31 +367,31 @@ pub fn run(args: JobArgs) -> Result<ExitCode> {
         }
     };
 
-    // Unknown kind gives no_offer.
-    if !catalog.kinds.contains_key(&req.kind) {
+    // Unknown kind or tier gives no_offer.
+    let Some(kind) = catalog.kinds.get_mut(&req.kind) else {
         eprintln!("cai job: unknown kind {:?}", req.kind);
+        let result = base_result(&req, &job_id, "no_offer", "none");
+        return finish(&result);
+    };
+    if let Some(tier) = &req.tier
+        && !kind.tiers.iter().any(|t| &t.id == tier)
+    {
+        eprintln!("cai job: unknown tier {tier:?}");
+        let result = base_result(&req, &job_id, "no_offer", "none");
+        return finish(&result);
+    }
+    // A named model is that model or nothing: the others are not even candidates.
+    if let Some(model) = &req.model {
+        for tier in &mut kind.tiers {
+            tier.candidates.retain(|c| &c.model == model);
+        }
+    }
+    if req.want.as_ref().is_some_and(|w| !w.can_be_checked()) {
+        eprintln!("cai job: none of the wanted media types can be checked");
         let result = base_result(&req, &job_id, "no_offer", "none");
         return finish(&result);
     }
 
-    let work = out.join("work");
-    if let Err(e) = create_dir_0700(&work) {
-        eprintln!("cai job: {e:#}");
-        return Ok(ExitCode::from(2));
-    }
-    for (path, _media, _role, bytes) in &input_bytes {
-        let dest = work.join("inputs").join(Path::new(path));
-        if let Some(parent) = dest.parent()
-            && let Err(e) = std::fs::create_dir_all(parent)
-        {
-            eprintln!("cai job: cannot create {}: {e}", parent.display());
-            return Ok(ExitCode::from(2));
-        }
-        if let Err(e) = std::fs::write(&dest, bytes) {
-            eprintln!("cai job: cannot write {}: {e}", dest.display());
-            return Ok(ExitCode::from(2));
-        }
-    }
     let mut brief_for_model = String::from_utf8_lossy(&brief_bytes).into_owned();
     if !input_bytes.is_empty() {
         brief_for_model.push_str("\n\nInputs:\n");
@@ -404,13 +399,27 @@ pub fn run(args: JobArgs) -> Result<ExitCode> {
             brief_for_model.push_str(&format!("- inputs/{path} ({role})\n"));
         }
     }
-    // In the working directory: some harnesses are given the name of the brief, and the cage shows
-    // them no other place.
-    let brief_path = work.join("brief.md");
-    if let Err(e) = std::fs::write(&brief_path, &brief_for_model) {
-        eprintln!("cai job: cannot write {}: {e}", brief_path.display());
-        return Ok(ExitCode::from(2));
+    if let Some(want) = &req.want {
+        brief_for_model.push_str(&want.brief_section(req.seed));
+    } else if let Some(seed) = req.seed {
+        brief_for_model.push_str(&format!("\n\nSeed: {seed}\n"));
     }
+    let mut folders = Folders::new(
+        out.clone(),
+        input_bytes
+            .into_iter()
+            .map(|(path, _media, _role, bytes)| (path, bytes))
+            .collect(),
+        brief_for_model,
+        req.want.clone(),
+    );
+    let work_abs = match folders.fresh() {
+        Ok(dir) => dir,
+        Err(e) => {
+            eprintln!("cai job: {e:#}");
+            return Ok(ExitCode::from(2));
+        }
+    };
 
     // Order from the request. `exclude_sessions` needs nothing: every run is
     // a new session.
@@ -419,15 +428,6 @@ pub fn run(args: JobArgs) -> Result<ExitCode> {
         "deadline-then-upgrade" => OrderType::DeadlineThenUpgrade,
         _ => OrderType::NowAnyTier,
     };
-    let work_abs = std::fs::canonicalize(&work).unwrap_or_else(|_| {
-        if work.is_absolute() {
-            work.clone()
-        } else {
-            std::env::current_dir()
-                .map(|c| c.join(&work))
-                .unwrap_or_else(|_| work.clone())
-        }
-    });
     let opts = crate::run::RunOptions {
         order: Order {
             kind: req.kind.clone(),
@@ -452,7 +452,9 @@ pub fn run(args: JobArgs) -> Result<ExitCode> {
         runs_path: runs,
         quota_timeout: None,
         max_age_secs: 0,
-        order_id: order_id.clone(),
+        order_id: req.order_id.clone(),
+        slice_id: req.slice_id.clone(),
+        request_id: req.request_id.clone(),
         harnesses,
         wait_max_secs: 0,
         launcher_dirs,
@@ -467,6 +469,7 @@ pub fn run(args: JobArgs) -> Result<ExitCode> {
         &opts,
         repo_root.as_deref(),
         &mut outcomes,
+        &mut folders,
     );
     if let Err(e) = &records {
         // A result, not a refusal: the sender has to learn what became of it.
@@ -514,8 +517,16 @@ pub fn run(args: JobArgs) -> Result<ExitCode> {
             Err(e) => eprintln!("cai job: cannot write the answer: {e}"),
         }
     }
+    let mut outputs = None;
+    if let Some(accepted) = &folders.accepted {
+        match accepted.store(&out) {
+            Ok(list) => outputs = Some(list),
+            Err(e) => eprintln!("cai job: {e:#}"),
+        }
+    }
+    let done = output.is_some() || outputs.is_some();
     let kind = rec.error.as_ref().map(|e| e.kind);
-    let (execution, failure) = if output.is_some() {
+    let (execution, failure) = if done {
         ("completed", "none")
     } else if interrupted {
         ("cancelled", "harness")
@@ -531,13 +542,11 @@ pub fn run(args: JobArgs) -> Result<ExitCode> {
     result["model"] = json!(said(&outcome.reported_model).unwrap_or_else(|| rec.model.clone()));
     if let Some(sid) = said(&outcome.session_id) {
         result["session_id"] = json!(sid);
-    } else if output.is_some() {
+    } else if done {
         // The contract requires one; where the harness names none, the job's own id stands in.
         result["session_id"] = json!(job_id);
     }
-    if output.is_none()
-        && let Some(at) = retry_after(outcome.reset_at_epoch, outcome.retry_after_secs, now)
-    {
+    if !done && let Some(at) = retry_after(outcome.reset_at_epoch, outcome.retry_after_secs, now) {
         result["retry_after"] = json!(at);
     }
     // Only offers that cost nothing extra run here. Null when the harness reported nothing.
@@ -550,6 +559,19 @@ pub fn run(args: JobArgs) -> Result<ExitCode> {
     });
     if let Some(output) = output {
         result["output"] = output;
+    }
+    if let Some(outputs) = outputs {
+        result["outputs"] = json!(outputs);
+    }
+    if done {
+        if req.seed.is_some() {
+            eprintln!("cai job: not checked: seed");
+        }
+        if let (Some(want), Some(accepted)) = (&req.want, &folders.accepted) {
+            for wish in accepted.unchecked(want) {
+                eprintln!("cai job: not checked: {wish}");
+            }
+        }
     }
     finish(&result)
 }

@@ -19,7 +19,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, bail};
 use cai_m::{
     BriefVia, Catalog, Decision, Offer, Order, OrderType, PriceLimit, Zone,
-    expand_argv_model_and_file, match_order_excluding_access, match_target_offer, offer_key_of,
+    match_order_excluding_access, match_target_offer, offer_key_of,
 };
 use caib::case::Case;
 use caib::eval::{self, Record as EvalRecord, write_brief_file};
@@ -87,7 +87,16 @@ fn offer_view(offer: &Offer) -> OfferView {
 
 impl GateRunner for ProcGateRunner {
     fn run(&self, spec: &RunSpec<'_>) -> anyhow::Result<RunOutcome> {
-        proc::run(&proc_spec(spec))
+        Ok(match proc::run_guarded(&proc_spec(spec))? {
+            HarnessOutcome::Completed(out) => out,
+            HarnessOutcome::Interrupted { seconds, .. } => RunOutcome {
+                code: None,
+                stdout: String::new(),
+                stderr: String::new(),
+                timed_out: false,
+                seconds,
+            },
+        })
     }
 
     fn run_guarded(&self, spec: &RunSpec<'_>) -> anyhow::Result<RunCompletion> {
@@ -116,8 +125,12 @@ pub struct RunOptions {
     pub runs_path: PathBuf,
     pub quota_timeout: Option<u64>,
     pub max_age_secs: u64,
-    /// Explicit order id; generated when empty.
+    /// Order id for this run (must be non-empty).
     pub order_id: String,
+    /// Piece of the order that lands (must be non-empty).
+    pub slice_id: String,
+    /// Attempt id within the slice (must be non-empty, no outer whitespace).
+    pub request_id: String,
     /// Harness cards (embedded `caih` cards unless `--harnesses-dir` overrides); `cai run` starts workers only from these.
     pub harnesses: Vec<HarnessCard>,
     /// Poll budget for `wait` orders in seconds (0 = wait until the deadline/earliest reset).
@@ -245,11 +258,26 @@ impl fmt::Display for NoOffer {
 
 impl std::error::Error for NoOffer {}
 
+/// What `cai job` adds to the attempts: a working folder of its own for each, and a look at
+/// what an attempt that ran has left behind.
+pub trait AttemptHooks {
+    /// The folder the next harness runs in, with its `brief.md`.
+    fn folder(&mut self) -> Result<PathBuf>;
+    /// May turn an attempt that ran into a failed one, or an empty answer into a pass.
+    fn judge(&mut self, record: &mut RunRecord, answer: &mut Option<String>);
+}
+
 /// Single entry point in the workspace for starting a model harness. Requires an admitted
 /// `SlotGuard` whose reservations record the harness's process group and will be settled under
 /// `state.lock` after execution.
-fn start_admitted_harness(guard: &SlotGuard<'_>, spec: &Spec<'_>) -> Result<HarnessOutcome> {
+/// `spawned` tells a failed start (nothing ran, nothing spent) from a failure after it.
+fn start_admitted_harness(
+    guard: &SlotGuard<'_>,
+    spec: &Spec<'_>,
+    spawned: &mut bool,
+) -> Result<HarnessOutcome> {
     proc::run_harness(spec, |pgid| {
+        *spawned = true;
         guard.ledger.attach_harness_pgid(&guard.ids, pgid)
     })
 }
@@ -274,6 +302,9 @@ trait RunBackend {
     fn settle(&mut self, guard: SlotGuard<'_>) -> Result<Vec<PoolObservation>>;
 }
 
+/// Sleep between two polls of a waiting order.
+const POLL_SECS: u64 = 5;
+
 struct LiveBackend<'a> {
     ledger: &'a Ledger,
     targets: Vec<PoolTarget>,
@@ -283,17 +314,12 @@ struct LiveBackend<'a> {
 }
 
 impl RunBackend for LiveBackend<'_> {
+    // A waiting order polls to see a refill, so always force a fresh reading.
     fn poll_obs(&mut self) -> Result<Vec<PoolObservation>> {
-        self.initial_obs()
+        self.observe(0)
     }
     fn initial_obs(&mut self) -> Result<Vec<PoolObservation>> {
-        let snap = self.ledger.observe_all(
-            &self.targets,
-            self.max_age_secs,
-            self.quota_timeout,
-            self.repo_root,
-        )?;
-        Ok(snap.pools)
+        self.observe(self.max_age_secs)
     }
 
     fn settle(&mut self, mut guard: SlotGuard<'_>) -> Result<Vec<PoolObservation>> {
@@ -320,6 +346,18 @@ impl RunBackend for LiveBackend<'_> {
                 }
             }
         }
+    }
+}
+
+impl LiveBackend<'_> {
+    fn observe(&self, max_age_secs: u64) -> Result<Vec<PoolObservation>> {
+        let snap = self.ledger.observe_all(
+            &self.targets,
+            max_age_secs,
+            self.quota_timeout,
+            self.repo_root,
+        )?;
+        Ok(snap.pools)
     }
 }
 
@@ -528,10 +566,10 @@ enum AttemptResult<'a> {
     ),
     Interrupted(Box<RunRecord>, SlotGuard<'a>, i32),
     SlotRefused,
-    /// Launcher cannot be found (or no card launch matches this offer): journaled as
-    /// `start_failed`, never counted as a failed attempt of the offer in the report,
-    /// and matching goes on to the next candidate.
-    StartFailed(Box<RunRecord>),
+    /// The harness never started (no card launch, no launcher, failed staging or spawn):
+    /// journaled as `start_failed`, never counted as a failed attempt of the offer in the
+    /// report, and matching goes on to the next candidate. A slot already taken comes along.
+    StartFailed(Box<RunRecord>, Option<SlotGuard<'a>>),
 }
 
 /// Expand a card launch template: `{model}`, `{brief_file}`, `{workdir}`, `{timeout_s}`,
@@ -697,9 +735,9 @@ fn launch_pins_exact_model(l: &CardLaunch, model: &str) -> bool {
 }
 
 /// Pick the card launch for an offer:
-/// 1. A pinned launch whose argv matches `offer.model` as an exact token (or `provider/<model>`),
-///    preferring `l.id == offer.access_id` (no substring collisions).
-/// 2. A `{model}`-templated launch whose `l.id == offer.access_id`.
+/// 1. The launch whose `l.id == offer.access_id`, if it is `{model}`-templated or its argv
+///    matches `offer.model` as an exact token (or `provider/<model>`; no substring collisions).
+/// 2. Any other launch pinned to exactly that model.
 /// 3. ONLY when the card declares a single launch and it is `{model}`-templated, that launch.
 ///
 /// NEVER falls back to `launches.first()` or an unrelated `{model}` launch on multi-launch cards.
@@ -713,12 +751,12 @@ pub fn pick_launch<'c>(card: &'c HarnessCard, offer: &Offer) -> Option<&'c CardL
         .or_else(|| {
             card.launches
                 .iter()
-                .find(|l| launch_pins_exact_model(l, &offer.model))
+                .find(|l| l.id == offer.access_id && launch_has_model_template(l))
         })
         .or_else(|| {
             card.launches
                 .iter()
-                .find(|l| l.id == offer.access_id && launch_has_model_template(l))
+                .find(|l| launch_pins_exact_model(l, &offer.model))
         })
         .or_else(|| {
             if card.launches.len() == 1 && launch_has_model_template(&card.launches[0]) {
@@ -729,18 +767,18 @@ pub fn pick_launch<'c>(card: &'c HarnessCard, offer: &Offer) -> Option<&'c CardL
         })
 }
 
-/// Like [`pick_launch`], enforcing the reviewer-order (`--not-maker`) rule for EVERY card:
-/// an offer whose card/launch declares no maker, declares the excluded maker, disagrees with
+/// Like [`pick_launch`], enforcing `excluded` makers (`--not-maker`, `--exclude-maker`) for EVERY
+/// card: an offer whose card/launch declares no maker, declares an excluded maker, disagrees with
 /// `offer.maker`, or has no launch for the matched model is UNUSABLE (`None`, never falls back).
 pub fn pick_launch_for_order<'c>(
     card: &'c HarnessCard,
     offer: &Offer,
-    not_maker: Option<&str>,
+    excluded: &[&str],
 ) -> Option<&'c CardLaunch> {
     let launch = pick_launch(card, offer)?;
-    if let Some(excluded) = not_maker {
+    if !excluded.is_empty() {
         let declared = card.effective_maker(launch)?;
-        if declared.eq_ignore_ascii_case(excluded) {
+        if excluded.iter().any(|m| declared.eq_ignore_ascii_case(m)) {
             return None;
         }
         if !declared.eq_ignore_ascii_case(&offer.maker) {
@@ -762,14 +800,14 @@ fn run_attempt<'a>(
     let catalog = ctx.catalog;
 
     let card = opts.harnesses.iter().find(|c| c.harness == offer.harness);
-    if let Some(card) = card
-        && card.review_only
-        && opts.order.not_maker.is_none()
-    {
-        return Ok(AttemptResult::SlotRefused);
-    }
-    let launch =
-        card.and_then(|c| pick_launch_for_order(c, offer, opts.order.not_maker.as_deref()));
+    let excluded: Vec<&str> = opts
+        .order
+        .not_maker
+        .iter()
+        .chain(&opts.order.exclude_makers)
+        .map(String::as_str)
+        .collect();
+    let launch = card.and_then(|c| pick_launch_for_order(c, offer, &excluded));
     let launch_timeout = launch.map(|l| l.timeout_secs);
     let secs = opts
         .timeout_override
@@ -813,8 +851,8 @@ fn run_attempt<'a>(
             pools: pools.clone(),
             attempt,
             order_id: opts.order_id.clone(),
-            slice_id: String::new(),
-            request_id: String::new(),
+            slice_id: opts.slice_id.clone(),
+            request_id: opts.request_id.clone(),
             step: None,
             reviews: String::new(),
             offer: offer_key_of(offer),
@@ -837,6 +875,20 @@ fn run_attempt<'a>(
         }
     };
 
+    // A review-only harness never builds. Not a refused slot: waiting would not change it.
+    if card.is_some_and(|c| c.review_only) && opts.order.not_maker.is_none() {
+        let rec = make_record(
+            false,
+            0.0,
+            &empty_outcome,
+            &empty_parsed,
+            None,
+            None,
+            Some(ErrorInfo::new(ErrorKind::StartFailed)),
+        );
+        return Ok(AttemptResult::StartFailed(Box::new(rec), None));
+    }
+
     // Second money check, right before the harness starts: with `NothingExtra`
     // a job may use only a `Free` or `Subscription` offer. Matching already
     // filters by form; re-check here so a candidate that reached the launch
@@ -857,7 +909,7 @@ fn run_attempt<'a>(
             None,
             Some(ErrorInfo::new(ErrorKind::StartFailed)),
         );
-        return Ok(AttemptResult::StartFailed(Box::new(rec)));
+        return Ok(AttemptResult::StartFailed(Box::new(rec), None));
     }
 
     // A confined launch (or one naming a sandbox profile) runs only inside the sandbox
@@ -877,7 +929,7 @@ fn run_attempt<'a>(
             None,
             Some(ErrorInfo::new(ErrorKind::StartFailed)),
         );
-        return Ok(AttemptResult::StartFailed(Box::new(rec)));
+        return Ok(AttemptResult::StartFailed(Box::new(rec), None));
     }
 
     // A launch with `remote` is never used by a job: refuse it as start_failed
@@ -892,28 +944,12 @@ fn run_attempt<'a>(
             None,
             Some(ErrorInfo::new(ErrorKind::StartFailed)),
         );
-        return Ok(AttemptResult::StartFailed(Box::new(rec)));
+        return Ok(AttemptResult::StartFailed(Box::new(rec), None));
     }
 
-    let remote_transport: Option<caih::RemoteTransport> = launch.and_then(|l| l.remote.clone());
-    let (mut argv, stdin_file, output_format) = if let Some(l) = launch {
-        let expanded = expand_launch_argv(
-            &l.argv,
-            &offer.model,
-            Some(&brief_path.to_string_lossy()),
-            &opts.dir,
-            secs,
-            &opts.order_id,
-            l.remote.as_ref(),
-        );
-        let stdin = match l.brief_via {
-            BriefViaCard::Stdin => Some(brief_path),
-            BriefViaCard::FileArg => None,
-        };
-        (expanded, stdin, l.output.clone())
-    } else if card.is_some() || opts.order.not_maker.is_some() {
-        // A known card with no matching launch (or ANY reviewer order without a card launch
-        // declaring an eligible maker): refuse — never fall back to vendor argv or another launch.
+    // Workers start only from a harness card: without one, or without a matching launch,
+    // the offer is refused; the vendor's own argv is never run.
+    let (Some(card), Some(l)) = (card, launch) else {
         let rec = make_record(
             false,
             0.0,
@@ -923,50 +959,42 @@ fn run_attempt<'a>(
             None,
             Some(ErrorInfo::new(ErrorKind::StartFailed)),
         );
-        return Ok(AttemptResult::StartFailed(Box::new(rec)));
-    } else {
-        match offer.brief_via {
-            BriefVia::Stdin => (
-                expand_argv_model_and_file(&offer.argv, &offer.model, None)?,
-                Some(brief_path),
-                offer.output.clone(),
-            ),
-            BriefVia::FileArg => (
-                expand_argv_model_and_file(
-                    &offer.argv,
-                    &offer.model,
-                    Some(&brief_path.to_string_lossy()),
-                )?,
-                None,
-                offer.output.clone(),
-            ),
-        }
+        return Ok(AttemptResult::StartFailed(Box::new(rec), None));
     };
+    let remote_transport: Option<caih::RemoteTransport> = l.remote.clone();
+    let mut argv = expand_launch_argv(
+        &l.argv,
+        &offer.model,
+        Some(&brief_path.to_string_lossy()),
+        &opts.dir,
+        secs,
+        &opts.order_id,
+        l.remote.as_ref(),
+    );
+    let stdin_file = match l.brief_via {
+        BriefViaCard::Stdin => Some(brief_path),
+        BriefViaCard::FileArg => None,
+    };
+    let output_format = l.output.clone();
 
     // A card names its launcher by NAME only. Resolve it (local config dirs, then PATH)
     // and run the resolved file; a missing launcher is a start failure, journaled before
     // any slot is taken, never counted as the offer's failed attempt.
-    if let Some(card) = card {
-        let launcher_name = caih::card_launcher(card);
-        match caih::resolve_launcher(&launcher_name, &opts.launcher_dirs, None) {
-            Some(resolved) => {
-                if let Some(first) = argv.first_mut() {
-                    *first = resolved.to_string_lossy().into_owned();
-                }
-            }
-            None => {
-                let rec = make_record(
-                    false,
-                    0.0,
-                    &empty_outcome,
-                    &empty_parsed,
-                    None,
-                    None,
-                    Some(ErrorInfo::new(ErrorKind::StartFailed)),
-                );
-                return Ok(AttemptResult::StartFailed(Box::new(rec)));
-            }
-        }
+    let launcher_name = caih::card_launcher(card);
+    let Some(resolved) = caih::resolve_launcher(&launcher_name, &opts.launcher_dirs, None) else {
+        let rec = make_record(
+            false,
+            0.0,
+            &empty_outcome,
+            &empty_parsed,
+            None,
+            None,
+            Some(ErrorInfo::new(ErrorKind::StartFailed)),
+        );
+        return Ok(AttemptResult::StartFailed(Box::new(rec), None));
+    };
+    if let Some(first) = argv.first_mut() {
+        *first = resolved.to_string_lossy().into_owned();
     }
 
     // Cage (jobs only): `PROGRAM <absolute work dir> <harness argv...>`.
@@ -981,19 +1009,16 @@ fn run_attempt<'a>(
 
     // Environment from the card: named extras copied from the parent, named unset removed.
     let owned_env: Vec<(String, String)> = card
-        .map(|c| {
-            c.env_extra
-                .iter()
-                .filter_map(|name| std::env::var(name).ok().map(|v| (name.clone(), v)))
-                .collect()
-        })
-        .unwrap_or_default();
-    let env_unset: Vec<String> = card.map(|c| c.env_unset.clone()).unwrap_or_default();
+        .env_extra
+        .iter()
+        .filter_map(|name| std::env::var(name).ok().map(|v| (name.clone(), v)))
+        .collect();
+    let env_unset = card.env_unset.clone();
 
     // Acquire ALL pools atomically under state.lock; guard stays alive across return so
     // reservations are settled (publish OR mark unknown, then release) in one lock step.
     let holder = format!("{}:a{attempt}", opts.order.holder);
-    let mut guard = match acquire_offer_slots(
+    let guard = match acquire_offer_slots(
         catalog,
         ledger,
         offer,
@@ -1007,14 +1032,9 @@ fn run_attempt<'a>(
         AcquireOutcome::Refused(_) => return Ok(AttemptResult::SlotRefused),
     };
 
-    // Hold ONE SignalGuard continuously across remote staging, harness execution, remote
-    // fetch/cleanup, and the gate — zero unguarded gap where SIGINT/SIGTERM could kill `cai`
-    // without journaling or settling.
-    let _attempt_sig_guard = proc::SignalGuard::install()?;
-
     // Remote harness (remote over ssh): stage the repository snapshot on the other
     // machine BEFORE the run, as declared data on the card (bundle, prepare, copy, unpack).
-    // A staging failure cleans up local/remote staging, settles the slot explicitly, and
+    // A staging failure cleans up local/remote staging, hands the slot back to be settled, and
     // records `start_failed` (never counted as the offer's failed attempt).
     let mut remote_created = false;
     let mut bundle_file: Option<PathBuf> = None;
@@ -1083,9 +1103,6 @@ fn run_attempt<'a>(
                     bundle_file.as_deref(),
                     remote_created,
                 );
-                let pool_refs: Vec<&str> = guard.pools.iter().map(String::as_str).collect();
-                ledger.settle_unknown(&pool_refs, &guard.ids)?;
-                guard.mark_settled();
                 let rec = make_record(
                     false,
                     0.0,
@@ -1095,7 +1112,7 @@ fn run_attempt<'a>(
                     None,
                     Some(ErrorInfo::new(ErrorKind::StartFailed)),
                 );
-                return Ok(AttemptResult::StartFailed(Box::new(rec)));
+                return Ok(AttemptResult::StartFailed(Box::new(rec), Some(guard)));
             }
         }
     }
@@ -1109,6 +1126,7 @@ fn run_attempt<'a>(
     intent.time_limit_secs = Some(secs.saturating_add(opts.gate_timeout));
     let _ = append(&opts.runs_path, &intent);
 
+    let mut spawned = false;
     let out = match start_admitted_harness(
         &guard,
         &Spec {
@@ -1119,6 +1137,7 @@ fn run_attempt<'a>(
             env_unset: &env_unset,
             stdin_file,
         },
+        &mut spawned,
     ) {
         Ok(HarnessOutcome::Completed(o)) => o,
         Ok(HarnessOutcome::Interrupted { signal, seconds }) => {
@@ -1154,33 +1173,26 @@ fn run_attempt<'a>(
                     remote_created,
                 );
             }
-            let empty = caih::proc::Outcome {
-                code: None,
-                stdout: String::new(),
-                stderr: String::new(),
-                timed_out: false,
-                seconds: 0.0,
-            };
-            let parsed = caih::Parsed::default();
-            return Ok(AttemptResult::Ran(
-                Box::new(make_record(
-                    false,
-                    0.0,
-                    &empty,
-                    &parsed,
-                    None,
-                    None,
-                    Some(ErrorInfo::new(ErrorKind::StartFailed)),
-                )),
-                guard,
+            let rec = make_record(
+                false,
+                0.0,
+                &empty_outcome,
+                &empty_parsed,
                 None,
                 None,
-            ));
+                Some(ErrorInfo::new(ErrorKind::StartFailed)),
+            );
+            return Ok(if spawned {
+                AttemptResult::Ran(Box::new(rec), guard, None, None)
+            } else {
+                AttemptResult::StartFailed(Box::new(rec), Some(guard))
+            });
         }
     };
 
     // Remote harness finished: fetch the verdict back (interruptible under SignalGuard),
     // then ALWAYS remove the remote staging directory and local bundle file.
+    let mut fetch_failed = false;
     if let Some(transport) = &remote_transport {
         let early_sig = proc::pending_signal();
         let fetch_sig = if early_sig != 0 {
@@ -1203,7 +1215,11 @@ fn run_attempt<'a>(
                 300,
             ) {
                 TransportOutcome::Interrupted(signal) => Some(signal),
-                TransportOutcome::Ok | TransportOutcome::Failed => None,
+                TransportOutcome::Ok => None,
+                TransportOutcome::Failed => {
+                    fetch_failed = true;
+                    None
+                }
             }
         };
         cleanup_remote_staging(
@@ -1261,19 +1277,24 @@ fn run_attempt<'a>(
     let start_error = classify_outcome(&out, parsed.error);
 
     if let Some(err) = start_error {
+        let now = now_secs();
+        let (err_reset, err_retry) = harness::extract_reset_hint_from_text(&out.stderr);
+        let (out_reset, out_retry) = harness::extract_reset_hint_from_text(&out.stdout);
+        // One reading of the vendor's hints for the cooldown and the caller; a reset time
+        // already past says nothing.
+        let reset_ep = [parsed.reset_at_epoch, err_reset, out_reset]
+            .into_iter()
+            .flatten()
+            .find(|ep| *ep > now);
+        let retry_s = parsed
+            .retry_after_secs
+            .or(err.retry_after_secs)
+            .or(err_retry)
+            .or(out_retry);
         let exhausted = err.kind.is_exhaustion().then(|| {
-            let now = now_secs();
-            let (err_reset, err_retry) = harness::extract_reset_hint_from_text(&out.stderr);
-            let (out_reset, out_retry) = harness::extract_reset_hint_from_text(&out.stdout);
-            let reset_ep = parsed.reset_at_epoch.or(err_reset).or(out_reset);
-            let retry_s = parsed.retry_after_secs.or(err_retry).or(out_retry);
-            let until = match reset_ep {
-                Some(ep) if ep > now => ep,
-                _ => {
-                    let delay = retry_s.unwrap_or(offer.retry_after_secs).max(1);
-                    now.saturating_add(delay)
-                }
-            };
+            let until = reset_ep.unwrap_or_else(|| {
+                now.saturating_add(retry_s.unwrap_or(offer.retry_after_secs).max(1))
+            });
             (until, err.kind)
         });
         return Ok(AttemptResult::Ran(
@@ -1292,7 +1313,31 @@ fn run_attempt<'a>(
                 answer: None,
                 session_id: parsed.session_id.clone(),
                 reported_model: parsed.model.clone(),
-                retry_after_secs: parsed.retry_after_secs.or(err.retry_after_secs),
+                retry_after_secs: retry_s,
+                reset_at_epoch: reset_ep,
+            }),
+        ));
+    }
+
+    // The result never came back: whatever lies in `dir` is not this attempt's, so no gate.
+    if fetch_failed {
+        return Ok(AttemptResult::Ran(
+            Box::new(make_record(
+                false,
+                seconds,
+                &out,
+                &parsed,
+                None,
+                None,
+                Some(ErrorInfo::new(ErrorKind::NetworkError)),
+            )),
+            guard,
+            None,
+            Some(AttemptExtra {
+                answer: None,
+                session_id: parsed.session_id.clone(),
+                reported_model: parsed.model.clone(),
+                retry_after_secs: parsed.retry_after_secs,
                 reset_at_epoch: parsed.reset_at_epoch,
             }),
         ));
@@ -1402,25 +1447,6 @@ fn run_attempt<'a>(
     }
 }
 
-fn generate_order_id() -> String {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-    let mut bytes = [0u8; 4];
-    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
-        use std::io::Read;
-        let _ = f.read_exact(&mut bytes);
-    }
-    let rand: u32 = u32::from_le_bytes(bytes);
-    format!(
-        "o-{}-{}-{}-{:08x}",
-        now_secs(),
-        std::process::id(),
-        seq,
-        rand
-    )
-}
-
 /// One attempt's outcome for job callers: the journal record plus, where they
 /// can be told apart, what the harness reported (session id, model it named,
 /// retry delay / reset hint) and, for a passing attempt under the answer gate,
@@ -1441,14 +1467,33 @@ fn execute_with_backend<B: RunBackend>(
     opts: &RunOptions,
     backend: &mut B,
     mut outcomes: Option<&mut Vec<AttemptOutcome>>,
+    mut hooks: Option<&mut dyn AttemptHooks>,
 ) -> Result<Vec<RunRecord>> {
-    let mut opts_owned;
-    let opts: &RunOptions = if opts.order_id.is_empty() {
-        opts_owned = opts.clone();
-        opts_owned.order_id = generate_order_id();
-        &opts_owned
-    } else {
-        opts
+    // The id becomes part of file names and of commands run by a remote shell.
+    let id = opts.order_id.as_str();
+    if id.trim().is_empty() {
+        bail!("order id must not be empty");
+    }
+    if opts.cage.is_none()
+        && (matches!(id, "." | "..")
+            || !id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')))
+    {
+        bail!("invalid order id {id:?}: only letters, digits, '.', '_' and '-'");
+    }
+    if opts.slice_id.trim().is_empty() {
+        bail!("slice id must not be empty");
+    }
+    if opts.request_id.is_empty() || opts.request_id.trim() != opts.request_id {
+        bail!("request id must not be empty or have leading or trailing space");
+    }
+    let deadline_epoch = match opts.order.deadline.as_deref() {
+        Some(d) => Some(
+            caio::time::parse_rfc3339(d)
+                .with_context(|| format!("invalid RFC 3339 deadline {d:?}"))?,
+        ),
+        None => None,
     };
     let brief_text = std::fs::read_to_string(&opts.brief_path)
         .with_context(|| format!("cannot read brief {}", opts.brief_path.display()))?;
@@ -1474,11 +1519,6 @@ fn execute_with_backend<B: RunBackend>(
     let mut records: Vec<RunRecord> = Vec::new();
     let mut attempt: u8 = 0;
     let wait_started = now_secs();
-    let deadline_epoch = opts
-        .order
-        .deadline
-        .as_deref()
-        .and_then(caio::time::parse_rfc3339);
 
     loop {
         match select_offer(
@@ -1491,11 +1531,40 @@ fn execute_with_backend<B: RunBackend>(
             now_secs(),
         )? {
             SelectedDecision::Run(offer, tier) => {
+                let own = match hooks.as_deref_mut() {
+                    Some(h) => {
+                        let dir = h.folder()?;
+                        Some(RunOptions {
+                            brief_path: dir.join("brief.md"),
+                            dir,
+                            ..opts.clone()
+                        })
+                    }
+                    None => None,
+                };
+                // Held until the attempt is journaled and its slot settled: a SIGINT or
+                // SIGTERM must not kill `cai` between the harness and the settlement.
+                let sig_guard = proc::SignalGuard::install()?;
                 attempt = attempt.saturating_add(1);
-                match run_attempt(&offer, &tier, attempt, &ctx)? {
-                    AttemptResult::Ran(rec, guard, exhausted, extra) => {
+                let result = match &own {
+                    Some(own) => {
+                        let ctx = AttemptCtx {
+                            brief_path: &own.brief_path,
+                            opts: own,
+                            ledger,
+                            catalog,
+                        };
+                        run_attempt(&offer, &tier, attempt, &ctx)?
+                    }
+                    None => run_attempt(&offer, &tier, attempt, &ctx)?,
+                };
+                match result {
+                    AttemptResult::Ran(mut rec, guard, exhausted, extra) => {
+                        let mut extra = extra.unwrap_or_default();
+                        if let Some(h) = hooks.as_deref_mut() {
+                            h.judge(&mut rec, &mut extra.answer);
+                        }
                         let passed = rec.pass;
-                        let extra = extra.unwrap_or_default();
                         // First of all: it ran, and the caller has to know, whatever fails below.
                         if let Some(list) = outcomes.as_deref_mut() {
                             list.push(AttemptOutcome {
@@ -1508,33 +1577,20 @@ fn execute_with_backend<B: RunBackend>(
                             });
                         }
                         let append_res = append(&opts.runs_path, &rec);
+                        // Before the slot is freed, and whatever became of the journal:
+                        // whoever gets the lane next must see the offer as exhausted.
+                        let mark_res = exhausted.map_or(Ok(()), |(until_epoch, reason)| {
+                            ledger.mark_offer_exhausted(
+                                &offer_key_of(&offer),
+                                until_epoch,
+                                now_secs(),
+                                reason,
+                            )
+                        });
                         let settle_res = backend.settle(guard);
-                        match settle_res {
-                            Ok(new_obs) => {
-                                append_res?;
-                                if let Some((until_epoch, reason)) = exhausted {
-                                    ledger.mark_offer_exhausted(
-                                        &offer_key_of(&offer),
-                                        until_epoch,
-                                        now_secs(),
-                                        reason,
-                                    )?;
-                                }
-                                obs = new_obs;
-                            }
-                            Err(settle_err) => {
-                                append_res?;
-                                if let Some((until_epoch, reason)) = exhausted {
-                                    let _ = ledger.mark_offer_exhausted(
-                                        &offer_key_of(&offer),
-                                        until_epoch,
-                                        now_secs(),
-                                        reason,
-                                    );
-                                }
-                                return Err(settle_err);
-                            }
-                        }
+                        append_res?;
+                        obs = settle_res?;
+                        mark_res?;
                         records.push(*rec);
                         if passed {
                             return Ok(records);
@@ -1565,11 +1621,14 @@ fn execute_with_backend<B: RunBackend>(
                         }
                         return Err(settle_interrupted(ledger, guard, signal));
                     }
-                    AttemptResult::StartFailed(rec) => {
+                    AttemptResult::StartFailed(rec, guard) => {
                         // Missing launcher / no matching launch: journal as start_failed,
                         // do NOT count as a failed attempt of this offer in the report
                         // (attempt number is rewound), and move to the next candidate.
                         let _ = append(&opts.runs_path, &rec);
+                        if let Some(guard) = guard {
+                            obs = backend.settle(guard)?;
+                        }
                         attempt = attempt.saturating_sub(1);
                         skip_access.push((
                             offer.account.clone(),
@@ -1585,10 +1644,16 @@ fn execute_with_backend<B: RunBackend>(
                         //   settles. Bounded by the same wait budget as the Wait arm.
                         attempt = attempt.saturating_sub(1);
                         if opts.order.order_type == OrderType::ThisTierWait {
+                            let signal = proc::pending_signal();
+                            if signal != 0 {
+                                return Err(InterruptedError { signal }.into());
+                            }
+                            // Nothing is held now: a signal during the sleep may end `cai`.
+                            drop(sig_guard);
                             let now = now_secs();
                             let mut caps: Vec<u64> = Vec::new();
                             if opts.wait_max_secs > 0 {
-                                caps.push(wait_started + opts.wait_max_secs);
+                                caps.push(wait_started.saturating_add(opts.wait_max_secs));
                             }
                             if let Some(d) = deadline_epoch {
                                 caps.push(d);
@@ -1599,7 +1664,7 @@ fn execute_with_backend<B: RunBackend>(
                             {
                                 let said = format!(
                                     "wait order lost the lane race on tier {tier} and the wait budget expired (waited {}s)",
-                                    now - wait_started
+                                    now.saturating_sub(wait_started)
                                 );
                                 if records.is_empty() {
                                     return Err(NoOffer {
@@ -1611,8 +1676,8 @@ fn execute_with_backend<B: RunBackend>(
                                 bail!(said);
                             }
                             let sleep_s = match end {
-                                Some(end) => (end - now).clamp(1, 5),
-                                None => 5,
+                                Some(end) => (end - now).clamp(1, POLL_SECS),
+                                None => POLL_SECS,
                             };
                             std::thread::sleep(Duration::from_secs(sleep_s));
                             obs = backend.poll_obs()?;
@@ -1624,6 +1689,12 @@ fn execute_with_backend<B: RunBackend>(
                             ));
                         }
                     }
+                }
+                // A signal that came while settling: do not start another attempt. (After
+                // the drop above there is nothing pending.)
+                let signal = proc::pending_signal();
+                if signal != 0 {
+                    return Err(InterruptedError { signal }.into());
                 }
             }
             SelectedDecision::Wait {
@@ -1637,14 +1708,17 @@ fn execute_with_backend<B: RunBackend>(
                 let now = now_secs();
                 let mut caps: Vec<u64> = Vec::new();
                 if opts.wait_max_secs > 0 {
-                    caps.push(wait_started + opts.wait_max_secs);
+                    caps.push(wait_started.saturating_add(opts.wait_max_secs));
                 }
                 if let Some(d) = deadline_epoch {
                     caps.push(d);
                 }
-                if let Some(r) = earliest_reset_at
-                    .as_deref()
-                    .and_then(caio::time::parse_rfc3339)
+                // A reset time ends the wait only when nothing else does: a budget or a
+                // deadline is not cut short by it.
+                if caps.is_empty()
+                    && let Some(r) = earliest_reset_at
+                        .as_deref()
+                        .and_then(caio::time::parse_rfc3339)
                     && r > wait_started
                 {
                     caps.push(r);
@@ -1656,7 +1730,7 @@ fn execute_with_backend<B: RunBackend>(
                     let said = format!(
                         "order decision is wait on tier {tier}: {reason} (earliest_reset_at={}, waited {}s)",
                         earliest_reset_at.as_deref().unwrap_or("unknown"),
-                        now - wait_started
+                        now.saturating_sub(wait_started)
                     );
                     if records.is_empty() {
                         return Err(NoOffer {
@@ -1668,8 +1742,8 @@ fn execute_with_backend<B: RunBackend>(
                     bail!(said);
                 }
                 let sleep_s = match end {
-                    Some(end) => (end - now).clamp(1, 5),
-                    None => 5,
+                    Some(end) => (end - now).clamp(1, POLL_SECS),
+                    None => POLL_SECS,
                 };
                 std::thread::sleep(Duration::from_secs(sleep_s));
                 obs = backend.poll_obs()?;
@@ -1705,7 +1779,7 @@ where
         initial: Some(initial_obs),
         refresh: refresh_obs,
     };
-    execute_with_backend(catalog, ledger, opts, &mut backend, None)
+    execute_with_backend(catalog, ledger, opts, &mut backend, None, None)
 }
 
 /// Live execution using shared `state.lock` observation, admission, and one-step settlement.
@@ -1722,7 +1796,7 @@ pub fn execute(
         quota_timeout: opts.quota_timeout,
         repo_root,
     };
-    execute_with_backend(catalog, ledger, opts, &mut backend, None)
+    execute_with_backend(catalog, ledger, opts, &mut backend, None, None)
 }
 
 /// Live execution collecting per-attempt outcomes (answer text for a passing
@@ -1733,6 +1807,7 @@ pub fn execute_with_outcomes(
     opts: &RunOptions,
     repo_root: Option<&Path>,
     outcomes: &mut Vec<AttemptOutcome>,
+    hooks: &mut dyn AttemptHooks,
 ) -> Result<Vec<RunRecord>> {
     let mut backend = LiveBackend {
         ledger,
@@ -1741,7 +1816,14 @@ pub fn execute_with_outcomes(
         quota_timeout: opts.quota_timeout,
         repo_root,
     };
-    execute_with_backend(catalog, ledger, opts, &mut backend, Some(outcomes))
+    execute_with_backend(
+        catalog,
+        ledger,
+        opts,
+        &mut backend,
+        Some(outcomes),
+        Some(hooks),
+    )
 }
 
 /// Settings for `cai eval` using the same admission, reservation, and settlement path as `cai run`.
@@ -1841,6 +1923,8 @@ fn eval_cases_with_backend<B: RunBackend>(
             }
         };
 
+        // Same rule as in `cai run`: held from the slot until its settlement.
+        let _sig_guard = proc::SignalGuard::install()?;
         let guard = match acquire_offer_slots(
             catalog,
             ledger,
@@ -1853,6 +1937,10 @@ fn eval_cases_with_backend<B: RunBackend>(
         )? {
             AcquireOutcome::Granted(g) => g,
             AcquireOutcome::Refused(reason) => {
+                let signal = proc::pending_signal();
+                if signal != 0 {
+                    return Err(InterruptedError { signal }.into());
+                }
                 refused.push((c.id.clone(), reason));
                 continue;
             }
@@ -1868,6 +1956,7 @@ fn eval_cases_with_backend<B: RunBackend>(
                 env: &[],
                 stdin_file: prepared.stdin_file(),
             },
+            &mut false,
         ) {
             Ok(HarnessOutcome::Completed(out)) => {
                 let parsed = harness::parse(
@@ -1896,6 +1985,12 @@ fn eval_cases_with_backend<B: RunBackend>(
             Err(err) => Err(err),
         };
 
+        // A signal during the gate: what it graded counts for nothing.
+        let signal = proc::pending_signal();
+        if signal != 0 {
+            return Err(settle_interrupted(ledger, guard, signal));
+        }
+
         match run_res {
             Ok(rec) => {
                 let append_res = eval::append(&opts.results_path, &rec);
@@ -1917,6 +2012,10 @@ fn eval_cases_with_backend<B: RunBackend>(
                 obs = backend.settle(guard)?;
                 refused.push((c.id.clone(), format!("{exec_or_gate_err:#}")));
             }
+        }
+        let signal = proc::pending_signal();
+        if signal != 0 {
+            return Err(InterruptedError { signal }.into());
         }
     }
 
@@ -2099,6 +2198,39 @@ model = "m3"
         )
     }
 
+    /// A card per harness of the catalog, whose launches run each access's own command.
+    fn stub_cards(cat: &Catalog) -> Vec<HarnessCard> {
+        let template = caih::embedded_cards().unwrap().remove(0);
+        let mut cards: Vec<HarnessCard> = Vec::new();
+        for offer in cat.derive_offers() {
+            if !cards.iter().any(|c| c.harness == offer.harness) {
+                let mut card = template.clone();
+                card.harness = offer.harness.clone();
+                card.launcher = offer.harness.clone();
+                card.launches = Vec::new();
+                card.env_extra = Vec::new();
+                card.env_unset = Vec::new();
+                card.review_only = false;
+                cards.push(card);
+            }
+            let card = cards.iter_mut().find(|c| c.harness == offer.harness);
+            let mut argv = offer.argv.clone();
+            argv.push("{model}".into());
+            card.unwrap().launches.push(CardLaunch {
+                id: offer.access_id.clone(),
+                argv,
+                brief_via: BriefViaCard::Stdin,
+                output: offer.output.clone(),
+                confinement: None,
+                sandbox_profile: None,
+                timeout_secs: offer.timeout_secs,
+                maker: Some(offer.maker.clone()),
+                remote: None,
+            });
+        }
+        cards
+    }
+
     fn base_opts(dir: &Path, brief: PathBuf, runs: PathBuf, gate: &str) -> RunOptions {
         RunOptions {
             order: Order {
@@ -2125,6 +2257,8 @@ model = "m3"
             quota_timeout: Some(5),
             max_age_secs: 0,
             order_id: "o-test".into(),
+            slice_id: "o-test".into(),
+            request_id: "r-test".into(),
             harnesses: Vec::new(),
             wait_max_secs: 3,
             launcher_dirs: std::collections::BTreeMap::new(),
@@ -2149,7 +2283,8 @@ model = "m3"
         );
         let ledger = Ledger::new(dir.path().join("state"));
         let runs = dir.path().join("runs.jsonl");
-        let opts = base_opts(dir.path(), brief, runs.clone(), "test -f ok");
+        let mut opts = base_opts(dir.path(), brief, runs.clone(), "test -f ok");
+        opts.harnesses = stub_cards(&cat);
 
         let mut refresh_calls: Vec<Vec<String>> = Vec::new();
         let recs = execute_with_observer(
@@ -2207,7 +2342,8 @@ model = "m3"
         );
         let ledger = Ledger::new(dir.path().join("state"));
         let runs = dir.path().join("runs.jsonl");
-        let opts = base_opts(dir.path(), brief, runs, "test -f ok");
+        let mut opts = base_opts(dir.path(), brief, runs, "test -f ok");
+        opts.harnesses = stub_cards(&cat);
 
         let mut refreshed_run: Vec<Vec<String>> = Vec::new();
         let recs = execute_with_observer(
@@ -2363,6 +2499,7 @@ model = "m-std"
         std::fs::write(&brief, "work").unwrap();
         let ledger = Ledger::new(dir.path().join("state"));
         let mut opts = base_opts(dir.path(), brief, dir.path().join("runs.jsonl"), "true");
+        opts.harnesses = stub_cards(&cat);
         opts.order.order_type = OrderType::DeadlineThenUpgrade;
         let reset_ts = caio::time::format_rfc3339(now_secs() + 3600);
         let deadline_ts = caio::time::format_rfc3339(now_secs() + 7200);
@@ -2559,7 +2696,8 @@ model = "m1"
         let ledger = Ledger::new(state);
         let brief = dir.path().join("brief.txt");
         std::fs::write(&brief, "work").unwrap();
-        let opts = base_opts(dir.path(), brief, dir.path().join("runs.jsonl"), "true");
+        let mut opts = base_opts(dir.path(), brief, dir.path().join("runs.jsonl"), "true");
+        opts.harnesses = stub_cards(&cat);
 
         let mut refreshed: Vec<Vec<String>> = Vec::new();
         let recs = execute_with_observer(
@@ -2734,7 +2872,8 @@ model = "m1"
         // Point runs_path at an existing directory so append() fails.
         let bad_runs = dir.path().join("runs_dir_blocker");
         std::fs::create_dir_all(&bad_runs).unwrap();
-        let opts = base_opts(dir.path(), brief, bad_runs, "true");
+        let mut opts = base_opts(dir.path(), brief, bad_runs, "true");
+        opts.harnesses = stub_cards(&cat);
 
         let mut refresh_calls: Vec<Vec<String>> = Vec::new();
         let res = execute_with_observer(
@@ -2771,6 +2910,7 @@ model = "m1"
         );
         let ledger = Ledger::new(dir.path().join("state"));
         let mut opts = base_opts(dir.path(), brief, dir.path().join("runs.jsonl"), "true");
+        opts.harnesses = stub_cards(&cat);
         opts.order.units = 10.0; // left=20, reserve=10 -> spendable=10 (exactly 1 slot fits)
 
         let mut saw_active_during_refresh = false;
@@ -3065,12 +3205,13 @@ model = "m1"
         // Case A: refresh_obs returns Err -> pool is marked unknown before reservation release.
         seed_fresh(&state);
         let ledger = Ledger::new(state.clone());
-        let opts = base_opts(
+        let mut opts = base_opts(
             dir.path(),
             brief.clone(),
             dir.path().join("r1.jsonl"),
             "true",
         );
+        opts.harnesses = stub_cards(&cat);
         let err = execute_with_observer(
             &cat,
             &ledger,
@@ -3099,7 +3240,8 @@ model = "m1"
             let cat_bg =
                 Catalog::load(&dir_bg.join("v"), &dir_bg.join("a"), &dir_bg.join("p")).unwrap();
             let ledger_bg = Ledger::new(state_bg);
-            let opts_bg = base_opts(&dir_bg, brief_bg, dir_bg.join("r2.jsonl"), "true");
+            let mut opts_bg = base_opts(&dir_bg, brief_bg, dir_bg.join("r2.jsonl"), "true");
+            opts_bg.harnesses = stub_cards(&cat);
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let _ = execute_with_observer(
                     &cat_bg,
@@ -3166,12 +3308,13 @@ model = "m1"
         // 1. `cai run`: refresh fails AND marking unknown fails (observe-cache.json becomes a dir).
         let state1 = dir.path().join("state1");
         let ledger1 = Ledger::new(state1.clone());
-        let opts1 = base_opts(
+        let mut opts1 = base_opts(
             dir.path(),
             brief.clone(),
             dir.path().join("runs1.jsonl"),
             "true",
         );
+        opts1.harnesses = stub_cards(&cat);
         let state1_cb = state1.clone();
         let res1 = execute_with_observer(
             &cat,
@@ -3195,7 +3338,8 @@ model = "m1"
         // 2. `cai run`: refresh returns Ok, but writing the refreshed balance fails!
         let state2 = dir.path().join("state2");
         let ledger2 = Ledger::new(state2.clone());
-        let opts2 = base_opts(dir.path(), brief, dir.path().join("runs2.jsonl"), "true");
+        let mut opts2 = base_opts(dir.path(), brief, dir.path().join("runs2.jsonl"), "true");
+        opts2.harnesses = stub_cards(&cat);
         let state2_cb = state2.clone();
         let res2 = execute_with_observer(
             &cat,
@@ -3388,6 +3532,7 @@ model = "m1"
         let ledger = Ledger::new(dir.path().join("state"));
         let runs = dir.path().join("runs.jsonl");
         let mut opts = base_opts(dir.path(), brief, runs.clone(), "test -f ok");
+        opts.harnesses = stub_cards(&cat);
         opts.timeout_override = Some(1);
         opts.order_id = "o-hang".into();
         let recs = execute_with_observer(
@@ -3436,6 +3581,7 @@ model = "m1"
             dir.path().join("runs.jsonl"),
             "test -f ok",
         );
+        opts.harnesses = stub_cards(&cat);
         opts.order.order_type = OrderType::ThisTierWait;
         opts.order.tier = Some("fast".into());
         opts.wait_max_secs = 20;
@@ -3469,6 +3615,182 @@ model = "m1"
         assert_eq!(recs.len(), 1);
         assert!(recs[0].pass, "{recs:?}");
         assert!(dir.path().join("ok").exists());
+    }
+    fn refilled() -> Result<Vec<PoolObservation>> {
+        Ok(vec![
+            fresh_obs("acc1/g1", 50.0, None),
+            fresh_obs("acc1/g2", 50.0, None),
+        ])
+    }
+
+    #[test]
+    fn exhaustion_is_written_before_the_slot_is_released() {
+        let dir = tempfile::tempdir().unwrap();
+        let brief = dir.path().join("brief.txt");
+        std::fs::write(&brief, "work").unwrap();
+        let cat = test_catalog(
+            dir.path(),
+            r#"["sh", "-c", "printf '%s' '{\"error\":{\"code\":429}}'; exit 1"]"#,
+            r#"["true"]"#,
+            r#"["true"]"#,
+        );
+        let state = dir.path().join("state");
+        let ledger = Ledger::new(state.clone());
+        let mut opts = base_opts(dir.path(), brief, dir.path().join("runs.jsonl"), "true");
+        opts.harnesses = stub_cards(&cat);
+        let mut seen = Vec::new();
+        let _ = execute_with_observer(&cat, &ledger, &opts, refilled, |_| {
+            // The slot is still held while the balance is read again.
+            let cache = std::fs::read_to_string(state.join("observe-cache.json")).unwrap();
+            seen.push(cache.contains("acc1/m1/a1"));
+            refilled()
+        });
+        assert_eq!(seen.first(), Some(&true), "{seen:?}");
+    }
+
+    #[test]
+    fn caller_gets_the_retry_hints_and_never_a_past_reset() {
+        let dir = tempfile::tempdir().unwrap();
+        let brief = dir.path().join("brief.txt");
+        std::fs::write(&brief, "work").unwrap();
+        let cat = test_catalog(
+            dir.path(),
+            r#"["sh", "-c", "echo '429 rate limit; Retry-After: 120; reset 2001-01-01T00:00:00Z' >&2; exit 1"]"#,
+            r#"["true"]"#,
+            r#"["true"]"#,
+        );
+        let ledger = Ledger::new(dir.path().join("state"));
+        let mut opts = base_opts(dir.path(), brief, dir.path().join("runs.jsonl"), "true");
+        opts.harnesses = stub_cards(&cat);
+        let mut backend = CallbackBackend {
+            ledger: &ledger,
+            initial: Some(refilled),
+            refresh: |_: &[&str]| refilled(),
+        };
+        let mut outcomes = Vec::new();
+        let _ = execute_with_backend(
+            &cat,
+            &ledger,
+            &opts,
+            &mut backend,
+            Some(&mut outcomes),
+            None,
+        );
+        assert_eq!(outcomes[0].retry_after_secs, Some(120));
+        assert_eq!(outcomes[0].reset_at_epoch, None);
+    }
+
+    #[test]
+    fn a_reset_time_does_not_cut_a_deadline_short() {
+        let dir = tempfile::tempdir().unwrap();
+        let brief = dir.path().join("brief.txt");
+        std::fs::write(&brief, "work").unwrap();
+        let cat = test_catalog(
+            dir.path(),
+            r#"["sh", "-c", "printf '%s' '{\"result\":\"ok\"}'"]"#,
+            r#"["true"]"#,
+            r#"["true"]"#,
+        );
+        let ledger = Ledger::new(dir.path().join("state"));
+        let mut opts = base_opts(dir.path(), brief, dir.path().join("runs.jsonl"), "true");
+        opts.harnesses = stub_cards(&cat);
+        opts.order.order_type = OrderType::ThisTierWait;
+        opts.order.deadline = Some(caio::time::format_rfc3339(now_secs() + 30));
+        opts.wait_max_secs = 0;
+        let reset = caio::time::format_rfc3339(now_secs() + 2);
+        let empty = || {
+            Ok(vec![
+                fresh_obs("acc1/g1", 0.0, Some(&reset)),
+                fresh_obs("acc1/g2", 0.0, None),
+            ])
+        };
+        // The pool refills only at the second poll, after the announced reset.
+        let mut polls = 0;
+        let recs = execute_with_observer(&cat, &ledger, &opts, empty, |used| {
+            if used.is_empty() {
+                polls += 1;
+                if polls < 2 {
+                    return empty();
+                }
+            }
+            refilled()
+        })
+        .unwrap();
+        assert!(recs[0].pass, "{recs:?}");
+    }
+
+    #[test]
+    fn a_poll_does_not_reuse_a_reading_older_than_one_poll() {
+        let dir = tempfile::tempdir().unwrap();
+        let cat = test_catalog(dir.path(), r#"["true"]"#, r#"["true"]"#, r#"["true"]"#);
+        let ledger = Ledger::new(dir.path().join("state"));
+        let mut targets = cat.pool_targets();
+        targets.truncate(1);
+        targets[0].observer = toml::from_str(
+            r#"kind = "agy-usage"
+               group = "G"
+               argv = ["printf", "%b", "G\tWindow\t50%\t2099-01-01T00:00:00Z\n"]"#,
+        )
+        .unwrap();
+        let mut old = fresh_obs(&targets[0].pool, 0.0, None);
+        old.observed_at = caio::time::format_rfc3339(now_secs() - 1);
+        ledger.publish_observations(&[old]).unwrap();
+        let mut backend = LiveBackend {
+            ledger: &ledger,
+            targets,
+            max_age_secs: 900,
+            quota_timeout: Some(5),
+            repo_root: None,
+        };
+        assert_eq!(backend.initial_obs().unwrap()[0].left, Some(0.0));
+        assert_eq!(backend.poll_obs().unwrap()[0].left, Some(50.0));
+    }
+
+    #[test]
+    fn large_wait_timeout_does_not_overflow() {
+        let dir = tempfile::tempdir().unwrap();
+        let brief = dir.path().join("brief.txt");
+        std::fs::write(&brief, "work").unwrap();
+        let cat = test_catalog(
+            dir.path(),
+            r#"["sh", "-c", "printf '%s' '{\"result\":\"ok\"}'"]"#,
+            r#"["true"]"#,
+            r#"["true"]"#,
+        );
+        let ledger = Ledger::new(dir.path().join("state"));
+        let mut opts = base_opts(dir.path(), brief, dir.path().join("runs.jsonl"), "true");
+        opts.harnesses = stub_cards(&cat);
+        opts.order.order_type = OrderType::ThisTierWait;
+        opts.order.deadline = Some(caio::time::format_rfc3339(now_secs() + 10));
+        opts.wait_max_secs = u64::MAX;
+
+        // Wait arm: wait_started + u64::MAX must saturate, not panic or wrap into the past.
+        let empty = || {
+            Ok(vec![
+                fresh_obs("acc1/g1", 0.0, None),
+                fresh_obs("acc1/g2", 0.0, None),
+            ])
+        };
+        let recs = execute_with_observer(&cat, &ledger, &opts, empty, |_| refilled()).unwrap();
+        assert!(recs[0].pass, "{recs:?}");
+
+        // SlotRefused arm: disk cache stays at 0.0 so acquire refuses, deadline reached -> NoOffer.
+        ledger
+            .publish_observations(&[fresh_obs("acc1/g1", 0.0, None)])
+            .unwrap();
+        opts.order.deadline = Some(caio::time::format_rfc3339(now_secs()));
+        struct StaleCacheBackend;
+        impl RunBackend for StaleCacheBackend {
+            fn initial_obs(&mut self) -> Result<Vec<PoolObservation>> {
+                refilled()
+            }
+            fn settle(&mut self, _guard: SlotGuard<'_>) -> Result<Vec<PoolObservation>> {
+                refilled()
+            }
+        }
+        let mut backend = StaleCacheBackend;
+        let err = execute_with_backend(&cat, &ledger, &opts, &mut backend, None, None).unwrap_err();
+        assert!(err.is::<NoOffer>(), "expected NoOffer, got {err:#}");
     }
 }
 
@@ -3526,6 +3848,25 @@ mod repro_step2b_tests {
     }
 
     #[test]
+    fn the_launch_named_by_the_access_wins_over_another_pinned_one() {
+        let cards = caih::embedded_cards().unwrap();
+        let mut card = cards.iter().find(|c| c.harness == "agy").unwrap().clone();
+        let launch = |id: &str, model: &str| {
+            let mut l = card.launches[0].clone();
+            l.id = id.into();
+            l.argv = vec!["tool".into(), "--model".into(), model.into()];
+            l
+        };
+        card.launches = vec![launch("other", "m1"), launch("named", "{model}")];
+        let mut offer = stub_offer("m1", "google");
+        offer.access_id = "named".into();
+        assert_eq!(pick_launch(&card, &offer).unwrap().id, "named");
+        // Without a launch of that name, the pinned one is still found.
+        offer.access_id = "absent".into();
+        assert_eq!(pick_launch(&card, &offer).unwrap().id, "other");
+    }
+
+    #[test]
     fn defect4_modelscope_free_never_routes_to_longcat_provider() {
         // Review-2 Defect 4: `example-free-b` (`maker = "deepseek"`, `access_id = "claude-free-modelscope"`)
         // must pick `claude-free-modelscope` (`--provider modelscope`), NEVER `claude-free-longcat`.
@@ -3573,7 +3914,7 @@ mod repro_step2b_tests {
             unmatched.harness = card.harness.clone();
             unmatched.access_id = "unmatched-access-xyz".into();
             assert!(
-                pick_launch_for_order(card, &unmatched, Some("excluded-maker")).is_none(),
+                pick_launch_for_order(card, &unmatched, &["excluded-maker"]).is_none(),
                 "card {} fell back on unmatched model/access for reviewer order",
                 card.harness
             );
@@ -3616,7 +3957,7 @@ mod repro_step2b_tests {
 
                 // Stripped card (no declared maker): MUST be unusable for `--not-maker`.
                 assert!(
-                    pick_launch_for_order(&no_maker_card, &offer, Some("excluded")).is_none(),
+                    pick_launch_for_order(&no_maker_card, &offer, &["excluded"]).is_none(),
                     "card {} launch {} without declared maker must be unusable for --not-maker",
                     card.harness,
                     launch.id
@@ -3628,7 +3969,7 @@ mod repro_step2b_tests {
                         // Card/launch declares no maker (e.g. routed pool or generic passthrough):
                         // MUST be unusable for ANY `--not-maker` reviewer order.
                         assert!(
-                            pick_launch_for_order(card, &offer, Some("excluded")).is_none(),
+                            pick_launch_for_order(card, &offer, &["excluded"]).is_none(),
                             "card {} launch {} declares no maker so it must be unusable for --not-maker",
                             card.harness,
                             launch.id
@@ -3638,14 +3979,14 @@ mod repro_step2b_tests {
                         offer.maker = declared_maker.to_owned();
                         // Same maker as `--not-maker`: MUST be refused.
                         assert!(
-                            pick_launch_for_order(card, &offer, Some(declared_maker)).is_none(),
+                            pick_launch_for_order(card, &offer, &[declared_maker]).is_none(),
                             "card {} launch {} matched excluded maker {}",
                             card.harness,
                             launch.id,
                             declared_maker
                         );
                         // Different `--not-maker`, matching offer.maker: MUST pick THIS exact launch.
-                        let picked = pick_launch_for_order(card, &offer, Some("other-maker"))
+                        let picked = pick_launch_for_order(card, &offer, &["other-maker"])
                             .unwrap_or_else(|| {
                                 panic!(
                                     "card {} launch {} (maker={declared_maker}) should match offer {sample_model}",
@@ -3660,7 +4001,7 @@ mod repro_step2b_tests {
                         // Offer claiming a DIFFERENT maker than launch declares: MUST be refused.
                         offer.maker = "mismatched-maker".into();
                         assert!(
-                            pick_launch_for_order(card, &offer, Some("other-maker")).is_none(),
+                            pick_launch_for_order(card, &offer, &["other-maker"]).is_none(),
                             "card {} launch {} accepted mismatched offer maker",
                             card.harness,
                             launch.id
@@ -3678,7 +4019,7 @@ mod repro_step2b_tests {
             };
             // Excluding the offer's own maker MUST ALWAYS refuse.
             assert!(
-                pick_launch_for_order(card, &offer, Some(&offer.maker)).is_none(),
+                pick_launch_for_order(card, &offer, &[&offer.maker]).is_none(),
                 "offer {}/{}/{} bypassed --not-maker {}",
                 offer.account,
                 offer.model,
@@ -3687,7 +4028,7 @@ mod repro_step2b_tests {
             );
             // Excluding a non-matching maker: whenever usable, the card's declared maker MUST
             // exist, agree with `offer.maker`, and never be routed.
-            if let Some(launch) = pick_launch_for_order(card, &offer, Some("nonexistent-maker")) {
+            if let Some(launch) = pick_launch_for_order(card, &offer, &["nonexistent-maker"]) {
                 assert!(
                     !offer.routed_maker,
                     "routed offer {}/{} must never be usable for --not-maker",

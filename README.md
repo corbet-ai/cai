@@ -6,23 +6,17 @@ Tools above `cai` place an **order** (kind, tier, order type, zone, price limit)
 model. An executable **offer** (`model x vendor x account x access path x quota pools x price x
 zones`) is always derived at runtime from declared data under `v/`, `a/`, and `p/`.
 
-One Rust workspace, one binary `cai`, and one directory per signed letter so any letter can later
-split out into its own repository:
+One Rust crate, one binary `cai`, and declared data under `v/`, `a/`, `p/`, and `cases/`. The
+library crates (`caib`, `caie`, `caih`, `caii`, `cai-m`, `caio`, `cais`, `caiu`, `caif`, `caic`)
+live in their own repositories and are pulled as pinned git dependencies:
 
-| Letter | Kind | What lives here |
+| Path | Kind | What lives here |
 |---|---|---|
-| bare (`.`) | crate (`cai`) | Root order CLI, `cai run` with post-attempt refresh and one step-up, `proof/run.sh` |
+| bare (`.`) | crate (`cai`) | Root order CLI, `cai run` with post-attempt refresh and step-up, `cai job`, `proof/run.sh` |
 | `v/` | data | Vendors (`v/<vendor>.toml`): models, makers, context limits, access paths (`g`, `h`, `j`, `r`), argv templates |
 | `a/` | data | Accounts and entitlements (`a/<account>.toml`): billing form (`free`, `subscription`, `metered`, `credits`), zones, quota pools, protected reserves, observers |
 | `p/` | data | Profiles (`p/order.toml`, `p/kinds/<kind>.toml`): declared account order, per-kind tier ladders, unmeasured settings |
-| `o/` | crate (`cai-o`) | Observation readers (`codexbar`, `agy-usage`, `opencode-stats`, `ccusage`), age-tracked cache, `o/SCHEMA.md` |
-| `s/` | crate (`cai-s`) | Atomic file-locked slot reservation ledger (process-liveness holders, protected reserves, one-step settlement under shared `state.lock`) |
-| `i/` | crate (`caii`) | Model and price catalogue importer (`cai import`: `models.dev` + `litellm` snapshots to JSON lines) |
-| `m/` | crate (`cai-m`) | Strict `v`/`a`/`p` loader, offer derivation, order contract, and declared-order matching (no ranking logic) |
-| `h` | crate (`caih`, external git dependency) | Harness cards (embedded in `caih`; binary, argv launch, brief delivery, model choice, timeout, token/cost reading; never a key), safe subprocess execution, structured errors, strict JSON parsing. `cai::h` is a re-export of `caih` |
-| `u/` | crate (`cai-u`) | Usage journal (`u/runs.jsonl`, one line per attempt) and reporting per kind/tier/offer with verdict join |
-| `e/` | crate (`cai-e`) | Verdict events (`u/events.jsonl`): `cai verdict <order> LAND\|FIX --by <reviewer>` |
-| `b/` | crate (`cai-b`) | Known-answer benchmark cases (`b/cases/`), mechanical gates, eval runner, `b/results.jsonl` |
+| `cases/` | data | Known-answer benchmark cases used by `cai cases` and `cai eval` |
 
 ## Build and checks
 
@@ -36,7 +30,8 @@ proof/run.sh
 ## Commands
 
 Global flags: `--vendors DIR` (`v`), `--accounts DIR` (`a`), `--profiles DIR` (`p`),
-`--cases DIR` (`b/cases`), `--state-dir DIR` (defaults to `$XDG_STATE_HOME/cai`).
+`--cases DIR` (`cases`), `--state-dir DIR` (defaults to `$XDG_STATE_HOME/cai`).
+Journal flags default to `runs.jsonl`, `results.jsonl`, and `events.jsonl` in the state directory.
 
 ```sh
 cai offers [--kind K] [--tier T] [--json]
@@ -49,25 +44,47 @@ cai order --kind K [--tier T] [--type now-any-tier|this-tier-wait|deadline-then-
           [--price-limit free-only|included-only|any|max:N] \
           [--tools] [--min-context N] [--exclude-maker M] --dry-run [--json]
 cai run --kind K [--tier T] [--type now|wait|upgrade|now-any-tier|this-tier-wait|deadline-then-upgrade] \
-          [--not-maker M] [--wait-timeout SECS] [--order-id ID] [--price-limit P] \
-          --brief FILE --gate 'CMD' [--dir D] [--zone Z]
-cai verdict <order-id> LAND|FIX --by <reviewer> [--events u/events.jsonl]
-cai report [--runs u/runs.jsonl] [--results b/results.jsonl] [--events u/events.jsonl]
+          [--not-maker M] [--wait-timeout SECS] [--order-id ID] [--slice-id ID] [--request-id ID] \
+          [--price-limit P] --brief FILE --gate 'CMD' [--dir D] [--zone Z] [--runs FILE]
+cai verdict <order-id> LAND|FIX --by <login@host> --slice-id ID --request-id ID \
+            [--base SHA --tip SHA --maker M --session-id SID] [--events FILE]
+cai outcome [--from FILE] [--events FILE]
+cai report [--runs FILE] [--results FILE] [--events FILE]
 cai cases
-cai eval --account A --model M [--access ID] [--case ID] [--results b/results.jsonl]
+cai eval --account A --model M [--access ID] [--case ID] [--results FILE]
 cai job --request FILE --out DIR --cage PROGRAM [--runs FILE]
 ```
 
 `cai job` takes one job-request file (a work-contract message), runs it through
-`--cage`, or the program `CAI_CAGE` names (every harness start is `PROGRAM <DIR/work> <harness argv...>`, working
-directory `DIR/work`), and writes one result file `DIR/result.json`. The brief
-and its inputs are copied to `DIR/work/brief.md` (with a list of the inputs added) and
-`DIR/work/inputs/` after their hashes check out; the answer of a completed run lands in `DIR/answer.txt`. The
-journal (`runs.jsonl` in the state directory) records every attempt and never the answer. Only requests without a price limit run, and only free or
-plan offers are used; paid work and work in a repository get a `no_offer`
-result. The result names the model and the usage of the last attempt; the
+`--cage`, or the program `CAI_CAGE` names (every harness start is `PROGRAM <work folder>
+<harness argv...>`, working directory that folder), and writes one result file
+`DIR/result.json`. The first attempt works in `DIR/work`, each further one in a fresh
+`DIR/work2`, `DIR/work3`, ...: the brief (with a list of the inputs added) as `brief.md` and
+the inputs below `inputs/`, copied after their hashes check out, so no attempt sees what an
+earlier one left. The answer of a completed run lands in `DIR/answer.txt`. The journal
+(`runs.jsonl` in the state directory) records every attempt with the request's `order_id`,
+`slice_id`, and `request_id`, and never the answer. Only
+requests without a price limit run, and only free or plan offers are used; paid work, work in
+a repository, an unknown kind or an unknown tier get a `no_offer` result. `model` asks for
+that model or `no_offer`. The result names the model and the usage of the last attempt; the
 journal has them all. Exit 0 when completed, 1 when a result was written with
 anything else, 2 when nothing ran and there is no result.
+
+A request with `want` orders files. The brief gets a short section saying what is wanted (and
+`seed`, when given; for text jobs `seed` is appended on its own) and
+that the finished files go into `files/`. Those files are the answer, with or without words.
+An attempt fails, and the next offer is tried, unless `files/` holds exactly `count` plain
+files (no links, no folders) whose first bytes show one of `media_types` (PNG, JPEG, WebP,
+MP3, WAV, FLAC, OGG, MP4, WebM). Checked besides: for pictures `aspect` (within 1%),
+`min_width`, `width` and `height` from the file's header; for WAV and FLAC `seconds` (within
+5%). `seed`, `tempo`, `sound`, `language`, `voice`, the size of film and the length of MP3, OGG,
+MP4 and WebM are asked for in words only and not checked. On a completed job, every wish that
+was not checked is named on standard error, one line each (`cai job: not checked: <name>`), as
+the result contract has no field for it. Accepted files land in `DIR/files/` under plain
+names and are listed in `outputs` with what was measured. If none of `media_types` can be
+recognised, the answer is `no_offer`. `seed` is put into the brief, but no harness reports one
+yet, so no result claims it. The failure class `refused` is not produced yet: no harness answer
+is recognised as a content filter's.
 
 `cai run` starts every worker from a harness card, matching offers in declared order
 (as `p/order.toml` declares it; a review-only account is never used for builds).
@@ -75,19 +92,23 @@ Each offer declares parallel lanes as data; a busy offer is skipped, never queue
 order type `wait`, which polls its named tier). Every attempt reserves its slot(s) and lane through
 the slot ledger before the harness starts and settles them when it ends; gate failure, harness
 death, or timeout steps up to the next candidate. One JSON line per attempt lands in the journal
-(`--runs`/`--journal`, default `u/runs.jsonl`): order id, kind, tier, offer, harness, maker, start,
-seconds, exit, gate result, tokens and cost when the harness reports them (`null` when it does
-not, never invented), and the winning attempt marked. `cai verdict` appends `LAND`/`FIX` events
-that `cai report` joins per order (cost per landed order, review rounds per order).
+(`--runs`/`--journal`, default `runs.jsonl` in the state directory): order id, slice id (default:
+the order id), request id (default: a new `r-<seconds>-<pid>` per run), kind, tier, offer,
+harness, maker, start, seconds, exit, gate result, tokens and cost when the harness reports them
+(`null` when it does not, never invented), and the winning attempt marked. `cai run` prints order,
+slice, and request on its first output line so they can be passed to `cai verdict` and
+`cai outcome`. `cai verdict` appends `LAND`/`FIX` events (bound verdicts count toward
+`rounds/order` on the starting offer); `cai outcome` records the factory's final outcome
+(`landed_commit` is what makes `cai report` count a piece as landed).
 
 ## Observation
 
 No timer runs inside `cai`. `cai observe --json` reads on demand (and `cai run` refreshes the used
 pool after attempt 1 before selecting a retry), caching readings with their age in
-`<state_dir>/observe-cache.json`. The JSON contract is documented in `o/SCHEMA.md` and is the
+`<state_dir>/observe-cache.json`. The JSON schema is defined by `caio` and is the
 single interface for desktop bars, web dashboards, and the separate optimiser.
 
-`cai-o` uses `CodexBarCLI` (when installed via `CAI_CODEXBAR_BIN`, `.tools/codexbar/CodexBarCLI`,
+`caio` uses `CodexBarCLI` (when installed via `CAI_CODEXBAR_BIN`, `.tools/codexbar/CodexBarCLI`,
 or `PATH`) for `claude`, `codex`, and `opencodego`, and falls back to native `agy usage` for the
 Google plan's two separate quota pools (`Gemini Models` and `Claude and GPT models`).
 
