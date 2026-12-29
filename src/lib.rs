@@ -7,11 +7,13 @@ pub use caif;
 pub use caih as h;
 pub use caii as i;
 pub use caio as o;
+pub use caip as p;
 pub use cais as s;
 pub use caiu as u;
 
 pub mod approval;
 pub mod job;
 mod job_files;
+pub mod prompting;
 pub mod run;
 pub use caiu::table;

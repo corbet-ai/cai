@@ -27,6 +27,9 @@ struct Cli {
     /// Directory of profile declarations (`p/`).
     #[arg(long, global = true, default_value = "p")]
     profiles: PathBuf,
+    /// Directory of prompting sheets (default: `prompting` below `--profiles`).
+    #[arg(long, global = true, value_name = "DIR")]
+    prompting: Option<PathBuf>,
     /// Directory of benchmark cases (`cases/`).
     #[arg(long, global = true, default_value = "cases")]
     cases: PathBuf,
@@ -301,6 +304,13 @@ enum Cmd {
         shape: Option<String>,
         #[arg(long)]
         json: bool,
+    },
+    /// Print prompting rules for a kind (and optionally one model or reader) as JSON.
+    Prompting {
+        #[arg(long)]
+        kind: String,
+        #[arg(long)]
+        model: Option<String>,
     },
 }
 
@@ -1172,6 +1182,18 @@ fn run_cli(cli: Cli) -> Result<ExitCode> {
                 "{}",
                 table::render(&["id", "shape", "origin", "in", "out", "label"], &rows)
             );
+        }
+        Cmd::Prompting { kind, model } => {
+            let cat = Catalog::load(&cli.vendors, &cli.accounts, &cli.profiles)?;
+            if cat.kinds_vocab.is_empty() {
+                let _ = m::load_kinds_vocab(&cli.profiles.join("kinds.toml"))?;
+            }
+            let prompting_dir = cli
+                .prompting
+                .unwrap_or_else(|| cli.profiles.join("prompting"));
+            let sheets = cai::p::prompting::load_sheets(&prompting_dir, &cat.kinds_vocab)?;
+            let doc = cai::prompting::query(&cat, &sheets, &kind, model.as_deref())?;
+            println!("{}", serde_json::to_string_pretty(&doc)?);
         }
     }
     Ok(ExitCode::SUCCESS)

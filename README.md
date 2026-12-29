@@ -30,7 +30,8 @@ proof/run.sh
 ## Commands
 
 Global flags: `--vendors DIR` (`v`), `--accounts DIR` (`a`), `--profiles DIR` (`p`),
-`--cases DIR` (`cases`), `--state-dir DIR` (defaults to `$XDG_STATE_HOME/cai`).
+`--prompting DIR` (default: `prompting` below `--profiles`), `--cases DIR` (`cases`),
+`--state-dir DIR` (defaults to `$XDG_STATE_HOME/cai`).
 Journal flags default to `runs.jsonl`, `results.jsonl`, and `events.jsonl` in the state directory.
 
 ```sh
@@ -53,6 +54,7 @@ cai report [--runs FILE] [--results FILE] [--events FILE]
 cai cases
 cai eval --account A --model M [--access ID] [--case ID] [--results FILE]
 cai job --request FILE --out DIR --cage PROGRAM [--runs FILE] [--wanted FILE]
+cai prompting --kind K [--model M]
 ```
 
 `cai job` takes one job-request file (a work-contract message), runs it through
@@ -109,6 +111,19 @@ slice, and request on its first output line so they can be passed to `cai verdic
 `cai outcome`. `cai verdict` appends `LAND`/`FIX` events (bound verdicts count toward
 `rounds/order` on the starting offer); `cai outcome` records the factory's final outcome
 (`landed_commit` is what makes `cai report` count a piece as landed).
+
+## Prompting sheets
+
+`cai prompting --kind K [--model M]` prints a version-1 JSON document describing how the models
+for kind `K` want to be asked, loaded from `caip`'s `prompting/<reader>.toml` sheets (directory
+`--prompting`, defaulting to `prompting` below `--profiles`). It is strictly read-only: it starts
+no model, reads no quota, and writes nothing.
+
+Sheets appear in the order of the kind's declared tiers and candidates; a sheet covering several
+offers of the same model appears once, with `offered: true` when a runnable enabled offer exists.
+`--model M` accepts either an offer's model name or a sheet's `reader` name, showing a matching
+sheet even without a runnable offer (`offered: false`). A known kind without a tier profile returns
+an empty list (exit 0); an unknown kind or model exits 2 with a message on stderr.
 
 ## Observation
 
