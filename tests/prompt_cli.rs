@@ -23,7 +23,7 @@ struct Fixture {
     v: PathBuf,
     a: PathBuf,
     p: PathBuf,
-    prompting: PathBuf,
+    prompt_dir: PathBuf,
     state: PathBuf,
 }
 
@@ -34,12 +34,12 @@ impl Fixture {
         let v = root.join("v");
         let a = root.join("a");
         let p = root.join("p");
-        let prompting = p.join("prompting");
+        let prompt_dir = p.join("prompt");
         let state = root.join("state-never-created");
         fs::create_dir_all(&v).expect("mkdir v");
         fs::create_dir_all(&a).expect("mkdir a");
         fs::create_dir_all(p.join("kinds")).expect("mkdir kinds");
-        fs::create_dir_all(&prompting).expect("mkdir prompting");
+        fs::create_dir_all(&prompt_dir).expect("mkdir");
 
         fs::write(
             v.join("example-v.toml"),
@@ -235,13 +235,13 @@ access = "example-cli"
             v,
             a,
             p,
-            prompting,
+            prompt_dir,
             state,
         }
     }
 
     fn write_sheet(&self, name: &str, body: &str) -> PathBuf {
-        let path = self.prompting.join(format!("{name}.toml"));
+        let path = self.prompt_dir.join(format!("{name}.toml"));
         fs::write(&path, body).expect("write sheet");
         path
     }
@@ -274,7 +274,7 @@ fn contains_null(val: &Value) -> bool {
 }
 
 #[test]
-fn prompting_outputs_contract_json_in_tier_order_and_deduplicates_model() {
+fn prompt_outputs_contract_json_in_tier_order_and_deduplicates_model() {
     let fx = Fixture::new(None);
     let sheet1 = r#"schema = 1
 reader = "example-image-1"
@@ -312,7 +312,7 @@ source = "https://example.invalid/docs/model-2"
 "#;
     let p2 = fx.write_sheet("example-model-2", sheet2);
 
-    let out = fx.run(&["prompting", "--kind", "text-to-image"]);
+    let out = fx.run(&["prompt", "rules", "--json", "--kind", "text-to-image"]);
     assert!(
         out.status.success(),
         "stderr={}",
@@ -410,7 +410,14 @@ answers = []
 
     // Offered driver matched by model name and by reader name.
     for query in ["example-driver-1", "example-image-1"] {
-        let out = fx.run(&["prompting", "--kind", "text-to-image", "--model", query]);
+        let out = fx.run(&[
+            "prompt",
+            "rules",
+            "--json",
+            "--kind",
+            "text-to-image",
+            query,
+        ]);
         assert!(out.status.success());
         let doc: Value = serde_json::from_slice(&out.stdout).expect("json");
         let sheets = doc["sheets"].as_array().expect("sheets");
@@ -420,10 +427,12 @@ answers = []
         assert_eq!(sheets[0]["offered"], true);
     }
 
-    // Disabled offer and `off` account are absent without --model, present with offered: false with --model.
-    let all: Value =
-        serde_json::from_slice(&fx.run(&["prompting", "--kind", "text-to-image"]).stdout)
-            .expect("json");
+    // A disabled offer and an `off` account: absent when only the kind is asked for, there by name.
+    let all: Value = serde_json::from_slice(
+        &fx.run(&["prompt", "rules", "--json", "--kind", "text-to-image"])
+            .stdout,
+    )
+    .expect("json");
     assert_eq!(all["sheets"].as_array().expect("sheets").len(), 1);
 
     for (query, expected_model, expected_reader) in [
@@ -449,7 +458,14 @@ answers = []
             "example-unoffered-only",
         ),
     ] {
-        let out = fx.run(&["prompting", "--kind", "text-to-image", "--model", query]);
+        let out = fx.run(&[
+            "prompt",
+            "rules",
+            "--json",
+            "--kind",
+            "text-to-image",
+            query,
+        ]);
         assert!(out.status.success(), "{query}: {out:?}");
         let doc: Value = serde_json::from_slice(&out.stdout).expect("json");
         let sheets = doc["sheets"].as_array().expect("sheets");
@@ -461,7 +477,7 @@ answers = []
 }
 
 #[test]
-fn known_kind_without_tier_profile_and_missing_prompting_dir_return_empty_list() {
+fn known_kind_without_tier_profile_and_missing_prompt_dir_return_empty_list() {
     let fx = Fixture::new(None);
     fx.write_sheet(
         "example-music-1",
@@ -473,17 +489,18 @@ answers = []
 "#,
     );
 
-    let out = fx.run(&["prompting", "--kind", "text-to-music"]);
+    let out = fx.run(&["prompt", "rules", "--json", "--kind", "text-to-music"]);
     assert!(out.status.success());
     let doc: Value = serde_json::from_slice(&out.stdout).expect("json");
     assert_eq!(doc["kind"], "text-to-music");
     assert_eq!(doc["sheets"], serde_json::json!([]));
 
     let out = fx.run(&[
-        "prompting",
+        "prompt",
+        "rules",
+        "--json",
         "--kind",
         "text-to-music",
-        "--model",
         "example-music-1",
     ]);
     assert!(out.status.success());
@@ -491,12 +508,14 @@ answers = []
     assert_eq!(doc["sheets"][0]["reader"], "example-music-1");
     assert_eq!(doc["sheets"][0]["offered"], false);
 
-    // Override --prompting to a missing directory.
-    let missing = fx.root.join("no-such-prompting");
+    // Override --prompt-sheets to a missing directory.
+    let missing = fx.root.join("no-such-dir");
     let out = fx.run(&[
-        "--prompting",
+        "--prompt-sheets",
         missing.to_str().expect("missing"),
-        "prompting",
+        "prompt",
+        "rules",
+        "--json",
         "--kind",
         "text-to-image",
     ]);
@@ -509,8 +528,15 @@ answers = []
 fn unknown_kind_and_unknown_model_exit_2_with_stderr_only() {
     let fx = Fixture::new(None);
     for args in [
-        &["prompting", "--kind", "not-a-kind"][..],
-        &["prompting", "--kind", "text-to-image", "--model", "no-such"][..],
+        &["prompt", "rules", "--json", "--kind", "not-a-kind"][..],
+        &[
+            "prompt",
+            "rules",
+            "--json",
+            "--kind",
+            "text-to-image",
+            "no-such",
+        ][..],
     ] {
         let out = fx.run(args);
         assert_eq!(out.status.code(), Some(2), "{args:?}");
@@ -523,7 +549,7 @@ fn unknown_kind_and_unknown_model_exit_2_with_stderr_only() {
 }
 
 #[test]
-fn prompting_is_read_only_and_lenient_with_pure_json_stdout() {
+fn prompt_is_read_only_and_lenient_with_pure_json_stdout() {
     let marker = tempfile::tempdir().expect("marker dir").path().join("ran");
     let fx = Fixture::new(Some(&marker));
     fx.write_sheet(
@@ -541,7 +567,7 @@ prompt_chars = 500
 "#,
     );
 
-    let out = fx.run(&["prompting", "--kind", "text-to-image"]);
+    let out = fx.run(&["prompt", "rules", "--json", "--kind", "text-to-image"]);
     assert!(out.status.success(), "{out:?}");
     let doc: Value = serde_json::from_slice(&out.stdout).expect("pure json on stdout");
     assert_eq!(doc["sheets"].as_array().expect("sheets").len(), 1);
@@ -564,4 +590,57 @@ fn cli_version_is_0_3_0() {
     assert!(out.status.success());
     let ver = String::from_utf8_lossy(&out.stdout);
     assert!(ver.contains("0.3.0"), "{ver}");
+}
+
+#[test]
+fn a_beginning_of_a_name_and_no_kind_show_every_sheet_that_fits() {
+    let fx = Fixture::new(None);
+    for (reader, answers) in [
+        (
+            "example-image-1",
+            r#"[{ model = "example-driver-1", access = "example-alt" }]"#,
+        ),
+        ("other-1", "[]"),
+        ("other-2", "[]"),
+    ] {
+        fx.write_sheet(
+            reader,
+            &format!(
+                "schema = 1\nreader = \"{reader}\"\nread = \"2026-12-29\"\nkinds = [\"text-to-image\"]\nanswers = {answers}\n\n[[rules]]\nid = \"r\"\ntext = \"Say it plainly.\"\nsource = \"https://example.invalid/{reader}\"\n"
+            ),
+        );
+    }
+    let sheets = |args: &[&str]| -> Vec<(String, bool)> {
+        let out = fx.run(args);
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        let doc: Value = serde_json::from_slice(&out.stdout).expect("json");
+        assert!(doc.get("kind").is_none(), "no kind was asked for: {doc}");
+        doc["sheets"]
+            .as_array()
+            .expect("sheets")
+            .iter()
+            .map(|s| {
+                (
+                    s["reader"].as_str().expect("reader").to_owned(),
+                    s["offered"].as_bool().expect("offered"),
+                )
+            })
+            .collect()
+    };
+    let others = [("other-1".to_owned(), false), ("other-2".to_owned(), false)];
+    assert_eq!(sheets(&["prompt", "rules", "--json", "other"]), others);
+    let all = sheets(&["prompt", "rules", "--json"]);
+    assert_eq!(all[0], ("example-image-1".to_owned(), true));
+    assert_eq!(all[1..], others);
+
+    let text = fx.run(&["prompt", "rules", "example-image"]);
+    let text = String::from_utf8(text.stdout).expect("utf-8");
+    assert!(
+        text.starts_with("example-image-1 (text-to-image; can be ordered as example-driver-1;"),
+        "{text}"
+    );
+    assert!(
+        text.contains("  - Say it plainly.\n    https://example.invalid/example-image-1\n"),
+        "{text}"
+    );
 }

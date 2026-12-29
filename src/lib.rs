@@ -14,6 +14,6 @@ pub use caiu as u;
 pub mod approval;
 pub mod job;
 mod job_files;
-pub mod prompting;
+pub mod prompt;
 pub mod run;
 pub use caiu::table;

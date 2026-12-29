@@ -27,9 +27,9 @@ struct Cli {
     /// Directory of profile declarations (`p/`).
     #[arg(long, global = true, default_value = "p")]
     profiles: PathBuf,
-    /// Directory of prompting sheets (default: `prompting` below `--profiles`).
+    /// Directory of prompt sheets (default: `prompt` below `--profiles`).
     #[arg(long, global = true, value_name = "DIR")]
-    prompting: Option<PathBuf>,
+    prompt_sheets: Option<PathBuf>,
     /// Directory of benchmark cases (`cases/`).
     #[arg(long, global = true, default_value = "cases")]
     cases: PathBuf,
@@ -84,6 +84,20 @@ impl From<CliOrderType> for OrderType {
             CliOrderType::DeadlineThenUpgrade => OrderType::DeadlineThenUpgrade,
         }
     }
+}
+
+#[derive(Subcommand)]
+enum PromptCmd {
+    /// The makers' rules, each with the page it was read on. Reads files only
+    Rules {
+        /// A model, or the beginning of its name, such as `gemini`
+        model: Option<String>,
+        /// Only for this kind of work; without a model: only what can be ordered now
+        #[arg(long)]
+        kind: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -305,12 +319,10 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
-    /// Print prompting rules for a kind (and optionally one model or reader) as JSON.
-    Prompting {
-        #[arg(long)]
-        kind: String,
-        #[arg(long)]
-        model: Option<String>,
+    /// How a model wants to be asked
+    Prompt {
+        #[command(subcommand)]
+        cmd: PromptCmd,
     },
 }
 
@@ -1183,17 +1195,20 @@ fn run_cli(cli: Cli) -> Result<ExitCode> {
                 table::render(&["id", "shape", "origin", "in", "out", "label"], &rows)
             );
         }
-        Cmd::Prompting { kind, model } => {
+        Cmd::Prompt {
+            cmd: PromptCmd::Rules { model, kind, json },
+        } => {
             let cat = Catalog::load(&cli.vendors, &cli.accounts, &cli.profiles)?;
-            if cat.kinds_vocab.is_empty() {
-                let _ = m::load_kinds_vocab(&cli.profiles.join("kinds.toml"))?;
+            let dir = cli
+                .prompt_sheets
+                .unwrap_or_else(|| cli.profiles.join("prompt"));
+            let sheets = cai::p::prompt::load_sheets(&dir, &cat.kinds_vocab)?;
+            let doc = cai::prompt::query(&cat, &sheets, kind.as_deref(), model.as_deref())?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&doc)?);
+            } else {
+                print!("{}", cai::prompt::render(&doc));
             }
-            let prompting_dir = cli
-                .prompting
-                .unwrap_or_else(|| cli.profiles.join("prompting"));
-            let sheets = cai::p::prompting::load_sheets(&prompting_dir, &cat.kinds_vocab)?;
-            let doc = cai::prompting::query(&cat, &sheets, &kind, model.as_deref())?;
-            println!("{}", serde_json::to_string_pretty(&doc)?);
         }
     }
     Ok(ExitCode::SUCCESS)
