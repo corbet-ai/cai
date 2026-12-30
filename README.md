@@ -34,6 +34,9 @@ about each of them.
 
 ```sh
 cai kinds                                  # the kinds of work
+cai models                                 # the models we have: what each can do, price, sellers
+cai models NAME                            # one model with everyone who sells it or gives it away
+cai models --writes image --reads text     # the whole market, searched by what a model can do
 cai offers [--kind K]                      # who can do one, in the order they are tried
 cai offers free                            # free allowances on the market
 cai job --kind K --zone Z --brief FILE     # have a piece of work done
@@ -56,6 +59,26 @@ Where the declarations lie is said with `--vendors DIR` (`v`), `--accounts DIR` 
 `--profiles DIR` (`p`), `--prompt-sheets DIR` (`prompt` below the profiles) and `--cases DIR`
 (`cases`); an installed `cai` brings them along. The journals `runs.jsonl`, `results.jsonl` and
 `events.jsonl` lie in the state directory (`--state-dir`, usually `$XDG_STATE_HOME/cai`).
+
+### The market
+
+`cai models` is the one view of what there is: every model of the public lists of models.dev and
+LiteLLM, what it reads and writes, whether it can use tools, what it costs, who sells it, who gives it away
+(the farm of `cai offers free`), and which of our accounts have it. Without a question it shows those we
+have; with one it searches the whole market (`--reads`, `--writes`, `--tools`, words of the name): ours
+first, then what is given away, then the cheapest. One model alone is shown with every seller, and with what
+the quality gates said of its work for us.
+
+- A price is what the maker of the model asks, in US dollars for a million tokens read / written, or for the
+  piece (a picture, a second of film). Where the maker names none it is that of the seller in the middle,
+  marked `~`.
+- The lists are fetched whole by `curl`, at most once a day and by this command alone, so nobody outside
+  learns which model was asked for. What is made of them is kept as `market.json` in the state directory;
+  without the network the old copy serves.
+- `cai offers` shows the same price beside each offer (`list $`), for comparing what a plan or a free offer
+  replaces. It reads the kept copy only. Where an offer calls a tool that makes the picture, no price is
+  shown: that of the model which calls it would mislead.
+- A model of ours is found on the lists by `listed_as` in its vendor's sheet (`caiv`).
 
 ### An order
 
@@ -201,6 +224,10 @@ a commit range (bound verdicts count toward `rounds/order` on the starting offer
 `cai result report` answers two questions: what each offer did for the orders it got, and which
 model makes which kind of piece well, by the word of the gates. The two are joined by the
 `request_id` alone. Nothing is ranked here: these are the counts that statistics need.
+
+Its costs (`list $`) are what the tokens of a run cost those who pay by use, at the prices of `cai models`.
+They compare offers fairly though none of them may cost us anything. The figure a harness gives is not used:
+Claude Code counts every model it does not know as if it were a Claude.
 
 ## Prompt rules
 

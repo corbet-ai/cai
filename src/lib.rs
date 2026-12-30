@@ -15,6 +15,7 @@ pub mod approval;
 pub mod ask;
 pub mod job;
 mod job_files;
+pub mod market;
 pub mod prompt;
 pub mod run;
 pub mod start;

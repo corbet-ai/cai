@@ -12,6 +12,7 @@ use cai::b::case;
 use cai::caif;
 use cai::job::JobOrder;
 use cai::m::{self, Catalog, Order, OrderType, PriceLimit, Zone};
+use cai::market::{self, Held, Market};
 use cai::o;
 use cai::run::{self, DeclaredTakeOutcome, EvalOptions, RunOptions};
 use cai::s::{self, Ledger};
@@ -22,6 +23,7 @@ use cai::u::{judged, report};
 const EXAMPLES: &str = "\
 Examples:
   cai kinds                            the kinds of work there are
+  cai models --writes video            every model that makes films: price, sellers, ours first
   cai offers --kind text-generation    who can do one of them, in the order they are tried
   cai job --kind text-generation --zone public --brief order.md
                                        have it done; the answer is printed
@@ -193,6 +195,12 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Every model anyone sells: what it can do, what it costs, who sells it, and which we have
+    ///
+    /// Without anything to look for: those we have. A model alone is shown with everyone who sells
+    /// it or gives it away, and with what the quality gates said of its work for us. The lists are
+    /// public ones, those of models.dev and LiteLLM, fetched once a day.
+    Models(ModelsArgs),
     /// Who can do the work, in the order they are tried, and what keeps an offer from starting here
     #[command(args_conflicts_with_subcommands = true)]
     Offers {
@@ -254,6 +262,30 @@ enum Cmd {
         #[command(subcommand)]
         what: AdminCmd,
     },
+}
+
+#[derive(Args)]
+struct ModelsArgs {
+    /// Parts of its name, such as `opus 5.5`
+    name: Vec<String>,
+    /// Only models that read all of these: text, image, pdf, audio, video
+    #[arg(long, value_name = "WHAT", value_delimiter = ',', value_parser = PossibleValuesParser::new(["text", "image", "pdf", "audio", "video"]), hide_possible_values = true)]
+    reads: Vec<String>,
+    /// Only models that make this: text, image, video, audio or embedding
+    #[arg(long, value_name = "WHAT", value_parser = PossibleValuesParser::new(["text", "image", "video", "audio", "embedding"]), hide_possible_values = true)]
+    writes: Option<String>,
+    /// Only models that can use tools
+    #[arg(long)]
+    tools: bool,
+    /// Only models we have
+    #[arg(long)]
+    ours: bool,
+    /// All that fit, not only the first 40; with nothing to look for: the whole market
+    #[arg(long)]
+    all: bool,
+    /// JSON, for programs: all that fit, each with everyone who sells it
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Subcommand)]
@@ -733,6 +765,14 @@ impl Places {
         Ledger::new(self.state_dir())
     }
 
+    /// The free allowances on the market: those of `--farm`, or else the ones built in.
+    fn free(&self) -> Result<Vec<caif::Allowance>> {
+        match &self.farm {
+            Some(path) => caif::load(path),
+            None => caif::load_embedded(),
+        }
+    }
+
     /// A journal: the file that was named, or the one of that name in the state directory.
     fn journal(&self, named: Option<PathBuf>, usual: &str) -> PathBuf {
         named.unwrap_or_else(|| self.state_dir().join(usual))
@@ -752,6 +792,60 @@ struct ShownOffer {
     offer: m::Offer,
     #[serde(skip_serializing_if = "Option::is_none")]
     why_not: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    list_price: Option<ListPrice>,
+}
+
+/// What the same model costs those who pay by use.
+#[derive(serde::Serialize)]
+struct ListPrice {
+    #[serde(flatten)]
+    price: cai::i::Price,
+    /// Else it is that of the seller in the middle.
+    by_maker: bool,
+}
+
+impl ListPrice {
+    fn of(model: &cai::i::Model) -> Option<Self> {
+        Some(Self {
+            price: model.price.clone()?,
+            by_maker: model.price_by_maker,
+        })
+    }
+
+    fn text(&self) -> String {
+        let middle = if self.by_maker { "" } else { "~" };
+        format!("{middle}{}", market::price_text(&self.price))
+    }
+}
+
+/// A model as `cai models` shows it.
+#[derive(serde::Serialize)]
+struct ShownModel {
+    #[serde(flatten)]
+    model: cai::i::Model,
+    ours: Vec<Held>,
+    /// Who gives it away.
+    free: Vec<caif::Allowance>,
+    /// What the quality gates said of its work for us.
+    judged: Vec<judged::JudgedRow>,
+}
+
+impl ShownModel {
+    fn new(model: cai::i::Model, ours: Vec<Held>) -> Self {
+        Self {
+            model,
+            ours,
+            free: Vec::new(),
+            judged: Vec::new(),
+        }
+    }
+
+    /// Whether a gate means this model by `said`: what `cai` calls it, or its public name.
+    fn is_called(&self, said: &str) -> bool {
+        self.ours.iter().any(|held| held.model == said)
+            || cai::i::tail(said) == cai::i::tail(&self.model.name)
+    }
 }
 
 fn show_kinds(places: &Places, shape: Option<&str>, json: bool) -> Result<ExitCode> {
@@ -760,10 +854,6 @@ fn show_kinds(places: &Places, shape: Option<&str>, json: bool) -> Result<ExitCo
     if json {
         return print_json(&kinds);
     }
-    let listed = |of: &[String]| match of {
-        [] => "-".to_owned(),
-        some => some.join(","),
-    };
     let rows: Vec<Vec<String>> = kinds
         .iter()
         .map(|k| {
@@ -780,6 +870,259 @@ fn show_kinds(places: &Places, shape: Option<&str>, json: bool) -> Result<ExitCo
     print_table(&["id", "shape", "origin", "in", "out", "label"], &rows)
 }
 
+const NO_LIST_PRICES: &str = "no list prices here yet; `cai models` fetches them";
+
+/// The most lines of a list nobody asked to see whole: an agent pays for each of them.
+const MODELS_SHOWN: usize = 40;
+
+fn show_models(places: &Places, wanted: &ModelsArgs) -> Result<ExitCode> {
+    let market = Market::fresh(&places.state_dir(), |said| eprintln!("cai: {said}"))?;
+    let catalog = places.catalog()?;
+    let made_by_tools = match &wanted.writes {
+        Some(what) => market::made_by_tools(&catalog, &market, what)?,
+        None => Vec::new(),
+    };
+    let (day, on_the_market) = (market.day(), market.models.len());
+    let mut held = market::ours(&catalog);
+    let mut models: Vec<ShownModel> = market
+        .models
+        .into_iter()
+        .map(|model| {
+            let ours = held.remove(&model.name).unwrap_or_default();
+            ShownModel::new(model, ours)
+        })
+        .collect();
+    // What we have and no list knows, such as a model of our own.
+    models.extend(held.into_iter().map(|(name, ours)| {
+        let unknown = cai::i::Model {
+            name,
+            reads: Vec::new(),
+            writes: Vec::new(),
+            tools: None,
+            context_tokens: None,
+            price: None,
+            price_by_maker: false,
+            sellers: Vec::new(),
+        };
+        ShownModel::new(unknown, ours)
+    }));
+
+    let words: Vec<String> = wanted.name.iter().map(|w| cai::i::squeezed(w)).collect();
+    let nothing_asked = words.is_empty()
+        && wanted.reads.is_empty()
+        && wanted.writes.is_none()
+        && !wanted.tools
+        && !wanted.all;
+    let only_ours = wanted.ours || nothing_asked;
+    models.retain(|ShownModel { model, ours, .. }| {
+        // Also by the name `cai` has for it, which is that of the plan or the pool.
+        let names = std::iter::once(&model.name).chain(ours.iter().map(|held| &held.model));
+        let is_named = names
+            .map(|name| cai::i::squeezed(name))
+            .any(|name| words.iter().all(|word| name.contains(word)));
+        is_named
+            && wanted.reads.iter().all(|what| model.reads.contains(what))
+            && wanted.writes.iter().all(|what| model.writes.contains(what))
+            && (!wanted.tools || model.tools == Some(true))
+            && (!only_ours || !ours.is_empty())
+    });
+    if models.is_empty() {
+        bail!("no model fits, among {on_the_market} on the market on {day}");
+    }
+    let mut free = market::given_away(&places.free()?);
+    for shown in &mut models {
+        let given = free.get_mut(&cai::i::tail(&shown.model.name));
+        shown.free = given.cloned().unwrap_or_default();
+    }
+    // Ours first, then what somebody gives away, then the cheapest; at the end those of unknown
+    // price.
+    models.sort_by(|a, b| {
+        let by_price = match (&a.model.price, &b.model.price) {
+            (Some(a), Some(b)) => a.compare(b),
+            (a, b) => b.is_some().cmp(&a.is_some()),
+        };
+        (a.ours.is_empty().cmp(&b.ours.is_empty()))
+            .then(a.free.is_empty().cmp(&b.free.is_empty()))
+            .then(by_price)
+    });
+    let fitting = models.len();
+    let name = words.concat();
+    let is_it = |m: &ShownModel| cai::i::tail(&m.model.name) == name;
+    if !wanted.all && models.iter().filter(|m| is_it(m)).count() == 1 {
+        // The whole name was given: that one is meant, and none of those that are named after it.
+        models.retain(is_it);
+    }
+    let [runs, results, events] =
+        ["runs.jsonl", "results.jsonl", "events.jsonl"].map(|usual| places.journal(None, usual));
+    for row in judged::judged(&runs, &results, &[&events])?.rows {
+        // Where a gate did not know who made the piece, it says nothing about a model.
+        let Some(said) = row.model.as_deref() else {
+            continue;
+        };
+        if let Some(model) = models.iter_mut().find(|m| m.is_called(said)) {
+            model.judged.push(row);
+        }
+    }
+    if wanted.json {
+        return print_json(&models);
+    }
+    if !wanted.all && !only_ours {
+        models.truncate(MODELS_SHOWN);
+    }
+
+    if let [model] = models.as_slice() {
+        show_model(model);
+    } else {
+        let header = [
+            "model", "reads", "writes", "tools", "context", "price", "sellers", "free at", "ours",
+        ];
+        let rows: Vec<Vec<String>> = models.iter().map(model_row).collect();
+        print!("{}", table::render(&header, &rows));
+    }
+    println!();
+    if nothing_asked {
+        println!(
+            "These are ours. {on_the_market} are on the market: name one, say what it is to read \
+             or write, or add --all."
+        );
+    } else if fitting > models.len() {
+        println!("{} more fit: add --all.", fitting - models.len());
+    }
+    for line in made_by_tools {
+        println!("{line}");
+    }
+    println!(
+        "Prices in US dollars, for a million tokens read / written where nothing else is said. \
+         ~ is no price\nof the maker but that of the seller in the middle. From models.dev and \
+         LiteLLM, {day}."
+    );
+    Ok(ExitCode::SUCCESS)
+}
+
+fn listed(what: &[String]) -> String {
+    match what {
+        [] => "-".to_owned(),
+        some => some.join(","),
+    }
+}
+
+/// `google-main (subscription)`, each account once.
+fn held_by(ours: &[Held]) -> String {
+    let accounts: std::collections::BTreeSet<String> = ours
+        .iter()
+        .map(|held| format!("{} ({})", held.account, held.form))
+        .collect();
+    listed(&Vec::from_iter(accounts))
+}
+
+/// How many sell it. A cloud with an offer for each of its regions is one.
+fn sellers(model: &cai::i::Model) -> usize {
+    let names = model.sellers.iter().map(|offer| &offer.seller);
+    names.collect::<std::collections::BTreeSet<_>>().len()
+}
+
+fn model_row(shown: &ShownModel) -> Vec<String> {
+    let model = &shown.model;
+    vec![
+        model.name.clone(),
+        listed(&model.reads),
+        listed(&model.writes),
+        or_dash(model.tools.map(|t| yes_no(t).to_owned())),
+        or_dash(model.context_tokens.map(|t| t.to_string())),
+        or_dash(ListPrice::of(model).map(|p| p.text())),
+        sellers(model).to_string(),
+        or_dash(
+            Some(shown.free.len())
+                .filter(|n| *n > 0)
+                .map(|n| n.to_string()),
+        ),
+        held_by(&shown.ours),
+    ]
+}
+
+/// One model with everyone who sells it.
+fn show_model(shown: &ShownModel) {
+    let model = &shown.model;
+    println!("{}", model.name);
+    let price = ListPrice::of(model).map(|p| p.text());
+    let names: Vec<String> = shown
+        .ours
+        .iter()
+        .map(|held| format!("{} as {} ({})", held.account, held.model, held.form))
+        .collect();
+    let judged: Vec<String> = shown
+        .judged
+        .iter()
+        .map(|row| {
+            let target = row.target.iter().map(|target| format!(" for {target}"));
+            format!(
+                "{} {}{}: {} of {} passed",
+                row.place,
+                row.piece_type,
+                target.collect::<String>(),
+                row.passed,
+                row.passed + row.failed
+            )
+        })
+        .collect();
+    for (what, value) in [
+        ("reads", listed(&model.reads)),
+        ("writes", listed(&model.writes)),
+        ("tools", or_dash(model.tools.map(|t| yes_no(t).to_owned()))),
+        (
+            "context",
+            or_dash(model.context_tokens.map(|t| format!("{t} tokens"))),
+        ),
+        ("price", or_dash(price)),
+        ("ours", names.join("\n           ")),
+        ("judged", judged.join("\n           ")),
+    ] {
+        println!("  {what:<9}{}", if value.is_empty() { "-" } else { &value });
+    }
+    if !shown.free.is_empty() {
+        let header = ["free at", "renewed", "how to get it", "limits", "page"];
+        let rows: Vec<Vec<String>> = shown
+            .free
+            .iter()
+            .map(|a| {
+                [&a.vendor, &a.renewal, &a.claim, &a.limits, &a.url]
+                    .map(String::clone)
+                    .into()
+            })
+            .collect();
+        print!("\n{}", table::render(&header, &rows));
+    }
+    // One line for all that costs the same at one seller: a cloud has an offer for each region.
+    let mut offers: Vec<(&cai::i::Seller, String, usize)> = Vec::new();
+    for offer in &model.sellers {
+        let price = or_dash(offer.price.as_ref().map(market::price_text));
+        let known = offers
+            .iter_mut()
+            .find(|(first, asks, _)| first.seller == offer.seller && *asks == price);
+        match known {
+            Some((_, _, more)) => *more += 1,
+            None => offers.push((offer, price, 0)),
+        }
+    }
+    let rows: Vec<Vec<String>> = offers
+        .into_iter()
+        .map(|(offer, price, more)| {
+            let name = match more {
+                0 => offer.model.clone(),
+                _ => format!("{} and {more} more", offer.model),
+            };
+            vec![
+                offer.seller.clone(),
+                name,
+                price,
+                or_dash(offer.page.clone()),
+            ]
+        })
+        .collect();
+    let header = ["seller", "calls it", "price", "page"];
+    print!("\n{}", table::render(&header, &rows));
+}
+
 fn show_offers(
     places: &Places,
     kind: Option<&str>,
@@ -791,6 +1134,8 @@ fn show_offers(
     let harnesses = places.cards()?;
     let dirs = places.launcher_dirs()?;
     let starter = Starter::new(&harnesses, &dirs, cage);
+    // However old the copy is: whoever asks for offers must not wait for the network.
+    let market = Market::kept(&places.state_dir());
     let offers: Vec<ShownOffer> = catalog
         .offers_for_profile(kind, tier)?
         .into_iter()
@@ -801,7 +1146,12 @@ fn show_offers(
                 Some("its account does not enable it, or nothing starts it".into())
             };
             offer.runnable = why_not.is_none();
-            ShownOffer { offer, why_not }
+            let model = market.as_ref().and_then(|m| m.worker_of(&catalog, &offer));
+            ShownOffer {
+                list_price: model.and_then(ListPrice::of),
+                offer,
+                why_not,
+            }
         })
         .collect();
     if json {
@@ -809,7 +1159,8 @@ fn show_offers(
     }
     let rows: Vec<Vec<String>> = offers
         .into_iter()
-        .map(|ShownOffer { offer: of, why_not }| {
+        .map(|shown| {
+            let (of, why_not) = (shown.offer, shown.why_not);
             let zones: Vec<&str> = of.zones.iter().map(|z| z.as_str()).collect();
             vec![
                 or_dash(of.kind),
@@ -820,6 +1171,7 @@ fn show_offers(
                 of.access_path.to_string(),
                 of.maker,
                 of.price_label,
+                or_dash(shown.list_price.map(|p| p.text())),
                 zones.join(","),
                 if of.quota_pools.is_empty() {
                     "-".into()
@@ -832,20 +1184,23 @@ fn show_offers(
             ]
         })
         .collect();
-    print_table(
-        &[
-            "kind", "tier", "account", "vendor", "model", "path", "maker", "price", "zones",
-            "pools", "runnable", "status", "why not",
-        ],
-        &rows,
-    )
+    let header = [
+        "kind", "tier", "account", "vendor", "model", "path", "maker", "price", "list $", "zones",
+        "pools", "runnable", "status", "why not",
+    ];
+    print!("{}", table::render(&header, &rows));
+    match market {
+        Some(market) => println!(
+            "list $: what a million tokens read / written cost those who pay by use, on {} (see `cai models`)",
+            market.day()
+        ),
+        None => eprintln!("cai: {NO_LIST_PRICES}"),
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
 fn show_free(places: &Places, kind: Option<&str>, json: bool) -> Result<ExitCode> {
-    let entries = match &places.farm {
-        Some(path) => caif::load(path)?,
-        None => caif::load_embedded()?,
-    };
+    let entries = places.free()?;
     let free = caif::filter_by_kind(&entries, kind);
     if json {
         return print_json(&free);
@@ -1247,8 +1602,21 @@ fn add_result(places: &Places, args: AddArgs) -> Result<ExitCode> {
     Ok(ExitCode::from(u8::from(refused > 0)))
 }
 
-fn show_report(runs: &Path, results: &Path, events: &Path, json: bool) -> Result<ExitCode> {
-    let offers = report::summarize_joined(runs, results, events)?;
+fn show_report(
+    places: &Places,
+    runs: &Path,
+    results: &Path,
+    events: &Path,
+    json: bool,
+) -> Result<ExitCode> {
+    let market = Market::kept(&places.state_dir())
+        .map(|market| anyhow::Ok((market, places.catalog()?)))
+        .transpose()?;
+    let offers = report::summarize_priced(runs, results, events, |used| {
+        let (market, catalog) = market.as_ref()?;
+        market.cost_of(catalog, used)
+    })?;
+    let day = market.map(|(market, _)| market.day());
     let pieces = judged::judged(runs, results, &[events])?;
     // Both read the same journals, so a broken line is named once.
     for broken in &offers.broken_lines {
@@ -1264,13 +1632,14 @@ fn show_report(runs: &Path, results: &Path, events: &Path, json: bool) -> Result
             "offers": offers.rows,
             "judged": pieces.rows,
             "judged_unknown_requests": pieces.unknown_requests,
+            "list_prices_of": day,
         }));
     }
     if offers.rows.is_empty() && pieces.rows.is_empty() {
         println!("no runs recorded");
         return Ok(ExitCode::SUCCESS);
     }
-    let cost = |v: Option<f64>| or_dash(v.map(|c| format!("{c:.4}")));
+    let cost = |v: Option<f64>| or_dash(v.map(market::dollars));
     let rows: Vec<Vec<String>> = offers
         .rows
         .iter()
@@ -1309,10 +1678,13 @@ fn show_report(runs: &Path, results: &Path, events: &Path, json: bool) -> Result
             "rounds/order",
         ];
         print!("{}", table::render(&header, &rows));
-        println!(
-            "list $: what the tokens cost in the maker's price list, as the harness says. Free \
-             offers and plans cost nothing extra."
-        );
+        match day {
+            Some(day) => println!(
+                "list $: what the tokens cost those who pay by use, at the prices of {day}. Free \
+                 offers and plans cost nothing extra."
+            ),
+            None => eprintln!("cai: {NO_LIST_PRICES}"),
+        }
     }
     if !pieces.rows.is_empty() {
         println!("\nWhat the quality gates say:");
@@ -1468,6 +1840,7 @@ fn run_cli(cli: Cli) -> Result<ExitCode> {
     let places = &cli.places;
     match cli.command {
         Cmd::Kinds { shape, json } => show_kinds(places, shape.as_deref(), json),
+        Cmd::Models(wanted) => show_models(places, &wanted),
         Cmd::Offers {
             what: Some(OffersCmd::Free { kind, json }),
             ..
@@ -1507,6 +1880,7 @@ fn run_cli(cli: Cli) -> Result<ExitCode> {
                     events,
                 },
         } => show_report(
+            places,
             &places.journal(runs, "runs.jsonl"),
             &places.journal(results, "results.jsonl"),
             &places.journal(events, "events.jsonl"),

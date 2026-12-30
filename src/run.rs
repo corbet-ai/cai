@@ -3678,6 +3678,7 @@ mod repro_step2b_tests {
             access_id: "a1".into(),
             access_path: AccessPath::H,
             maker: maker.into(),
+            listed_as: None,
             possible_makers: vec![],
             routed_maker: false,
             form: cai_m::BillingForm::Subscription,
