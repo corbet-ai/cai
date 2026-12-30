@@ -1,5 +1,5 @@
 title = "Fix one failing test in a tiny crate"
-bucket = "rote"
+bucket = "agentic-coding"
 private = false
 prompt = """
 This directory is a small Rust crate (duration-parse). Running `cargo test` shows one failing test.
