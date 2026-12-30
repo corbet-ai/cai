@@ -10,6 +10,7 @@ use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
+use cai_m::{InputKind, Offer};
 use caih::error::{ErrorInfo, ErrorKind};
 use caip::prompt::PromptLimits;
 use caiu::RunRecord;
@@ -60,6 +61,75 @@ pub(crate) fn media_type_of(path: &Path, bytes: &[u8]) -> &'static str {
     media_type(bytes, &named).unwrap_or("application/octet-stream")
 }
 
+/// The most `caig ask` sends along with a question.
+const SENT_ALONG_BYTES: usize = 20 << 20;
+
+/// How many tokens a picture may take. The figures of the makers differ; this is the highest.
+const PICTURE_TOKENS: u64 = 5_000;
+
+/// What an order needs of a model because of the files that come with it.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct InputNeeds {
+    /// What the model has to be able to read besides text.
+    pub(crate) kinds: Vec<InputKind>,
+    /// Whether every file can go along with a question. One that cannot is only of use to a
+    /// model with tools, which opens it with a program.
+    pub(crate) can_go_along: bool,
+    /// How much of the model's context they fill, about.
+    pub(crate) tokens: u64,
+}
+
+/// About how many tokens a text of so many bytes is. English takes four bytes for one, source
+/// code and most other scripts three or fewer: rather a model too large than one that breaks off.
+pub(crate) fn tokens_of_text(bytes: usize) -> u64 {
+    bytes as u64 / 3
+}
+
+/// What the files of an order ask of a model. The bytes decide, as they do in `caig ask`; the
+/// media type a request names is the word of its sender.
+pub(crate) fn needs_of<'f>(files: impl Iterator<Item = &'f [u8]>) -> InputNeeds {
+    let mut needs = InputNeeds {
+        kinds: Vec::new(),
+        can_go_along: true,
+        tokens: 0,
+    };
+    let mut bytes = 0;
+    for file in files {
+        bytes += file.len();
+        let kind = match binary_type(file) {
+            Some("application/pdf") => {
+                // Its pages are read as pictures too, and nothing outside says how many there
+                // are: a page seldom takes less than 60 kB.
+                needs.tokens += PICTURE_TOKENS.max(file.len() as u64 / 20);
+                InputKind::Pdf
+            }
+            Some(name) if name.starts_with("image/") => {
+                needs.tokens += PICTURE_TOKENS;
+                InputKind::Image
+            }
+            None if file.starts_with(b"GIF8") => {
+                needs.tokens += PICTURE_TOKENS;
+                InputKind::Image
+            }
+            None if file.is_empty() || text_type(file, &[]).is_some() => {
+                needs.tokens += tokens_of_text(file.len());
+                continue;
+            }
+            // Sound, film, office files, archives: no model is asked to take them in. They lie in
+            // the folder, for one that has the tools to open them.
+            _ => {
+                needs.can_go_along = false;
+                continue;
+            }
+        };
+        if !needs.kinds.contains(&kind) {
+            needs.kinds.push(kind);
+        }
+    }
+    needs.can_go_along &= bytes <= SENT_ALONG_BYTES;
+    needs
+}
+
 /// `want` of a request, already checked against its schema.
 #[derive(Debug, Clone, Deserialize)]
 pub(crate) struct Want {
@@ -84,8 +154,18 @@ impl Want {
             .any(|t| TYPES.iter().any(|(known, _)| known == t))
     }
 
-    /// The section added at the end of the brief.
-    pub(crate) fn brief_section(&self, seed: Option<u64>) -> String {
+    /// Whether the answer of a model can be the wanted file: one file, of a type that is text.
+    pub(crate) fn can_be_an_answer(&self) -> bool {
+        let is_text = |name: &String| {
+            name.starts_with("text/")
+                || matches!(name.as_str(), "application/json" | "image/svg+xml")
+        };
+        self.count == 1 && self.media_types.iter().all(is_text)
+    }
+
+    /// The section added at the end of the brief. A model with tools puts the files into a
+    /// folder; one that is asked directly has no folder, its answer is the file.
+    fn brief_section(&self, seed: Option<u64>, tools: bool) -> String {
         let mut lines = vec![
             format!("number of files: {}", self.count),
             format!("media type: {}", self.media_types.join(" or ")),
@@ -113,10 +193,13 @@ impl Want {
         for line in lines {
             out.push_str(&format!("- {line}\n"));
         }
-        out.push_str(
+        out.push_str(if tools {
             "Put the finished files into the folder `files/` of the working directory. \
-             Put nothing else there.\n",
-        );
+             Put nothing else there.\n"
+        } else {
+            "Your answer is taken as this file, whole and unchanged: write its content and nothing \
+             else, no words before or after it and no code fence around it.\n"
+        });
         out
     }
 
@@ -455,9 +538,34 @@ struct Found {
     measured: Measured,
 }
 
-/// Read what lies in `work/files`. The error is why the attempt missed; it never
-/// repeats anything the harness wrote (a file is named by its place, not by its name).
-fn collect(work: &Path, want: &Want) -> std::result::Result<Vec<Found>, String> {
+/// Why what an attempt left is not taken. Never in words of the harness: a file is named by its
+/// place, not by its name.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Missed {
+    /// So many files, where another number was ordered.
+    Count(usize),
+    Other(String),
+}
+
+impl Missed {
+    fn told(&self, want: &Want) -> String {
+        match self {
+            Missed::Count(got) => {
+                format!("count: {got} in the folder files/, wanted {}", want.count)
+            }
+            Missed::Other(why) => why.clone(),
+        }
+    }
+}
+
+impl From<&str> for Missed {
+    fn from(why: &str) -> Self {
+        Missed::Other(why.to_owned())
+    }
+}
+
+/// Read what lies in `work/files`.
+fn collect(work: &Path, want: &Want) -> std::result::Result<Vec<Found>, Missed> {
     const GONE: &str = "the folder files/ is missing, a link, or cannot be read";
     let folder = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let work = open(work, folder, Mode::empty()).map_err(|_| GONE)?;
@@ -470,10 +578,7 @@ fn collect(work: &Path, want: &Want) -> std::result::Result<Vec<Found>, String> 
         }
     }
     if names.len() as u64 != want.count {
-        let (got, wanted) = (names.len(), want.count);
-        return Err(format!(
-            "count: {got} in the folder files/, wanted {wanted}"
-        ));
+        return Err(Missed::Count(names.len()));
     }
     names.sort();
     let mut taken = BTreeSet::new();
@@ -489,7 +594,7 @@ fn collect(work: &Path, want: &Want) -> std::result::Result<Vec<Found>, String> 
         let meta = file.metadata().map_err(|_| ODD)?;
         // A second name means the file may be one from elsewhere.
         if !meta.is_file() || meta.nlink() != 1 {
-            return Err(ODD.to_owned());
+            return Err(ODD.into());
         }
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes).map_err(|_| ODD)?;
@@ -510,18 +615,79 @@ fn collect(work: &Path, want: &Want) -> std::result::Result<Vec<Found>, String> 
     if missed.is_empty() {
         Ok(found)
     } else {
-        Err(missed.join("; "))
+        Err(Missed::Other(missed.join("; ")))
     }
 }
 
-/// Validate raw bytes returned by the approval service against `want` using the
-/// same header inspection and wish checks as harness files.
+/// The content of an answer that is to be a file: without the code fence that some models put
+/// around it whatever they are told.
+fn unfenced(answer: &str) -> &str {
+    let text = answer.trim();
+    let ticks = text.len() - text.trim_start_matches('`').len();
+    let fence = &text[..ticks];
+    let body = (ticks >= 3)
+        .then(|| text[ticks..].strip_suffix(fence)?.split_once('\n'))
+        .flatten();
+    let Some((language, body)) = body.filter(|(_, body)| body.ends_with('\n')) else {
+        return answer;
+    };
+    // Another fence inside means a text that begins and ends with a block of its own. Only where
+    // the first line says that a Markdown text follows is it the text that has blocks.
+    let one_block = !body
+        .lines()
+        .any(|line| line.trim_start().starts_with(fence));
+    if one_block || matches!(language.trim(), "markdown" | "md") {
+        body
+    } else {
+        answer
+    }
+}
+
+/// The blocks of a text that stand between code fences, without the fences.
+fn blocks(text: &str) -> Vec<&str> {
+    let mut found = Vec::new();
+    // Where the open block starts, and its fence.
+    let mut open: Option<(usize, &str)> = None;
+    let mut at = 0;
+    for line in text.split_inclusive('\n') {
+        let bare = line.trim();
+        let ticks = &bare[..bare.len() - bare.trim_start_matches('`').len()];
+        match open {
+            // It ends with a fence at least as long as the one it began with, and nothing else.
+            Some((start, fence)) if ticks == bare && ticks.len() >= fence.len() => {
+                found.push(&text[start..at]);
+                open = None;
+            }
+            None if ticks.len() >= 3 => open = Some((at + line.len(), ticks)),
+            _ => {}
+        }
+        at += line.len();
+    }
+    found
+}
+
+/// Look at an answer that is to be a file.
+fn accept_answer(answer: &str, want: &Want) -> std::result::Result<Accepted, String> {
+    let look = |text: &str| accept_bytes(text.as_bytes().to_vec(), want);
+    // Some models put a sentence before or after the file whatever they are told. A text may have
+    // blocks of its own; of anything else a single block that fits is the file, and the rest talk.
+    let is_text = |t: &String| matches!(t.as_str(), "text/plain" | "text/markdown");
+    if !want.media_types.iter().any(is_text) {
+        let mut fits = blocks(answer)
+            .into_iter()
+            .filter_map(|block| look(block).ok());
+        if let (Some(file), None) = (fits.next(), fits.next()) {
+            return Ok(file);
+        }
+    }
+    look(unfenced(answer))
+}
+
+/// Look at content that came back as bytes, from the approval service or as an answer, the way
+/// the files of a harness are looked at.
 pub(crate) fn accept_bytes(bytes: Vec<u8>, want: &Want) -> std::result::Result<Accepted, String> {
     if want.count != 1 {
-        return Err(format!(
-            "count: 1 from one paid call, wanted {}",
-            want.count
-        ));
+        return Err(format!("count: 1 from one call, wanted {}", want.count));
     }
     let measured = measure(&bytes, &want.media_types).ok_or(NO_TYPE)?;
     let missed = want.misses(&measured);
@@ -614,13 +780,19 @@ pub(crate) struct Folders {
     pub(crate) out: PathBuf,
     /// `(path below the input folder, bytes)`.
     pub(crate) inputs: Vec<(String, Vec<u8>)>,
+    /// What is to be done, without the wishes for files: those are worded for each attempt.
     pub(crate) brief: String,
+    pub(crate) seed: Option<u64>,
     pub(crate) want: Option<Want>,
     pub(crate) accepted: Option<Accepted>,
     made: u32,
     current: PathBuf,
     /// Whether a harness has run in `current`.
     used: bool,
+    /// Whether the model of this attempt can write files; if not, its answer is the file.
+    tools: bool,
+    /// The wrong numbers of files that attempts have left so far.
+    counts: Vec<usize>,
 }
 
 impl Folders {
@@ -628,25 +800,61 @@ impl Folders {
         out: PathBuf,
         inputs: Vec<(String, Vec<u8>)>,
         brief: String,
+        seed: Option<u64>,
         want: Option<Want>,
     ) -> Self {
         Folders {
             out,
             inputs,
             brief,
+            seed,
             want,
             accepted: None,
             made: 0,
             current: PathBuf::new(),
             used: true,
+            tools: true,
+            counts: Vec::new(),
         }
     }
 
-    /// A folder no harness has run in, holding the original brief and inputs.
-    pub(crate) fn fresh(&mut self) -> Result<PathBuf> {
-        if !self.used {
-            return Ok(self.current.clone());
+    /// The number of files that three models have left where another one was ordered. They did
+    /// what the brief says, and so would everybody after them. None at all is no such number:
+    /// that is somebody who could not do it.
+    fn asked_for(&self) -> Option<usize> {
+        let last = *self.counts.last().filter(|&&n| n > 0)?;
+        let alike = self.counts.iter().filter(|&&n| n == last).count();
+        (alike >= 3).then_some(last)
+    }
+
+    /// The brief as a model with tools, or one without, has to read it.
+    pub(crate) fn brief_for(&self, tools: bool) -> String {
+        let mut brief = self.brief.clone();
+        if let Some(want) = &self.want {
+            brief.push_str(&want.brief_section(self.seed, tools));
+        } else if let Some(seed) = self.seed {
+            brief.push_str(&format!("\n\nSeed: {seed}\n"));
         }
+        brief
+    }
+
+    /// A folder no harness has run in, holding the inputs as they came and the brief for a model
+    /// with tools or without.
+    pub(crate) fn fresh(&mut self, tools: bool) -> Result<PathBuf> {
+        if self.used {
+            self.make()?;
+        }
+        // Written anew each time: an attempt that did not start leaves its folder to the next,
+        // and that one may go the other way. It lies in the working directory, since some
+        // harnesses are given its name and the cage shows them no other place.
+        self.tools = tools;
+        let brief = self.current.join("brief.md");
+        std::fs::write(&brief, self.brief_for(tools))
+            .with_context(|| format!("cannot write {}", brief.display()))?;
+        Ok(self.current.clone())
+    }
+
+    fn make(&mut self) -> Result<()> {
         self.made += 1;
         let work = self.out.join(match self.made {
             1 => "work".to_owned(),
@@ -662,24 +870,19 @@ impl Folders {
             std::fs::write(&dest, bytes)
                 .with_context(|| format!("cannot write {}", dest.display()))?;
         }
-        // In the working directory: some harnesses are given the name of the brief, and the
-        // cage shows them no other place.
-        let brief = work.join("brief.md");
-        std::fs::write(&brief, &self.brief)
-            .with_context(|| format!("cannot write {}", brief.display()))?;
         if self.want.is_some() {
             create_dir_0700(&work.join("files"))?;
         }
         self.current = std::fs::canonicalize(&work)
             .with_context(|| format!("cannot resolve {}", work.display()))?;
         self.used = false;
-        Ok(self.current.clone())
+        Ok(())
     }
 }
 
 impl crate::run::AttemptHooks for Folders {
-    fn folder(&mut self) -> Result<PathBuf> {
-        self.fresh()
+    fn folder(&mut self, offer: &Offer) -> Result<PathBuf> {
+        self.fresh(offer.tools)
     }
 
     fn judge(&mut self, record: &mut RunRecord, answer: &mut Option<String>) -> Option<String> {
@@ -688,9 +891,13 @@ impl crate::run::AttemptHooks for Folders {
         let (Some(want), Some(_)) = (&self.want, &record.gate) else {
             return None;
         };
-        // For files the files are the answer, so words or no words decide nothing.
-        *answer = None;
-        let verdict = collect(&self.current, want);
+        // Where files are wanted the files are the answer, so words or no words decide nothing.
+        let said = answer.take();
+        let verdict = match said {
+            _ if self.tools => collect(&self.current, want).map(Accepted),
+            Some(said) => accept_answer(&said, want).map_err(Missed::Other),
+            None => Err("the answer was empty".into()),
+        };
         let pass = verdict.is_ok();
         record.pass = pass;
         record.winner = pass;
@@ -698,11 +905,26 @@ impl crate::run::AttemptHooks for Folders {
         record.error = (!pass).then(|| ErrorInfo::new(ErrorKind::GateFailed));
         match verdict {
             Ok(found) => {
-                self.accepted = Some(Accepted(found));
+                self.accepted = Some(found);
                 None
             }
-            Err(why) => Some(why),
+            Err(missed) => {
+                let mut why = missed.told(want);
+                if let Missed::Count(got) = missed {
+                    self.counts.push(got);
+                }
+                if let Some(n) = self.asked_for() {
+                    why.push_str(&format!(
+                        ", as from two others before: the brief seems to ask for {n}, so nobody else is asked"
+                    ));
+                }
+                Some(why)
+            }
         }
+    }
+
+    fn hopeless(&self) -> bool {
+        self.asked_for().is_some()
     }
 }
 
@@ -818,6 +1040,102 @@ mod tests {
         assert_eq!(of("photo.png", b"\xff\xd8\xff\xe0"), "image/jpeg");
         assert_eq!(of("data.json", b"{}"), "application/json");
         assert_eq!(of("odd.bin", b"\x00\x01"), "application/octet-stream");
+    }
+
+    #[test]
+    fn a_fence_around_a_whole_answer_is_taken_off() {
+        let svg = "<svg viewBox=\"0 0 4 3\"/>\n";
+        for around in ["```svg\n{}```", "```\n{}```\n", "\n````xml\n{}````  \n"] {
+            assert_eq!(unfenced(&around.replace("{}", svg)), svg, "{around}");
+        }
+        // A Markdown text with blocks of its own, in a fence that says so.
+        let text = "# Title\n```sh\nls\n```\nEnd.\n";
+        assert_eq!(unfenced(&format!("```markdown\n{text}```")), text);
+        for whole in [
+            "# Title\n",
+            "```sh\nls\n```\nand then\n```sh\ncd\n```",
+            "```sh\nls\n```\nEnd.\n",
+            "```svg\n<svg/>",
+            "```",
+            "``````",
+            "```svg <svg/>```",
+            "",
+        ] {
+            assert_eq!(unfenced(whole), whole);
+        }
+    }
+
+    #[test]
+    fn talk_around_a_file_is_left_out() {
+        let taken = |answer: &str, types: &[&str]| {
+            let want = json!({"media_types": types, "count": 1});
+            accept_answer(answer, &serde_json::from_value(want).unwrap())
+                .map(|file| String::from_utf8(file.0[0].bytes.clone()).unwrap())
+        };
+        let svg = "<svg viewBox=\"0 0 4 3\"/>\n";
+        let talk = format!("Here is the icon:\n\n```svg\n{svg}```\n\nShall I change it?\n");
+        assert_eq!(taken(&talk, &["image/svg+xml"]).as_deref(), Ok(svg));
+        assert_eq!(taken(svg, &["image/svg+xml"]).as_deref(), Ok(svg));
+        // A list has no first bytes that tell it from talk.
+        let list = "Sure!\n~~~\n```\na,b\n1,2\n```";
+        assert_eq!(taken(list, &["text/csv"]).as_deref(), Ok("a,b\n1,2\n"));
+        // The block that is no drawing is not in question, two drawings are.
+        let shown = format!("Run\n```sh\nls\n```\nand get\n```\n{svg}```\n");
+        assert_eq!(taken(&shown, &["image/svg+xml"]).as_deref(), Ok(svg));
+        assert!(taken(&(talk.clone() + &talk), &["image/svg+xml"]).is_err());
+        // Of a text the talk may be a part.
+        assert_eq!(taken(&talk, &["text/markdown"]), Ok(talk));
+    }
+
+    #[test]
+    fn blocks_end_with_the_fence_they_began_with() {
+        assert_eq!(
+            blocks("a\n```rs\nx\n```\n````\n```\ny\n````\n```\nnever closed\n"),
+            ["x\n", "```\ny\n"]
+        );
+        assert!(blocks("no `code` here ```\n").is_empty());
+    }
+
+    #[test]
+    fn only_what_a_model_can_read_goes_along_with_a_question() {
+        let of = |files: &[&[u8]]| needs_of(files.iter().copied());
+        let text = of(&[&[b'a'; 300], b"{}", b""]);
+        assert_eq!((text.kinds.len(), text.can_go_along), (0, true));
+        assert_eq!(text.tokens, 100);
+        let seen = of(&[
+            b"\x89PNG\r\n\x1a\n",
+            b"GIF89a",
+            b"%PDF-1.7",
+            b"<svg/>",
+            b"\xff\xd8\xff",
+        ]);
+        assert_eq!(seen.kinds, [InputKind::Image, InputKind::Pdf]);
+        assert!(seen.can_go_along);
+        assert_eq!(seen.tokens, 4 * PICTURE_TOKENS + 2);
+        // Sound and an archive: files for a program, and no model has to know their kind.
+        for other in [&b"OggS\0"[..], b"PK\x03\x04\0"] {
+            let needs = of(&[other]);
+            assert_eq!((needs.kinds.len(), needs.can_go_along), (0, false));
+        }
+        assert!(!of(&[&vec![b'a'; SENT_ALONG_BYTES], b"b"]).can_go_along);
+    }
+
+    #[test]
+    fn an_answer_can_be_one_file_of_a_kind_of_text() {
+        let want = |types: &[&str], count: u64| -> Want {
+            serde_json::from_value(json!({"media_types": types, "count": count})).unwrap()
+        };
+        for types in [&["image/svg+xml"][..], &["text/html", "application/json"]] {
+            assert!(want(types, 1).can_be_an_answer(), "{types:?}");
+        }
+        for (types, count) in [
+            (&["image/png"][..], 1),
+            (&["image/svg+xml", "image/png"], 1),
+            (&["application/pdf"], 1),
+            (&["text/html"], 2),
+        ] {
+            assert!(!want(types, count).can_be_an_answer(), "{types:?} {count}");
+        }
     }
 
     #[test]

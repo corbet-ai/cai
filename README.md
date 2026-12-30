@@ -102,13 +102,32 @@ lower what the person allowed. A call with an unclear end is never repeated. Who
 after a yes ends the approval. `--wanted` describes the work for the price (kind of output, size,
 number of calls). Without `CAI_APPROVAL_URL` paid work is `no_offer`.
 
+### Directly or through a harness
+
+A question that brings all it needs goes to the provider directly: seconds, and a few hundred
+tokens. A harness is a program around the model with tools to read, run and write; it first tells
+the model its own rules, some 12,000 tokens. `cai job` takes a harness where tools are needed:
+
+- the kind of work asks for them (`tools = true` in its profile);
+- something else is wanted than words or one file that is text (a page, a drawing in SVG, JSON);
+- a file comes along that no model reads by itself, such as an archive, sound or film, or the
+  files are more than 20 MB or more than any model can read at once.
+
+The order does not name the way and the result looks the same. A model that can be asked both ways
+has the direct one first in its vendor sheet. A picture or a PDF goes only to a model that reads
+it (`inputs` in the sheet). How much a model must be able to read at once is reckoned from the
+brief and the files, about three bytes for a token, so nothing is sent where it does not fit.
+Where a provider cannot be reached, its other models are passed over in this order.
+
 ### Files instead of an answer
 
 A request with `want` (`--want`) orders files. The brief gets a short section saying what is
-wanted (and `seed`, when given; for text jobs `seed` is appended on its own) and that the finished
-files go into `files/`. Those files are the answer, with or without words. An attempt fails, and
-the next offer is tried, unless `files/` holds exactly `count` plain files (no links, no folders)
-that are of one of the `media_types`:
+wanted (and `seed`, when given; for text jobs `seed` is appended on its own) and where it goes. A
+model with tools puts the finished files into `files/`; those are the answer, with or without
+words. A model that is asked directly gives the file as its answer; a code fence around it, or
+talk before and after a single block that fits, is left out. An attempt fails, and the next offer
+is tried, unless `files/` holds exactly `count` plain files (no links, no folders), or the answer
+is one, that are of one of the `media_types`:
 
 | Told by | Types |
 |---|---|
@@ -124,9 +143,11 @@ words only and not checked. On a completed job, every wish that was not checked 
 standard error, one line each (`cai job: not checked: <name>`), as the result contract has no
 field for it. What a model can never make is not tried: where its prompt sheet lists the shapes it
 makes, and their sizes, an order for another shape or for other pixels passes that offer over, and
-is `no_offer` at once when none is left. A limit that is not known holds nobody back. Accepted
-files land in `DIR/files/` under plain names and are listed in `outputs` with what was measured.
-If none of `media_types` can be recognised, the answer is `no_offer`. `seed` is put into the brief,
+is `no_offer` at once when none is left. A limit that is not known holds nobody back. Three
+models that leave the same wrong number of files did what the brief says, against the wish: the
+order ends there with that reason, instead of asking everybody. Accepted files land in
+`DIR/files/` under plain names and are listed in `outputs` with what was measured. If none of
+`media_types` can be recognised, the answer is `no_offer`. `seed` is put into the brief,
 but no harness reports one yet, so no result claims it. The failure class `refused` is not produced
 yet: no harness answer is recognised as a content filter's.
 
@@ -229,7 +250,9 @@ Google plan's two separate quota pools (`Gemini Models` and `Claude and GPT mode
 - **Strict harness parsing:** object-valued `error` fields and malformed promised JSON always
   produce an error and never pass silently.
 - **Safe maker exclusion:** routed pool offers declare `maker = "routed"` and
-  `possible_makers = ["any"]` and are excluded whenever `--exclude-maker` is requested.
+  `possible_makers = ["any"]` and are excluded whenever `--exclude-maker` is requested. Any other
+  offer needs a certain maker: the one its launch declares, or, for a launch that starts whatever
+  model it is given, the one beside the model in the vendor sheet.
 - **Pinned test gates:** the duration fixture pins both `Cargo.toml` and `tests/duration.rs` and
   invokes the named test target (`cargo test --offline --test duration`).
 

@@ -163,6 +163,7 @@ brief_via = "stdin"
 [[models]]
 id = "m1"
 maker = "mk1"
+context_tokens = 100000
 access = ["a1"]
 quota_group = "g1"
 "#,
@@ -275,8 +276,8 @@ fn job_command(fx: &Fixture, request: &Path, out: &Path) -> Command {
     command
 }
 
-/// `cai job` without an order: the declarations, the cage and the journal of `fx`.
-fn bare_job_command(fx: &Fixture) -> Command {
+/// `cai` with the declarations of the fixture, up to the subcommand.
+fn places_command(fx: &Fixture) -> Command {
     let state = fx.dir.path().join("state");
     let mut command = Command::new(CAI_BIN);
     command
@@ -286,15 +287,20 @@ fn bare_job_command(fx: &Fixture) -> Command {
         .args(["--accounts", fx.a.to_str().unwrap()])
         .args(["--profiles", fx.p.to_str().unwrap()])
         .args(["--harnesses-dir", fx.cards.to_str().unwrap()])
-        .args(["--state-dir", state.to_str().unwrap()])
-        .args([
-            "job",
-            "--cage",
-            fx.cage.to_str().unwrap(),
-            "--runs",
-            fx.dir.path().join("runs.jsonl").to_str().unwrap(),
-        ]);
+        .args(["--state-dir", state.to_str().unwrap()]);
     command
+}
+
+/// `cai job` without an order: the declarations, the cage and the journal of `fx`.
+fn bare_job_command(fx: &Fixture) -> Command {
+    let mut command = places_command(fx);
+    command.arg("job").args(cage_and_runs(fx));
+    command
+}
+
+fn cage_and_runs(fx: &Fixture) -> [PathBuf; 4] {
+    let runs = fx.dir.path().join("runs.jsonl");
+    ["--cage".into(), fx.cage.clone(), "--runs".into(), runs]
 }
 
 fn read_result(out: &Path) -> serde_json::Value {
@@ -825,14 +831,20 @@ fn file_fixture(body: &str) -> Fixture {
 }
 
 fn add_second_model(fx: &Fixture) {
+    add_model(fx, "m2");
+}
+
+fn add_model(fx: &Fixture, id: &str) {
     let mut vendor = fs::read_to_string(fx.v.join("vend.toml")).unwrap();
-    vendor.push_str(
-        "[[models]]\nid = \"m2\"\nmaker = \"mk1\"\naccess = [\"a1\"]\nquota_group = \"g1\"\n",
-    );
+    vendor.push_str(&format!(
+        "[[models]]\nid = \"{id}\"\nmaker = \"mk1\"\ncontext_tokens = 100000\naccess = [\"a1\"]\nquota_group = \"g1\"\n",
+    ));
     fs::write(fx.v.join("vend.toml"), vendor).unwrap();
     let kind = fx.p.join("kinds/rote.toml");
     let mut text = fs::read_to_string(&kind).unwrap();
-    text.push_str("[[tiers.candidates]]\naccount = \"acc1\"\nmodel = \"m2\"\n");
+    text.push_str(&format!(
+        "[[tiers.candidates]]\naccount = \"acc1\"\nmodel = \"{id}\"\n"
+    ));
     fs::write(kind, text).unwrap();
 }
 
@@ -967,6 +979,34 @@ fn with_several_files_or_attempts_the_reason_names_each() {
         "attempt 1 (m1): non_zero_exit (exit 125), the code of a cage that refuses to start; \
          attempt 2 (m2): min_width: 320, wanted 640"
     );
+}
+
+#[test]
+fn three_models_that_leave_the_same_wrong_number_of_files_end_the_order() {
+    let one = put("files/a.png", &png(1280, 720));
+    let two = one.clone() + &put("files/b.png", &png(1280, 720));
+    let fx = file_fixture(&two);
+    for id in ["m2", "m3", "m4"] {
+        add_model(&fx, id);
+    }
+    let (code, result, _) = order(&fx, ONE_PNG);
+    assert_eq!(code, 1);
+    let reason = result["reason"].as_str().unwrap();
+    assert!(
+        reason.ends_with(
+            "attempt 3 (m3): count: 2 in the folder files/, wanted 1, as from two others before: \
+             the brief seems to ask for 2, so nobody else is asked"
+        ),
+        "{reason}"
+    );
+
+    // Three that leave nothing could not do it, and the next one may.
+    let fx = file_fixture(&format!("if [ \"$2\" = m4 ]; then\n{one}fi"));
+    for id in ["m2", "m3", "m4"] {
+        add_model(&fx, id);
+    }
+    let (code, result, _) = order(&fx, ONE_PNG);
+    assert_eq!((code, &result["model"]), (0, &serde_json::json!("m4")));
 }
 
 /// A job that completes on its second offer has no reason in its result; what the first one missed
@@ -1551,4 +1591,237 @@ fn what_a_failed_harness_said_is_on_standard_error_only() {
     let kept = fs::read_to_string(fx.work_req.join("o/result.json")).unwrap()
         + &fs::read_to_string(fx.dir.path().join("runs.jsonl")).unwrap();
     assert!(!kept.contains("no such model"), "{kept}");
+}
+
+/// Opens a second way to every model of `fx`: `ask`, a question without tools, stands first, and
+/// behind it `a1`, the harness. The kind asks for no tools.
+fn open_both_ways(fx: &Fixture) {
+    let edit = |file: PathBuf, changes: &[(&str, &str)]| {
+        let mut text = fs::read_to_string(&file).unwrap();
+        for (old, new) in changes {
+            assert!(text.contains(old), "{old:?} in {text}");
+            text = text.replace(old, new);
+        }
+        fs::write(file, text).unwrap();
+    };
+    edit(
+        fx.v.join("vend.toml"),
+        &[
+            (
+                "[[access]]\nid = \"a1\"\n",
+                "[[access]]\nid = \"ask\"\nharness = \"stub\"\npath = \"g\"\ntools = false\n\
+                 [[access]]\nid = \"a1\"\ntools = true\n",
+            ),
+            ("access = [\"a1\"]", "access = [\"ask\", \"a1\"]"),
+        ],
+    );
+    edit(fx.a.join("acc1.toml"), &[("[\"a1\"]", "[\"ask\", \"a1\"]")]);
+    edit(
+        fx.p.join("kinds/rote.toml"),
+        &[("tools = true", "tools = false")],
+    );
+    let ask = r#"
+[[launches]]
+id = "ask"
+maker = "mk1"
+argv = ["stubbin", "ask", "{model}"]
+brief_via = "stdin"
+output = "claude-json"
+timeout_secs = 30
+"#;
+    fs::write(
+        fx.cards.join("stub.toml"),
+        minimal_card("stub", "stubbin", "a1", "mk1", ask),
+    )
+    .unwrap();
+}
+
+/// Both ways, with a program that notes the way and the model, runs `body` and says `reply`.
+fn both_ways_fixture(body: &str, reply: &serde_json::Value) -> Fixture {
+    let fx = logging_fixture("subscription");
+    open_both_ways(&fx);
+    let said = fx.dir.path().join("reply.json");
+    fs::write(&said, reply.to_string()).unwrap();
+    let script = format!(
+        "#!/usr/bin/env bash\nprintf '%s\\n' \"$1 $2\" >> '{}'\ncat > /dev/null\n{body}\ncat '{}'\n",
+        fx.harness_log.display(),
+        said.display()
+    );
+    write_exe(&fx.bin.join("stubbin"), &script);
+    fx
+}
+
+fn ways(fx: &Fixture) -> String {
+    fs::read_to_string(&fx.harness_log).unwrap()
+}
+
+#[test]
+fn what_an_answer_can_be_is_asked_directly_and_the_answer_is_the_file() {
+    let drawing = "<svg viewBox=\"0 0 4 3\"/>\n";
+    let reply = serde_json::json!({"result": format!("```svg\n{drawing}```")});
+    let fx = both_ways_fixture("", &reply);
+    let want = r#", "want": {"media_types": ["image/svg+xml"], "count": 1}"#;
+    let (code, result, out) = order(&fx, want);
+    assert_eq!(code, 0);
+    assert_eq!(ways(&fx), "ask m1\n");
+    assert_eq!(result["outputs"][0]["path"], "files/output.svg");
+    assert_eq!(result["outputs"][0]["media_type"], "image/svg+xml");
+    assert!(result.get("output").is_none());
+    assert_eq!(
+        fs::read_to_string(out.join("files/output.svg")).unwrap(),
+        drawing
+    );
+    let brief = fs::read_to_string(out.join("work/brief.md")).unwrap();
+    assert!(
+        brief.contains("Your answer is taken as this file"),
+        "{brief}"
+    );
+    assert!(!brief.contains("folder"), "{brief}");
+
+    // An answer that is something else misses like any other file.
+    let fx = both_ways_fixture("", &serde_json::json!({"result": "Here it is: a circle."}));
+    let (code, result, _) = order(&fx, want);
+    assert_eq!(code, 1);
+    assert_eq!(result["failure_class"], "harness");
+    assert_eq!(
+        result["reason"],
+        "media_types: text/plain, wanted image/svg+xml"
+    );
+
+    // Words are asked for the same way.
+    let fx = both_ways_fixture("", &serde_json::json!({"result": "hello"}));
+    let (code, _, out) = order(&fx, "");
+    assert_eq!((code, ways(&fx).as_str()), (0, "ask m1\n"));
+    assert_eq!(fs::read_to_string(out.join("answer.txt")).unwrap(), "hello");
+}
+
+#[test]
+fn what_only_tools_can_make_or_open_goes_through_the_harness() {
+    let empty = serde_json::json!({"result": ""});
+    let fx = both_ways_fixture(&put("files/a.png", &png(1280, 720)), &empty);
+    let (code, result, out) = order(&fx, ONE_PNG);
+    assert_eq!((code, ways(&fx).as_str()), (0, "--model m1\n"));
+    assert_eq!(result["outputs"][0]["path"], "files/a.png");
+    let brief = fs::read_to_string(out.join("work/brief.md")).unwrap();
+    assert!(brief.contains("into the folder `files/`"), "{brief}");
+
+    // An archive: nothing a model reads by itself.
+    let fx = both_ways_fixture("", &serde_json::json!({"result": "opened"}));
+    fs::write(fx.work_req.join("order.md"), "What is in it?").unwrap();
+    fs::write(fx.work_req.join("a.zip"), b"PK\x03\x04\0\0").unwrap();
+    let out = bare_job_command(&fx)
+        .args(["--kind", "rote", "--zone", "public", "--brief", "order.md"])
+        .args(["--input", "a.zip=the archive"])
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{said}");
+    assert_eq!(ways(&fx), "--model m1\n");
+}
+
+#[test]
+fn work_that_is_checked_in_the_folder_goes_through_the_harness() {
+    let fx = both_ways_fixture("", &serde_json::json!({"result": "done"}));
+    fs::write(fx.work_req.join("order.md"), "Repair it.").unwrap();
+    let out = places_command(&fx)
+        .args(["job", "climb", "--kind", "rote", "--zone", "public"])
+        .args(["--brief", "order.md", "--gate", "true"])
+        .args(cage_and_runs(&fx))
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{said}");
+    assert_eq!(ways(&fx), "--model m1\n");
+}
+
+#[test]
+fn a_picture_goes_only_to_a_model_that_sees_it() {
+    let fx = both_ways_fixture("", &serde_json::json!({"result": "a red square"}));
+    let vendor = fx.v.join("vend.toml");
+    let mut text = fs::read_to_string(&vendor).unwrap();
+    text.push_str(
+        "[[models]]\nid = \"m2\"\nmaker = \"mk1\"\ncontext_tokens = 100000\n\
+         inputs = [\"image\"]\naccess = [\"ask\", \"a1\"]\nquota_group = \"g1\"\n",
+    );
+    fs::write(vendor, text).unwrap();
+    let kind = fx.p.join("kinds/rote.toml");
+    let mut text = fs::read_to_string(&kind).unwrap();
+    text.push_str("[[tiers.candidates]]\naccount = \"acc1\"\nmodel = \"m2\"\n");
+    fs::write(kind, text).unwrap();
+    fs::write(fx.work_req.join("order.md"), "What do you see?").unwrap();
+    fs::write(fx.work_req.join("a.png"), png(4, 4)).unwrap();
+    let out = bare_job_command(&fx)
+        .args(["--kind", "rote", "--zone", "public", "--brief", "order.md"])
+        .args(["--input", "a.png=the picture"])
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{said}");
+    assert_eq!(ways(&fx), "ask m2\n");
+    assert!(said.contains("input of kind image"), "{said}");
+}
+
+#[test]
+fn a_provider_that_is_away_is_not_asked_again_for_its_other_models() {
+    let away = r#"if [ "$2" = m1 ]; then
+printf '%s' '{"is_error":true,"error":{"type":"network_error","message":"network error: no connection"}}'
+exit 1
+fi"#;
+    let fx = both_ways_fixture(away, &serde_json::json!({"result": "hello"}));
+    let vendor = fx.v.join("vend.toml");
+    let mut text = fs::read_to_string(&vendor).unwrap();
+    text.push_str(
+        "[[models]]\nid = \"m2\"\nmaker = \"mk1\"\ncontext_tokens = 100000\n\
+         access = [\"ask\", \"a1\"]\nquota_group = \"g1\"\n",
+    );
+    fs::write(vendor, text).unwrap();
+    // The same models at another account, which answers.
+    let account = fs::read_to_string(fx.a.join("acc1.toml")).unwrap();
+    fs::write(fx.a.join("acc2.toml"), account.replace("acc1/", "acc2/")).unwrap();
+    fs::write(
+        fx.p.join("order.toml"),
+        "account_order = [\"acc1\", \"acc2\"]\n",
+    )
+    .unwrap();
+    let kind = fx.p.join("kinds/rote.toml");
+    let mut text = fs::read_to_string(&kind).unwrap();
+    for account in ["acc1", "acc2"] {
+        text.push_str(&format!(
+            "[[tiers.candidates]]\naccount = \"{account}\"\nmodel = \"m2\"\n"
+        ));
+    }
+    fs::write(kind, text).unwrap();
+    let (code, result, _, said) = order_with_stderr(&fx, "");
+    assert_eq!(code, 0, "{said}");
+    assert_eq!(result["model"], "m2");
+    assert_eq!(ways(&fx), "ask m1\nask m2\n");
+    assert!(
+        said.contains("its provider could not be reached in attempt 1"),
+        "{said}"
+    );
+    let journal = fs::read_to_string(fx.dir.path().join("runs.jsonl")).unwrap();
+    let last: serde_json::Value = serde_json::from_str(journal.lines().last().unwrap()).unwrap();
+    assert_eq!(last["account"], "acc2");
+}
+
+#[test]
+fn more_than_a_model_can_read_at_once_is_not_sent_to_it() {
+    let fx = both_ways_fixture("", &serde_json::json!({"result": "hello"}));
+    let vendor = fx.v.join("vend.toml");
+    let text = fs::read_to_string(&vendor).unwrap();
+    let small = text.replace("context_tokens = 100000", "context_tokens = 9000");
+    fs::write(&vendor, small).unwrap();
+    let ask = |brief: &str| {
+        fs::write(fx.work_req.join("order.md"), brief).unwrap();
+        let out = bare_job_command(&fx)
+            .args(["--kind", "rote", "--zone", "public", "--brief", "order.md"])
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stderr).into_owned();
+        (out.status.code().unwrap(), said)
+    };
+    assert_eq!(ask("Short.").0, 0);
+    let (code, said) = ask(&"far too long ".repeat(1000));
+    assert_eq!(code, 1, "{said}");
+    assert!(said.contains("context 9000 < required"), "{said}");
 }

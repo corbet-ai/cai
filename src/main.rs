@@ -598,6 +598,7 @@ impl Wish {
             price_limit: PriceLimit::parse(&self.price_limit)?,
             tools: self.tools,
             min_context_tokens: self.min_context,
+            inputs: Vec::new(),
             exclude_makers: self.exclude_makers,
             not_maker: self.not_maker,
             runnable_only: true,
@@ -695,8 +696,11 @@ fn print_table(header: &[&str], rows: &[Vec<String>]) -> Result<ExitCode> {
 }
 
 impl Places {
+    /// What is declared, with the cards the harnesses are really started from: an offer is
+    /// runnable where they have a launch for it.
     fn catalog(&self) -> Result<Catalog> {
-        Catalog::load(&self.vendors, &self.accounts, &self.profiles)
+        let declared = Catalog::load(&self.vendors, &self.accounts, &self.profiles)?;
+        Ok(declared.with_cards(self.cards()?))
     }
 
     /// The harness cards: those of `--harnesses-dir`, or else the ones built in.
@@ -995,7 +999,10 @@ fn climb(places: &Places, args: ClimbArgs) -> Result<ExitCode> {
     let slice_id = args.slice_id.unwrap_or_else(|| order_id.clone());
     let request_id = args.request_id.unwrap_or_else(|| format!("r-{now}-{pid}"));
     let max_age_secs = args.wish.max_age;
-    let order = args.wish.order()?;
+    let mut order = args.wish.order()?;
+    // The gate looks at the folder, and only a model with tools leaves anything there: one that is
+    // asked directly would answer well and fail all the same.
+    order.tools = true;
     if !matches!(
         order.price_limit,
         PriceLimit::NothingExtra | PriceLimit::FreeOnly

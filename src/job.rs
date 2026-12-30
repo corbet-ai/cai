@@ -30,13 +30,20 @@ use crate::approval::{
     parse_usd_to_microusd,
 };
 use crate::ask::{Ask, Files, InputFile};
-use crate::job_files::{Folders, Want};
+use crate::job_files::{Folders, InputNeeds, Want, needs_of, tokens_of_text};
 use crate::run::AttemptOutcome;
 
 /// How old a reading of a quota may be. Every run ends with a fresh one of the plan it drew from,
 /// so jobs that follow each other share it, instead of asking the same plan twice per job at up
 /// to twenty seconds each.
 const READING_SECS: u64 = 60;
+
+/// Room for the answer in the context of a model. Few answers are longer; one that does not fit
+/// comes back as cut off, and the next model is asked.
+const ANSWER_TOKENS: u64 = 8_000;
+
+/// What a harness tells the model before our first word: its rules and its tools.
+const HARNESS_TOKENS: u64 = 20_000;
 
 /// Where the order of a job comes from.
 pub enum JobOrder {
@@ -323,6 +330,35 @@ fn failed_attempts(outcomes: &[AttemptOutcome]) -> Vec<String> {
         .collect()
 }
 
+/// Whether an order needs a model with tools, and how much a model has to be able to read.
+///
+/// Without tools a model is asked directly, where it can be: seconds and a few hundred tokens
+/// instead of a harness that first reads its own rules. Then everything has to go into the
+/// question and come back as the answer.
+fn way_of(
+    catalog: &Catalog,
+    kind: &KindProfile,
+    want: Option<&Want>,
+    brief: &str,
+    needs: &InputNeeds,
+) -> (bool, u64) {
+    let brief = tokens_of_text(brief.len());
+    let all_at_once = brief + needs.tokens + ANSWER_TOKENS;
+    let models = catalog.vendors.values().flat_map(|vendor| &vendor.models);
+    let largest = models.filter_map(|m| m.context_tokens).max().unwrap_or(0);
+    let tools = want.is_some_and(|want| !want.can_be_an_answer())
+        || !needs.can_go_along
+        || all_at_once > largest
+        || kind.tiers.iter().all(|t| t.settings.tools == Some(true));
+    // With tools the files are read from the folder, in parts if need be.
+    let context = if tools {
+        HARNESS_TOKENS + brief + ANSWER_TOKENS
+    } else {
+        all_at_once
+    };
+    (tools, context)
+}
+
 /// The limits in the sheet that answers for this kind, model and access, if there is one.
 fn limits_of<'s>(
     sheets: &'s BTreeMap<String, PromptSheet>,
@@ -594,18 +630,16 @@ pub fn run(args: JobArgs) -> Result<ExitCode> {
         }
     }
 
-    let mut brief_for_model = String::from_utf8_lossy(&files.brief).into_owned();
+    let mut brief = String::from_utf8_lossy(&files.brief).into_owned();
     if !files.inputs.is_empty() {
-        brief_for_model.push_str("\n\nInputs:\n");
+        brief.push_str("\n\nInputs:\n");
         for (path, _media, role, _bytes) in &files.inputs {
-            brief_for_model.push_str(&format!("- inputs/{path} ({role})\n"));
+            brief.push_str(&format!("- inputs/{path} ({role})\n"));
         }
     }
-    if let Some(want) = &req.want {
-        brief_for_model.push_str(&want.brief_section(req.seed));
-    } else if let Some(seed) = req.seed {
-        brief_for_model.push_str(&format!("\n\nSeed: {seed}\n"));
-    }
+    let needs = needs_of(files.inputs.iter().map(|(_, _, _, bytes)| bytes.as_slice()));
+    let kind = &catalog.kinds[&req.kind];
+    let (tools, context_tokens) = way_of(&catalog, kind, req.want.as_ref(), &brief, &needs);
     let paid_inputs = approval_url.is_some().then(|| files.inputs.clone());
     let mut folders = Folders::new(
         out.clone(),
@@ -614,10 +648,11 @@ pub fn run(args: JobArgs) -> Result<ExitCode> {
             .into_iter()
             .map(|(path, _media, _role, bytes)| (path, bytes))
             .collect(),
-        brief_for_model.clone(),
+        brief,
+        req.seed,
         req.want.clone(),
     );
-    let work_abs = match folders.fresh() {
+    let work_abs = match folders.fresh(tools) {
         Ok(dir) => dir,
         Err(e) => {
             eprintln!("cai job: {e:#}");
@@ -640,8 +675,9 @@ pub fn run(args: JobArgs) -> Result<ExitCode> {
             deadline: req.deadline.clone(),
             zone,
             price_limit: PriceLimit::NothingExtra,
-            tools: false,
-            min_context_tokens: None,
+            tools,
+            min_context_tokens: Some(context_tokens),
+            inputs: needs.kinds,
             exclude_makers: req.exclude_makers.clone(),
             not_maker: None,
             runnable_only: true,
@@ -701,7 +737,7 @@ pub fn run(args: JobArgs) -> Result<ExitCode> {
                     zone,
                     exclude_makers: &req.exclude_makers,
                     price_limit: req.price_limit,
-                    brief_for_model: &brief_for_model,
+                    brief_for_model: &folders.brief_for(false),
                     inputs,
                     want: req.want.as_ref(),
                     seed: req.seed,

@@ -17,7 +17,7 @@
 //!   ran, nothing was drawn: the slots are given back and the last reading still holds.
 //! - A gate runs what the harness wrote, so with a cage it runs in the cage as well.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -440,11 +440,14 @@ impl std::error::Error for NoOffer {}
 /// What `cai job` adds to the attempts: a working folder of its own for each, and a look at
 /// what an attempt that ran has left behind.
 pub trait AttemptHooks {
-    /// The folder the next harness runs in, with its `brief.md`.
-    fn folder(&mut self) -> Result<PathBuf>;
+    /// The folder the attempt at `offer` runs in, with its `brief.md`: what a model has to be
+    /// told depends on whether it has tools.
+    fn folder(&mut self, offer: &Offer) -> Result<PathBuf>;
     /// May turn an attempt that ran into a failed one, or an empty answer into a pass.
     /// Where it turned one down: why, in words of our own.
     fn judge(&mut self, record: &mut RunRecord, answer: &mut Option<String>) -> Option<String>;
+    /// Whether what was turned down so far shows that the order cannot be met by anybody.
+    fn hopeless(&self) -> bool;
 }
 
 /// Single entry point in the workspace for starting a model harness. Requires an admitted
@@ -657,16 +660,39 @@ where
     }
 }
 
+/// Accounts whose provider could not be reached during this order, with the attempt that found
+/// it out.
+type Away = BTreeMap<String, u8>;
+
+/// An attempt that ended for want of a connection within this time never had one: the starters
+/// give up after 20 seconds at most. One that took longer was connected, and then a single model
+/// kept silent; the other models behind the same address may well answer.
+const NO_CONNECTION_SECS: f64 = 30.0;
+
+/// Whether the attempt says that the provider is away, and not only this model of it.
+fn found_away(record: &RunRecord) -> bool {
+    let kind = record.error.as_ref().map(|error| error.kind);
+    kind == Some(ErrorKind::NetworkError) && record.seconds < NO_CONNECTION_SECS
+}
+
 /// This machine, as the matcher asks about it: can the offer be started here, and what is left
 /// on its pools.
 struct Here<'h, 'c, B> {
     starter: &'h Starter<'c>,
     order: &'h Order,
     backend: &'h mut B,
+    away: &'h Away,
 }
 
 impl<B: RunBackend> Site for Here<'_, '_, B> {
     fn refuses(&mut self, offer: &Offer) -> Option<String> {
+        // Without this an order asks a pool that is away once for each of its models, and each
+        // of them gets a failed attempt into the journal.
+        if let Some(attempt) = self.away.get(&offer.account) {
+            return Some(format!(
+                "its provider could not be reached in attempt {attempt}"
+            ));
+        }
         self.starter.for_order(offer, self.order).err()
     }
 
@@ -1183,69 +1209,32 @@ fn cleanup_remote_staging(
     }
 }
 
-fn launch_has_model_template(l: &CardLaunch) -> bool {
-    l.argv.iter().any(|a| a.contains("{model}"))
-}
-
-fn launch_pins_exact_model(l: &CardLaunch, model: &str) -> bool {
-    !launch_has_model_template(l)
-        && l.argv
-            .iter()
-            .any(|a| a == model || a.rsplit_once('/').is_some_and(|(_, tail)| tail == model))
-}
-
-/// Pick the card launch for an offer:
-/// 1. The launch whose `l.id == offer.access_id`, if it is `{model}`-templated or its argv
-///    matches `offer.model` as an exact token (or `provider/<model>`; no substring collisions).
-/// 2. Any other launch pinned to exactly that model.
-/// 3. ONLY when the card declares a single launch and it is `{model}`-templated, that launch.
+/// The launch of `card` for an offer ([`cai_m::launch_for`]) that keeps away from the makers in
+/// `excluded` (`--not-maker`, `--exclude-maker`, `exclude_makers` of a request).
 ///
-/// NEVER falls back to `launches.first()` or an unrelated `{model}` launch on multi-launch cards.
-pub fn pick_launch<'c>(card: &'c HarnessCard, offer: &Offer) -> Option<&'c CardLaunch> {
-    if card.launches.is_empty() {
-        return None;
-    }
-    card.launches
-        .iter()
-        .find(|l| l.id == offer.access_id && launch_pins_exact_model(l, &offer.model))
-        .or_else(|| {
-            card.launches
-                .iter()
-                .find(|l| l.id == offer.access_id && launch_has_model_template(l))
-        })
-        .or_else(|| {
-            card.launches
-                .iter()
-                .find(|l| launch_pins_exact_model(l, &offer.model))
-        })
-        .or_else(|| {
-            if card.launches.len() == 1 && launch_has_model_template(&card.launches[0]) {
-                Some(&card.launches[0])
-            } else {
-                None
-            }
-        })
-}
-
-/// Like [`pick_launch`], enforcing `excluded` makers (`--not-maker`, `--exclude-maker`) for EVERY
-/// card: an offer whose card/launch declares no maker, declares an excluded maker, disagrees with
-/// `offer.maker`, or has no launch for the matched model is UNUSABLE (`None`, never falls back).
+/// Such an order wants a second opinion, so the maker has to be certain. It is what the card
+/// declares for the launch, and has to agree with the offer. A launch that starts whatever model
+/// it is given can declare none; there the model itself is certain, and its maker stands in the
+/// vendor's sheet. Nothing else will do: a card that says `routed` or `pool`, a launch for one
+/// model whose maker nobody wrote down, an offer that picks its model itself.
 pub fn pick_launch_for_order<'c>(
     card: &'c HarnessCard,
     offer: &Offer,
     excluded: &[&str],
 ) -> Option<&'c CardLaunch> {
-    let launch = pick_launch(card, offer)?;
-    if !excluded.is_empty() {
-        let declared = card.effective_maker(launch)?;
-        if excluded.iter().any(|m| declared.eq_ignore_ascii_case(m)) {
-            return None;
-        }
-        if !declared.eq_ignore_ascii_case(&offer.maker) {
-            return None;
-        }
+    let launch = cai_m::launch_for(card, &offer.access_id, &offer.model)?;
+    if excluded.is_empty() {
+        return Some(launch);
     }
-    Some(launch)
+    let declares_none = launch.maker.is_none() && card.maker.is_none();
+    let takes_any_model = launch.argv.iter().any(|arg| arg.contains("{model}"));
+    let maker = match card.effective_maker(launch) {
+        Some(declared) if declared.eq_ignore_ascii_case(&offer.maker) => declared,
+        None if declares_none && takes_any_model && !offer.routed_maker => &offer.maker,
+        _ => return None,
+    };
+    let is_excluded = excluded.iter().any(|m| maker.eq_ignore_ascii_case(m));
+    (!is_excluded).then_some(launch)
 }
 
 fn run_attempt<'a>(
@@ -1859,6 +1848,7 @@ fn execute_with_backend<B: RunBackend>(
     let mut not_started: Vec<String> = Vec::new();
     // What was said about offers passed over: each attempt walks past the same ones again.
     let mut said: BTreeSet<String> = BTreeSet::new();
+    let mut away = Away::new();
     let mut attempt: u8 = 0;
     let wait_started = now_secs();
 
@@ -1867,6 +1857,7 @@ fn execute_with_backend<B: RunBackend>(
             starter: &starter,
             order: &opts.order,
             backend: &mut *backend,
+            away: &away,
         };
         match select_offer(catalog, &opts.order, &mut here, ledger, &skip, &skip_access)? {
             SelectedDecision::Run {
@@ -1882,7 +1873,7 @@ fn execute_with_backend<B: RunBackend>(
                 }
                 let own = match hooks.as_deref_mut() {
                     Some(h) => {
-                        let dir = h.folder()?;
+                        let dir = h.folder(&offer)?;
                         Some(RunOptions {
                             brief_path: dir.join("brief.md"),
                             dir,
@@ -1944,8 +1935,11 @@ fn execute_with_backend<B: RunBackend>(
                         append_res?;
                         settle_res?;
                         mark_res?;
+                        if found_away(&rec) {
+                            away.insert(offer.account.clone(), attempt);
+                        }
                         records.push(*rec);
-                        if passed {
+                        if passed || hooks.as_deref().is_some_and(|h| h.hopeless()) {
                             return Ok(records);
                         }
                         if offer.access_id.is_empty() {
@@ -2247,8 +2241,11 @@ fn eval_cases_with_backend<B: RunBackend>(
             },
             // A measurement is no order to spend: paid work goes through `cai job`, which asks.
             price_limit: PriceLimit::NothingExtra,
-            tools: false,
+            // Without tools a model sees neither the files of the case nor changes what the
+            // command of the gate looks at.
+            tools: !c.files.is_empty() || matches!(c.gate, caib::case::Gate::Command { .. }),
             min_context_tokens: None,
+            inputs: Vec::new(),
             exclude_makers: Vec::new(),
             not_maker: None,
             runnable_only: true,
@@ -2272,6 +2269,7 @@ fn eval_cases_with_backend<B: RunBackend>(
                 starter: &starter,
                 order: &case_order,
                 backend: &mut *backend,
+                away: &Away::new(),
             },
             ledger,
             &now_secs,
@@ -2638,6 +2636,7 @@ model = "m3"
                 price_limit: PriceLimit::Any,
                 tools: false,
                 min_context_tokens: None,
+                inputs: Vec::new(),
                 exclude_makers: vec![],
                 not_maker: None,
                 runnable_only: true,
@@ -4252,6 +4251,7 @@ mod repro_step2b_tests {
             quota_pools: vec!["acc/p".into()],
             tools: true,
             context_tokens: None,
+            inputs: Vec::new(),
             runnable: true,
             output: "text".into(),
             timeout_secs: 60,
@@ -4268,238 +4268,101 @@ mod repro_step2b_tests {
         }
     }
 
+    /// Whether an order that wants none of the makers in `excluded` may start `offer` on `card`.
+    fn allowed(card: &HarnessCard, offer: &Offer, excluded: &[&str]) -> bool {
+        pick_launch_for_order(card, offer, excluded).is_some()
+    }
+
+    /// For every launch of every card that is built in: an order that keeps away from a maker
+    /// gets it only where the maker is certain.
     #[test]
-    fn defect2_unmatched_offer_must_not_fall_back_to_first_launch() {
+    fn an_order_that_excludes_makers_starts_only_what_has_a_certain_one() {
         let cards = caih::embedded_cards().unwrap();
-        let card = cards.iter().find(|c| c.harness == "agy").unwrap();
-        let offer = stub_offer("claude-model-without-a-launch", "anthropic");
-        let launch = pick_launch(card, &offer);
-        assert!(
-            launch.is_none(),
-            "unmatched offer must refuse, got launch {:?}; a reviewer order would run the wrong maker",
-            launch.map(|l| l.id.as_str())
-        );
+        for (card, launch) in cards
+            .iter()
+            .flat_map(|card| card.launches.iter().map(move |launch| (card, launch)))
+        {
+            let at = format!("{} {}", card.harness, launch.id);
+            let takes_any = launch.argv.iter().any(|arg| arg.contains("{model}"));
+            // What is started here is the launch named by the access, whichever model it is for.
+            let model = if takes_any {
+                "any-model"
+            } else {
+                launch.argv.last().unwrap()
+            };
+            let mut only = card.clone();
+            only.launches = vec![launch.clone()];
+            let mut offer = stub_offer(model, "its-maker");
+            offer.access_id = launch.id.clone();
+            let declared = card.effective_maker(launch);
+            if let Some(maker) = declared {
+                assert!(!allowed(&only, &offer, &["other"]), "{at}: two makers");
+                offer.maker = maker.to_owned();
+            }
+            if declared.is_some() || takes_any {
+                assert!(
+                    allowed(&only, &offer, &["other"]),
+                    "{at}: the maker is known"
+                );
+            }
+            let own = offer.maker.to_uppercase();
+            assert!(!allowed(&only, &offer, &["other", &own]), "{at}: excluded");
+        }
     }
 
     #[test]
-    fn the_launch_named_by_the_access_wins_over_another_pinned_one() {
+    fn a_maker_that_nobody_wrote_down_is_not_certain() {
         let cards = caih::embedded_cards().unwrap();
-        let mut card = cards.iter().find(|c| c.harness == "agy").unwrap().clone();
-        let launch = |id: &str, model: &str| {
-            let mut l = card.launches[0].clone();
-            l.id = id.into();
-            l.argv = vec!["tool".into(), "--model".into(), model.into()];
-            l
+        let mut card = cards.into_iter().find(|c| c.harness == "agy").unwrap();
+        card.maker = None;
+        card.launches.truncate(1);
+        card.launches[0].maker = None;
+        let mut offer = stub_offer("m1", "mk1");
+        offer.access_id = card.launches[0].id.clone();
+        let with = |card: &HarnessCard, argv: &[&str], maker: Option<&str>| {
+            let mut card = card.clone();
+            card.launches[0].argv = argv.iter().map(|&word| word.to_owned()).collect();
+            card.launches[0].maker = maker.map(str::to_owned);
+            card
         };
-        card.launches = vec![launch("other", "m1"), launch("named", "{model}")];
-        let mut offer = stub_offer("m1", "google");
-        offer.access_id = "named".into();
-        assert_eq!(pick_launch(&card, &offer).unwrap().id, "named");
-        // Without a launch of that name, the pinned one is still found.
-        offer.access_id = "absent".into();
-        assert_eq!(pick_launch(&card, &offer).unwrap().id, "other");
+        // A launch that takes the model it is given: its maker stands beside the model.
+        let any = with(&card, &["tool", "{model}"], None);
+        assert!(allowed(&any, &offer, &["mk2"]));
+        assert!(!allowed(&any, &offer, &["mk1"]));
+        // A launch for one model, and the card says nothing.
+        let one = with(&card, &["tool", "m1"], None);
+        assert!(!allowed(&one, &offer, &["mk2"]));
+        assert!(allowed(&one, &offer, &[]));
+        // A card that says so itself.
+        for word in ["routed", "pool", "unknown", "any"] {
+            let routed = with(&card, &["tool", "{model}"], Some(word));
+            assert!(!allowed(&routed, &offer, &["mk2"]), "{word}");
+        }
+        // An offer that picks its model by itself.
+        offer.routed_maker = true;
+        assert!(!allowed(&any, &offer, &["mk2"]));
     }
 
+    /// The same for every offer of the declarations in this repository.
     #[test]
-    fn defect4_modelscope_free_never_routes_to_longcat_provider() {
-        // Review-2 Defect 4: `example-free-b` (`maker = "deepseek"`, `access_id = "claude-free-modelscope"`)
-        // must pick `claude-free-modelscope` (`--provider modelscope`), NEVER `claude-free-longcat`.
-        let cards = caih::embedded_cards().unwrap();
-        let card = cards.iter().find(|c| c.harness == "claude-free").unwrap();
-        let mut offer = stub_offer("deepseek-ai/DeepSeek-V4.1-Flash-1017", "deepseek");
-        offer.account = "example-free-b".into();
-        offer.vendor = "modelscope".into();
-        offer.harness = "claude-free".into();
-        offer.access_id = "claude-free-modelscope".into();
-
-        let launch = pick_launch(card, &offer).expect("example-free-b must match its launch");
-        assert_eq!(
-            launch.id, "claude-free-modelscope",
-            "example-free-b routed to wrong launch: {:?}",
-            launch.argv
-        );
-        assert!(
-            launch.argv.iter().any(|a| a == "modelscope")
-                && !launch.argv.iter().any(|a| a == "longcat"),
-            "example-free-b must invoke --provider modelscope, not longcat: {:?}",
-            launch.argv
-        );
-    }
-
-    #[test]
-    fn ruling1_reviewer_order_never_falls_back_across_all_cards() {
-        // Lead Ruling 1 (data-driven across EVERY embedded card, not one named card):
-        // A reviewer order (`--not-maker`) NEVER falls back: an offer whose card declares no
-        // maker, disagrees with the offer's maker, matches `--not-maker`, or has no launch for
-        // the matched model is unusable for it, for EVERY embedded card.
+    fn no_declared_offer_escapes_an_excluded_maker() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
         let cards = caih::embedded_cards().unwrap();
-        assert!(
-            cards.len() >= 8,
-            "expected all embedded cards, got {}",
-            cards.len()
-        );
-
-        // 1. Walk EVERY card and EVERY launch in the embedded cards:
-        for card in &cards {
-            // (a) Unmatched model + unmatched access_id with an unrelated maker MUST be refused
-            // for every card under `--not-maker` (no fallback to launches.first() or wrong maker).
-            let mut unmatched = stub_offer("unmatched-model-xyz", "foreign-maker");
-            unmatched.harness = card.harness.clone();
-            unmatched.access_id = "unmatched-access-xyz".into();
-            assert!(
-                pick_launch_for_order(card, &unmatched, &["excluded-maker"]).is_none(),
-                "card {} fell back on unmatched model/access for reviewer order",
-                card.harness
-            );
-
-            // (b) Stripping declared maker from the card and all its launches makes EVERY launch
-            // on EVERY card unusable for `--not-maker`.
-            let mut no_maker_card = card.clone();
-            no_maker_card.maker = None;
-            for l in &mut no_maker_card.launches {
-                l.maker = None;
-            }
-            for launch in &card.launches {
-                let sample_model = launch
-                    .argv
-                    .iter()
-                    .find_map(|a| {
-                        if a.contains("{model}") {
-                            None
-                        } else if let Some((_, tail)) = a.rsplit_once('/') {
-                            if tail.contains('-') {
-                                Some(tail.to_owned())
-                            } else {
-                                None
-                            }
-                        } else if a.starts_with("gemini-")
-                            || a.starts_with("claude-")
-                            || a.starts_with("deepseek-")
-                            || a.starts_with("muse-")
-                        {
-                            Some(a.clone())
-                        } else {
-                            None
-                        }
-                    })
-                    .unwrap_or_else(|| "test-model".into());
-
-                let mut offer = stub_offer(&sample_model, "any-maker");
-                offer.harness = card.harness.clone();
-                offer.access_id = launch.id.clone();
-
-                // Stripped card (no declared maker): MUST be unusable for `--not-maker`.
-                assert!(
-                    pick_launch_for_order(&no_maker_card, &offer, &["excluded"]).is_none(),
-                    "card {} launch {} without declared maker must be unusable for --not-maker",
-                    card.harness,
-                    launch.id
-                );
-
-                // Real card:
-                match card.effective_maker(launch) {
-                    None => {
-                        // Card/launch declares no maker (e.g. routed pool or generic passthrough):
-                        // MUST be unusable for ANY `--not-maker` reviewer order.
-                        assert!(
-                            pick_launch_for_order(card, &offer, &["excluded"]).is_none(),
-                            "card {} launch {} declares no maker so it must be unusable for --not-maker",
-                            card.harness,
-                            launch.id
-                        );
-                    }
-                    Some(declared_maker) => {
-                        offer.maker = declared_maker.to_owned();
-                        // Same maker as `--not-maker`: MUST be refused.
-                        assert!(
-                            pick_launch_for_order(card, &offer, &[declared_maker]).is_none(),
-                            "card {} launch {} matched excluded maker {}",
-                            card.harness,
-                            launch.id,
-                            declared_maker
-                        );
-                        // Different `--not-maker`, matching offer.maker: MUST pick THIS exact launch.
-                        let picked = pick_launch_for_order(card, &offer, &["other-maker"])
-                            .unwrap_or_else(|| {
-                                panic!(
-                                    "card {} launch {} (maker={declared_maker}) should match offer {sample_model}",
-                                    card.harness, launch.id
-                                )
-                            });
-                        assert_eq!(
-                            picked.id, launch.id,
-                            "card {} picked wrong launch {} instead of {}",
-                            card.harness, picked.id, launch.id
-                        );
-                        // Offer claiming a DIFFERENT maker than launch declares: MUST be refused.
-                        offer.maker = "mismatched-maker".into();
-                        assert!(
-                            pick_launch_for_order(card, &offer, &["other-maker"]).is_none(),
-                            "card {} launch {} accepted mismatched offer maker",
-                            card.harness,
-                            launch.id
-                        );
-                    }
-                }
-            }
-        }
-
-        // 2. Walk EVERY derived offer in the real repo catalog (`v/`, `a/`, `p/`):
         let cat = Catalog::load(&root.join("v"), &root.join("a"), &root.join("p")).unwrap();
+        let mut seen = 0;
         for offer in cat.derive_offers() {
             let Some(card) = cards.iter().find(|c| c.harness == offer.harness) else {
                 continue;
             };
-            // Excluding the offer's own maker MUST ALWAYS refuse.
+            seen += 1;
+            let at = format!("{}/{}/{}", offer.account, offer.model, offer.access_id);
+            assert!(!allowed(card, &offer, &[&offer.maker]), "{at}");
             assert!(
-                pick_launch_for_order(card, &offer, &[&offer.maker]).is_none(),
-                "offer {}/{}/{} bypassed --not-maker {}",
-                offer.account,
-                offer.model,
-                offer.access_id,
-                offer.maker
+                !offer.routed_maker || !allowed(card, &offer, &["nobody"]),
+                "{at}"
             );
-            // Excluding a non-matching maker: whenever usable, the card's declared maker MUST
-            // exist, agree with `offer.maker`, and never be routed.
-            if let Some(launch) = pick_launch_for_order(card, &offer, &["nonexistent-maker"]) {
-                assert!(
-                    !offer.routed_maker,
-                    "routed offer {}/{} must never be usable for --not-maker",
-                    offer.account, offer.model
-                );
-                let declared = card.effective_maker(launch).unwrap_or_else(|| {
-                    panic!(
-                        "usable reviewer launch {} on {} had no declared maker",
-                        launch.id, card.harness
-                    )
-                });
-                assert!(
-                    declared.eq_ignore_ascii_case(&offer.maker),
-                    "offer {}/{} (maker={}) matched launch {} with maker={declared}",
-                    offer.account,
-                    offer.model,
-                    offer.maker,
-                    launch.id
-                );
-            }
         }
-
-        // 3. Exact model token check (no substring collision):
-        let agy = cards.iter().find(|c| c.harness == "agy").unwrap();
-        let mut prefix_offer = stub_offer("gemini-pro", "google");
-        prefix_offer.harness = "agy".into();
-        prefix_offer.access_id = "agy-cli".into();
-        assert!(
-            pick_launch(agy, &prefix_offer).is_none(),
-            "gemini-pro must not substring-match gemini-pro-orchestrator"
-        );
-        prefix_offer.model = "gemini-pro-orchestrator".into();
-        assert_eq!(
-            pick_launch(agy, &prefix_offer).map(|l| l.id.as_str()),
-            Some("agy-carbon-team"),
-            "gemini-pro-orchestrator must not substring-match gemini-pro-orchestrator-neon"
-        );
+        assert!(seen > 0);
     }
 }
 

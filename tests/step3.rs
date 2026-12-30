@@ -712,6 +712,7 @@ fn shipped_catalog_neon_floors_enforce_planning_thresholds_and_allow_other_kinds
         price_limit: PriceLimit::Any,
         tools: false,
         min_context_tokens: None,
+        inputs: Vec::new(),
         exclude_makers: vec!["anthropic".into()],
         not_maker: None,
         runnable_only: true,
@@ -789,6 +790,7 @@ fn shipped_catalog_neon_floors_enforce_planning_thresholds_and_allow_other_kinds
         price_limit: PriceLimit::Any,
         tools: true,
         min_context_tokens: None,
+        inputs: Vec::new(),
         exclude_makers: vec!["anthropic".into(), "deepseek".into(), "muse".into()],
         not_maker: None,
         runnable_only: true,
@@ -940,7 +942,7 @@ fn agy_card_covers_verified_models_and_tells_the_orchestrators_apart() {
             .find(|o| o.account == "example-google" && o.model == model_id)
             .unwrap();
         assert!(
-            cai::run::pick_launch(agy, offer).is_some(),
+            cai_m::launch_for(agy, &offer.access_id, &offer.model).is_some(),
             "missing launch for {model_id}"
         );
     }
@@ -952,7 +954,8 @@ fn agy_card_covers_verified_models_and_tells_the_orchestrators_apart() {
             .iter()
             .find(|o| o.account == "example-google" && o.model == model)
             .unwrap();
-        let picked = cai::run::pick_launch(agy, offer).map(|l| l.id.as_str());
+        let picked = cai_m::launch_for(agy, &offer.access_id, &offer.model);
+        let picked = picked.map(|l| l.id.as_str());
         assert_eq!(picked, Some(launch));
     }
 }
