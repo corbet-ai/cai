@@ -1166,6 +1166,11 @@ fn read_result(out: &Path) -> Value {
         validator.is_valid(&val),
         "result.json fails work-contract schema: {val}"
     );
+    assert_eq!(
+        val.get("reason").is_none(),
+        val["execution"] == "completed",
+        "a reason stands where the job did not complete, and only there: {val}"
+    );
     val
 }
 

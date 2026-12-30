@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, HashSet};
 
 use anyhow::{Result, bail};
-use caip::prompt::{PromptLimits, PromptRule, PromptSheet};
+use caip::prompt::{PromptLimits, PromptRule, PromptSheet, SecondsLimit};
 use serde::Serialize;
 
 use crate::m::Catalog;
@@ -144,7 +144,9 @@ pub fn render(doc: &PromptDoc) -> String {
     let mut blocks = Vec::new();
     for s in &doc.sheets {
         let order = match (s.offered, s.model == s.reader) {
-            (false, _) => "cannot be ordered now".to_owned(),
+            // Declared nowhere: that is no matter of now, no waiting changes it.
+            (false, _) if doc.kind.is_some() => "not offered for this kind".to_owned(),
+            (false, _) => "not offered".to_owned(),
             (true, true) => "can be ordered".to_owned(),
             (true, false) => format!("can be ordered as {}", s.model),
         };
@@ -157,10 +159,46 @@ pub fn render(doc: &PromptDoc) -> String {
         for rule in &s.rules {
             block.push_str(&format!("  - {}\n    {}\n", rule.text, rule.source));
         }
+        if let Some(limits) = limits_line(&s.limits) {
+            block.push_str(&format!("  limits: {limits}\n"));
+        }
         if !s.cannot.is_empty() {
             block.push_str(&format!("  cannot: {}\n", s.cannot.join(", ")));
         }
         blocks.push(block);
     }
     blocks.join("\n")
+}
+
+/// The known limits in one line; a shape whose size is known shows it.
+fn limits_line(limits: &PromptLimits) -> Option<String> {
+    let mut parts = Vec::new();
+    if let Some(n) = limits.prompt_chars {
+        parts.push(format!("{n} characters"));
+    }
+    if let Some(n) = limits.inputs {
+        parts.push(format!("{n} inputs"));
+    }
+    if let Some(aspects) = &limits.aspects {
+        let shown: Vec<String> = aspects
+            .iter()
+            .map(|a| match limits.size_of(a) {
+                Some((w, h)) => format!("{a} ({w}x{h})"),
+                None => a.clone(),
+            })
+            .collect();
+        parts.push(format!("shapes {}", shown.join(", ")));
+    }
+    if let Some(types) = &limits.media_types {
+        parts.push(format!("gives {}", types.join(" or ")));
+    }
+    match &limits.seconds {
+        Some(SecondsLimit::Max(n)) => parts.push(format!("at most {n} seconds")),
+        Some(SecondsLimit::Allowed(all)) => {
+            let all: Vec<String> = all.iter().map(u64::to_string).collect();
+            parts.push(format!("{} seconds", all.join(" or ")));
+        }
+        None => {}
+    }
+    (!parts.is_empty()).then(|| parts.join("; "))
 }

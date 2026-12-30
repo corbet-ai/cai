@@ -1040,6 +1040,8 @@ pub(crate) struct PaidJobInput<'a> {
 pub(crate) struct PaidOutcome {
     pub(crate) execution: &'static str,
     pub(crate) failure_class: &'static str,
+    /// Why it did not complete; `None` only when it did.
+    pub(crate) reason: Option<String>,
     pub(crate) maker: Option<String>,
     pub(crate) model: Option<String>,
     pub(crate) session_id: Option<String>,
@@ -1051,10 +1053,10 @@ pub(crate) struct PaidOutcome {
 
 impl PaidOutcome {
     fn no_offer(reason: impl fmt::Display) -> Self {
-        eprintln!("cai job: {reason}");
         Self {
             execution: "no_offer",
             failure_class: "none",
+            reason: Some(reason.to_string()),
             maker: None,
             model: None,
             session_id: None,
@@ -1064,10 +1066,11 @@ impl PaidOutcome {
         }
     }
 
-    fn cancelled(cost_microusd: Option<u64>) -> Self {
+    fn cancelled(reason: impl fmt::Display, cost_microusd: Option<u64>) -> Self {
         Self {
             execution: "cancelled",
             failure_class: "none",
+            reason: Some(reason.to_string()),
             maker: None,
             model: None,
             session_id: None,
@@ -1079,6 +1082,7 @@ impl PaidOutcome {
 
     fn failed(
         failure_class: &'static str,
+        reason: impl fmt::Display,
         maker: Option<String>,
         model: Option<String>,
         cost_microusd: Option<u64>,
@@ -1086,6 +1090,7 @@ impl PaidOutcome {
         Self {
             execution: "failed",
             failure_class,
+            reason: Some(reason.to_string()),
             maker,
             model,
             session_id: None,
@@ -1095,6 +1100,8 @@ impl PaidOutcome {
         }
     }
 }
+
+const SIGNAL: &str = "stopped by a signal";
 
 fn truncate_chars(s: &str, max: usize) -> String {
     s.chars().take(max).collect()
@@ -1241,7 +1248,7 @@ fn poll_for_approval(
     loop {
         if pending_signal() != 0 {
             give_up(client, request_id, seen_approval_id.as_deref());
-            return Err(Box::new(PaidOutcome::cancelled(None)));
+            return Err(Box::new(PaidOutcome::cancelled(SIGNAL, None)));
         }
         let wait_secs = if let Some(dl) = deadline_epoch {
             let now = cais::now_secs();
@@ -1261,19 +1268,19 @@ fn poll_for_approval(
         match client.request("GET", &path, None, None, read_timeout) {
             Err(HttpError::Interrupted) => {
                 give_up(client, request_id, seen_approval_id.as_deref());
-                return Err(Box::new(PaidOutcome::cancelled(None)));
+                return Err(Box::new(PaidOutcome::cancelled(SIGNAL, None)));
             }
             Err(HttpError::Connect(_) | HttpError::Transport(_)) => {
                 if !sleep_interruptible(backoff, deadline_epoch) {
                     give_up(client, request_id, seen_approval_id.as_deref());
-                    return Err(Box::new(PaidOutcome::cancelled(None)));
+                    return Err(Box::new(PaidOutcome::cancelled(SIGNAL, None)));
                 }
                 backoff = backoff.saturating_mul(2).min(MAX_BACKOFF);
             }
             Ok(resp) if resp.status >= 500 => {
                 if !sleep_interruptible(backoff, deadline_epoch) {
                     give_up(client, request_id, seen_approval_id.as_deref());
-                    return Err(Box::new(PaidOutcome::cancelled(None)));
+                    return Err(Box::new(PaidOutcome::cancelled(SIGNAL, None)));
                 }
                 backoff = backoff.saturating_mul(2).min(MAX_BACKOFF);
             }
@@ -1308,7 +1315,10 @@ fn poll_for_approval(
                         )));
                     }
                     "undone" => {
-                        return Err(Box::new(PaidOutcome::cancelled(None)));
+                        return Err(Box::new(PaidOutcome::cancelled(
+                            "the approval was taken back",
+                            None,
+                        )));
                     }
                     "approved" => {
                         if let Some(ref aid) = poll.approval_id {
@@ -1317,7 +1327,7 @@ fn poll_for_approval(
                         if poll.undo_window == Some(true) {
                             if !sleep_interruptible(Duration::from_millis(200), deadline_epoch) {
                                 give_up(client, request_id, seen_approval_id.as_deref());
-                                return Err(Box::new(PaidOutcome::cancelled(None)));
+                                return Err(Box::new(PaidOutcome::cancelled(SIGNAL, None)));
                             }
                             continue;
                         }
@@ -1345,7 +1355,7 @@ fn poll_for_approval(
                         // Approved but not active yet; poll again.
                         if !sleep_interruptible(Duration::from_millis(200), deadline_epoch) {
                             give_up(client, request_id, seen_approval_id.as_deref());
-                            return Err(Box::new(PaidOutcome::cancelled(None)));
+                            return Err(Box::new(PaidOutcome::cancelled(SIGNAL, None)));
                         }
                     }
                     other => {
@@ -1454,7 +1464,7 @@ pub(crate) fn run_paid_job(input: PaidJobInput<'_>) -> PaidOutcome {
                 let code = parse_service_error(&r.body);
                 return PaidOutcome::no_offer(format!("approval service refused request: {code}"));
             }
-            Err(HttpError::Interrupted) => return PaidOutcome::cancelled(None),
+            Err(HttpError::Interrupted) => return PaidOutcome::cancelled(SIGNAL, None),
             Err(HttpError::Connect(msg) | HttpError::Transport(msg)) => {
                 return PaidOutcome::no_offer(format!("approval service unreachable: {msg}"));
             }
@@ -1531,18 +1541,30 @@ pub(crate) fn run_paid_job(input: PaidJobInput<'_>) -> PaidOutcome {
     let mut per_model_calls: HashMap<(String, String), usize> = HashMap::new();
     let mut last_maker: Option<String> = None;
     let mut last_model: Option<String> = None;
+    // Why each paid call so far was no success, one line each.
+    let mut missed: Vec<String> = Vec::new();
 
     for cand in &candidates {
         if pending_signal() != 0 {
-            return PaidOutcome::cancelled((calls_made > 0).then_some(spent_microusd));
+            return PaidOutcome::cancelled(SIGNAL, (calls_made > 0).then_some(spent_microusd));
         }
 
         let over_calls = calls_made >= effective_max_calls;
         let over_money = spent_microusd >= effective_limit
             || per_call_upper.is_some_and(|p| spent_microusd.saturating_add(p) > effective_limit);
         if over_calls || over_money {
+            missed.push(if over_calls {
+                format!("no further call: {calls_made} of {effective_max_calls} are used")
+            } else {
+                format!(
+                    "no further call: ${} of ${} are spent",
+                    format_microusd_to_usd(spent_microusd),
+                    format_microusd_to_usd(effective_limit)
+                )
+            });
             return PaidOutcome::failed(
                 "quota",
+                missed.join("; "),
                 last_maker,
                 last_model,
                 (calls_made > 0).then_some(spent_microusd),
@@ -1584,9 +1606,9 @@ pub(crate) fn run_paid_job(input: PaidJobInput<'_>) -> PaidOutcome {
             Ok(r) => r,
             Err(HttpError::Connect(msg)) => {
                 // Failed before sending anything: no provider call happened, no RunRecord.
-                eprintln!("cai job: paid call connect error: {msg}");
                 return PaidOutcome::failed(
                     "transport",
+                    format!("paid call connect error: {msg}"),
                     Some(cand.maker.clone()),
                     Some(cand.model.clone()),
                     None,
@@ -1606,7 +1628,7 @@ pub(crate) fn run_paid_job(input: PaidJobInput<'_>) -> PaidOutcome {
                     None,
                     Some(ErrorInfo::new(ErrorKind::NetworkError)),
                 );
-                return PaidOutcome::cancelled(None);
+                return PaidOutcome::cancelled(SIGNAL, None);
             }
             Err(HttpError::Transport(msg)) => {
                 let secs = call_timer.elapsed().as_secs_f64();
@@ -1622,10 +1644,10 @@ pub(crate) fn run_paid_job(input: PaidJobInput<'_>) -> PaidOutcome {
                     None,
                     Some(ErrorInfo::new(ErrorKind::NetworkError)),
                 );
-                eprintln!("cai job: paid call transport error: {msg}");
                 // Never retry or continue after an uncertain call outcome.
                 return PaidOutcome::failed(
                     "transport",
+                    format!("paid call transport error: {msg}"),
                     Some(cand.maker.clone()),
                     Some(cand.model.clone()),
                     None,
@@ -1648,9 +1670,9 @@ pub(crate) fn run_paid_job(input: PaidJobInput<'_>) -> PaidOutcome {
                 None,
                 Some(ErrorInfo::new(ErrorKind::NetworkError)),
             );
-            eprintln!("cai job: paid call server error: {code}");
             return PaidOutcome::failed(
                 "transport",
+                format!("paid call server error: {code}"),
                 Some(cand.maker.clone()),
                 Some(cand.model.clone()),
                 None,
@@ -1660,11 +1682,11 @@ pub(crate) fn run_paid_job(input: PaidJobInput<'_>) -> PaidOutcome {
         if resp.status != 200 {
             // Refused before invoking any provider: no RunRecord written.
             let code = parse_service_error(&resp.body);
-            eprintln!("cai job: paid call refused: {code}");
+            let why = format!("paid call refused: {code}");
             let booked = (calls_made > 0).then_some(spent_microusd);
             return match code.as_str() {
                 "ERR_APPROVAL_STOPPED" | "ERR_APPROVAL_TERMINAL" | "ERR_UNDO_WINDOW_EXPIRED" => {
-                    PaidOutcome::cancelled(booked)
+                    PaidOutcome::cancelled(why, booked)
                 }
                 "ERR_INSUFFICIENT_AVAILABLE"
                 | "ERR_CALLS_EXCEEDED"
@@ -1673,18 +1695,21 @@ pub(crate) fn run_paid_job(input: PaidJobInput<'_>) -> PaidOutcome {
                 | "ERR_APPROVAL_SLEEPING"
                 | "ERR_EPOCH_STALE" => PaidOutcome::failed(
                     "quota",
+                    why,
                     Some(cand.maker.clone()),
                     Some(cand.model.clone()),
                     booked,
                 ),
                 "ERR_UNAUTHORIZED" | "ERR_ORIGIN_MISMATCH" => PaidOutcome::failed(
                     "auth",
+                    why,
                     Some(cand.maker.clone()),
                     Some(cand.model.clone()),
                     booked,
                 ),
                 _ => PaidOutcome::failed(
                     "refused",
+                    why,
                     Some(cand.maker.clone()),
                     Some(cand.model.clone()),
                     booked,
@@ -1707,9 +1732,9 @@ pub(crate) fn run_paid_job(input: PaidJobInput<'_>) -> PaidOutcome {
                     None,
                     Some(ErrorInfo::new(ErrorKind::NetworkError)),
                 );
-                eprintln!("cai job: approval service returned invalid call response");
                 return PaidOutcome::failed(
                     "transport",
+                    "approval service returned invalid call response",
                     Some(cand.maker.clone()),
                     Some(cand.model.clone()),
                     None,
@@ -1732,6 +1757,7 @@ pub(crate) fn run_paid_job(input: PaidJobInput<'_>) -> PaidOutcome {
             };
             return PaidOutcome::failed(
                 "transport",
+                "this call was made before and its answer is gone; it was not made again",
                 Some(cand.maker.clone()),
                 Some(cand.model.clone()),
                 cost,
@@ -1757,6 +1783,7 @@ pub(crate) fn run_paid_job(input: PaidJobInput<'_>) -> PaidOutcome {
             );
             return PaidOutcome::failed(
                 "transport",
+                "what the call cost is not settled, so no further one was made",
                 Some(cand.maker.clone()),
                 Some(cand.model.clone()),
                 None,
@@ -1782,7 +1809,7 @@ pub(crate) fn run_paid_job(input: PaidJobInput<'_>) -> PaidOutcome {
                         Some(cost),
                         Some(ErrorInfo::new(ErrorKind::HarnessError)),
                     );
-                    eprintln!("cai job: paid attempt {calls_made}: invalid base64 response");
+                    missed.push(format!("call {calls_made}: invalid base64 response"));
                     continue;
                 }
             },
@@ -1798,7 +1825,7 @@ pub(crate) fn run_paid_job(input: PaidJobInput<'_>) -> PaidOutcome {
                     Some(cost),
                     Some(ErrorInfo::new(ErrorKind::HarnessError)),
                 );
-                eprintln!("cai job: paid attempt {calls_made}: response carried no content");
+                missed.push(format!("call {calls_made}: response carried no content"));
                 continue;
             }
         };
@@ -1819,6 +1846,10 @@ pub(crate) fn run_paid_job(input: PaidJobInput<'_>) -> PaidOutcome {
                             None,
                         );
                         stop_guard.complete();
+                        // Of a job that completes the misses are said here only.
+                        for line in &missed {
+                            eprintln!("cai job: {line}");
+                        }
                         if input.seed.is_some() {
                             eprintln!("cai job: not checked: seed");
                         }
@@ -1828,6 +1859,7 @@ pub(crate) fn run_paid_job(input: PaidJobInput<'_>) -> PaidOutcome {
                         return PaidOutcome {
                             execution: "completed",
                             failure_class: "none",
+                            reason: None,
                             maker: Some(cand.maker.clone()),
                             model: Some(cand.model.clone()),
                             session_id: Some(input.job_id.to_owned()),
@@ -1848,9 +1880,9 @@ pub(crate) fn run_paid_job(input: PaidJobInput<'_>) -> PaidOutcome {
                             Some(cost),
                             Some(ErrorInfo::new(ErrorKind::HarnessError)),
                         );
-                        eprintln!("cai job: cannot store paid output: {e:#}");
                         return PaidOutcome::failed(
                             "harness",
+                            format!("cannot store paid output: {e:#}"),
                             Some(cand.maker.clone()),
                             Some(cand.model.clone()),
                             Some(spent_microusd),
@@ -1869,7 +1901,7 @@ pub(crate) fn run_paid_job(input: PaidJobInput<'_>) -> PaidOutcome {
                         Some(cost),
                         Some(ErrorInfo::new(ErrorKind::GateFailed)),
                     );
-                    eprintln!("cai job: paid attempt {calls_made}: {why}");
+                    missed.push(format!("call {calls_made}: {why}"));
                 }
             }
         } else {
@@ -1890,6 +1922,10 @@ pub(crate) fn run_paid_job(input: PaidJobInput<'_>) -> PaidOutcome {
                                 None,
                             );
                             stop_guard.complete();
+                            // Of a job that completes the misses are said here only.
+                            for line in &missed {
+                                eprintln!("cai job: {line}");
+                            }
                             if input.seed.is_some() {
                                 eprintln!("cai job: not checked: seed");
                             }
@@ -1901,6 +1937,7 @@ pub(crate) fn run_paid_job(input: PaidJobInput<'_>) -> PaidOutcome {
                             return PaidOutcome {
                                 execution: "completed",
                                 failure_class: "none",
+                                reason: None,
                                 maker: Some(cand.maker.clone()),
                                 model: Some(cand.model.clone()),
                                 session_id: Some(input.job_id.to_owned()),
@@ -1921,9 +1958,9 @@ pub(crate) fn run_paid_job(input: PaidJobInput<'_>) -> PaidOutcome {
                                 Some(cost),
                                 Some(ErrorInfo::new(ErrorKind::HarnessError)),
                             );
-                            eprintln!("cai job: cannot write the answer: {e}");
                             return PaidOutcome::failed(
                                 "harness",
+                                format!("cannot write the answer: {e}"),
                                 Some(cand.maker.clone()),
                                 Some(cand.model.clone()),
                                 Some(spent_microusd),
@@ -1943,7 +1980,7 @@ pub(crate) fn run_paid_job(input: PaidJobInput<'_>) -> PaidOutcome {
                         Some(cost),
                         Some(ErrorInfo::new(ErrorKind::HarnessError)),
                     );
-                    eprintln!("cai job: paid attempt {calls_made}: empty or non-text answer");
+                    missed.push(format!("call {calls_made}: empty or non-text answer"));
                 }
             }
         }
@@ -1951,6 +1988,7 @@ pub(crate) fn run_paid_job(input: PaidJobInput<'_>) -> PaidOutcome {
 
     PaidOutcome::failed(
         "harness",
+        missed.join("; "),
         last_maker,
         last_model,
         (calls_made > 0).then_some(spent_microusd),

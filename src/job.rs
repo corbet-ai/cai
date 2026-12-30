@@ -5,7 +5,11 @@
 //! refused with a `no_offer` result, and every input file is opened without
 //! following a symlink below the request directory, hash-checked, and
 //! copied. Only then is a harness started, always through the cage.
+//!
+//! A result that is not `completed` always carries a `reason`, the same line that
+//! goes to stderr: whoever sent the order reads the result file, not our output.
 
+use std::collections::BTreeMap;
 use std::io::{Read as _, Write as _};
 use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
@@ -14,6 +18,8 @@ use std::process::ExitCode;
 use anyhow::{Context, Result, bail};
 use cai_m::{Catalog, Order, OrderType, PriceLimit, Zone};
 use caih::error::ErrorKind;
+use caip::KindProfile;
+use caip::prompt::{PromptLimits, PromptSheet};
 use cais::Ledger;
 use serde::Deserialize as _;
 use serde_json::{Value, json};
@@ -24,6 +30,7 @@ use crate::approval::{
     parse_usd_to_microusd,
 };
 use crate::job_files::{Folders, Want};
+use crate::run::AttemptOutcome;
 
 /// Settings for `cai job` passed from `main.rs`.
 pub struct JobArgs {
@@ -37,7 +44,9 @@ pub struct JobArgs {
     pub catalog: Catalog,
     pub ledger: Ledger,
     pub harnesses: Vec<caih::HarnessCard>,
-    pub launcher_dirs: std::collections::BTreeMap<String, PathBuf>,
+    /// Folder of the prompt sheets: what is known of the limits of a model.
+    pub prompt_sheets: PathBuf,
+    pub launcher_dirs: BTreeMap<String, PathBuf>,
     pub repo_root: Option<PathBuf>,
     pub order_id: String,
 }
@@ -194,7 +203,11 @@ fn parse_request(value: &Value) -> Result<JobRequest> {
         step: s("step")?,
         request_id: s("request_id")?,
         kind: s("kind")?,
-        tier: get("tier").and_then(Value::as_str).map(str::to_owned),
+        // Empty is the same as absent: the kind's default tier.
+        tier: get("tier")
+            .and_then(Value::as_str)
+            .filter(|t| !t.is_empty())
+            .map(str::to_owned),
         wait: s("wait")?,
         deadline: get("deadline").and_then(Value::as_str).map(str::to_owned),
         zone: s("zone")?,
@@ -241,6 +254,76 @@ fn base_result(req: &JobRequest, job_id: &str, execution: &str, failure: &str) -
     })
 }
 
+/// The result of a job that did not complete, with its `reason`: one line, whatever `why` holds.
+fn not_completed(
+    req: &JobRequest,
+    job_id: &str,
+    execution: &str,
+    failure: &str,
+    why: &str,
+) -> Value {
+    let reason = why.split_whitespace().collect::<Vec<_>>().join(" ");
+    eprintln!("cai job: {reason}");
+    let mut result = base_result(req, job_id, execution, failure);
+    result["reason"] = json!(reason);
+    result
+}
+
+/// Why one attempt failed, in words of our own: what a harness wrote never gets here.
+fn why_failed(outcome: &AttemptOutcome) -> String {
+    let rec = &outcome.record;
+    let Some(error) = &rec.error else {
+        return outcome
+            .why
+            .clone()
+            .unwrap_or_else(|| "it left no result".to_owned());
+    };
+    match (&outcome.why, error.kind, error.exit_code) {
+        (Some(why), _, _) => why.clone(),
+        (None, ErrorKind::TimedOut, _) => format!("{error} after {:.0} s", rec.seconds),
+        // `caih`'s cage ends with 125 when it refuses; the harness has not run then.
+        (None, ErrorKind::NonZeroExit, Some(125)) => {
+            format!("{error}, the code of a cage that refuses to start")
+        }
+        _ => error.to_string(),
+    }
+}
+
+/// The failed attempts, one line each. With several each one is named, since the result itself
+/// names the model of the last one only.
+fn failed_attempts(outcomes: &[AttemptOutcome]) -> Vec<String> {
+    let failed = outcomes.iter().filter(|o| !o.record.pass);
+    failed
+        .map(|o| match outcomes.len() {
+            1 => why_failed(o),
+            _ => format!(
+                "attempt {} ({}): {}",
+                o.record.attempt,
+                o.record.model,
+                why_failed(o)
+            ),
+        })
+        .collect()
+}
+
+/// The limits in the sheet that answers for this kind, model and access, if there is one.
+fn limits_of<'s>(
+    sheets: &'s BTreeMap<String, PromptSheet>,
+    kind: &str,
+    model: &str,
+    access: &str,
+) -> Option<&'s PromptLimits> {
+    sheets
+        .values()
+        .find(|s| {
+            s.kinds.iter().any(|k| k == kind)
+                && s.answers
+                    .iter()
+                    .any(|a| a.model == model && a.access == access)
+        })
+        .map(|s| &s.limits)
+}
+
 /// Run one job. Exit 0 completed, 1 a result was written with anything else,
 /// 2 a refused request (no result).
 pub fn run(args: JobArgs) -> Result<ExitCode> {
@@ -253,6 +336,7 @@ pub fn run(args: JobArgs) -> Result<ExitCode> {
         mut catalog,
         ledger,
         harnesses,
+        prompt_sheets,
         launcher_dirs,
         repo_root,
         order_id,
@@ -403,19 +487,16 @@ pub fn run(args: JobArgs) -> Result<ExitCode> {
         };
         Ok(ExitCode::from(code))
     };
+    let no_offer = |why: &str| not_completed(&req, &job_id, "no_offer", "none", why);
 
     // Money: without CAI_APPROVAL_URL, paid work is not possible yet.
     if req.price_limit != JobPriceLimit::None && approval_url.is_none() {
-        eprintln!("cai job: paid work is not possible yet");
-        let result = base_result(&req, &job_id, "no_offer", "none");
-        return finish(&result);
+        return finish(&no_offer("paid work is not possible yet"));
     }
 
     // Repository work is not possible yet.
     if req.has_workspace || req.has_repository {
-        eprintln!("cai job: work in a repository is not possible yet");
-        let result = base_result(&req, &job_id, "no_offer", "none");
-        return finish(&result);
+        return finish(&no_offer("work in a repository is not possible yet"));
     }
 
     // Zone: a zone cai's Zone does not know gives no_offer, never a weaker zone.
@@ -423,36 +504,63 @@ pub fn run(args: JobArgs) -> Result<ExitCode> {
         "public" => Zone::Public,
         "private" => Zone::Private,
         "confidential" => Zone::Confidential,
-        other => {
-            eprintln!("cai job: unknown zone {other:?}");
-            let result = base_result(&req, &job_id, "no_offer", "none");
-            return finish(&result);
-        }
+        other => return finish(&no_offer(&format!("unknown zone {other:?}"))),
     };
 
     // Unknown kind or tier gives no_offer.
     let Some(kind) = catalog.kinds.get_mut(&req.kind) else {
-        eprintln!("cai job: unknown kind {:?}", req.kind);
-        let result = base_result(&req, &job_id, "no_offer", "none");
-        return finish(&result);
+        return finish(&no_offer(&format!("unknown kind {:?}", req.kind)));
     };
     if let Some(tier) = &req.tier
         && !kind.tiers.iter().any(|t| &t.id == tier)
     {
-        eprintln!("cai job: unknown tier {tier:?}");
-        let result = base_result(&req, &job_id, "no_offer", "none");
-        return finish(&result);
+        let known: Vec<&str> = kind.tiers.iter().map(|t| t.id.as_str()).collect();
+        let why = format!("unknown tier {tier:?}, the kind has {}", known.join(", "));
+        return finish(&no_offer(&why));
     }
+    let none_left = |kind: &KindProfile| kind.tiers.iter().all(|t| t.candidates.is_empty());
     // A named model is that model or nothing: the others are not even candidates.
     if let Some(model) = &req.model {
         for tier in &mut kind.tiers {
             tier.candidates.retain(|c| &c.model == model);
         }
+        if none_left(kind) {
+            let why = format!("model {model:?} is not offered for kind {:?}", req.kind);
+            return finish(&no_offer(&why));
+        }
     }
-    if req.want.as_ref().is_some_and(|w| !w.can_be_checked()) {
-        eprintln!("cai job: none of the wanted media types can be checked");
-        let result = base_result(&req, &job_id, "no_offer", "none");
-        return finish(&result);
+    // Neither is an offer that cannot make what is wanted. The finished file would show it, but
+    // only after a minute and a piece of the quota, and every time again.
+    let mut out_of_reach: Vec<String> = Vec::new();
+    if let Some(want) = &req.want {
+        if !want.can_be_checked() {
+            return finish(&no_offer("none of the wanted media types can be checked"));
+        }
+        // The limits only save a try, so work goes on without them.
+        let sheets = caip::prompt::load_sheets(&prompt_sheets, &catalog.kinds_vocab)
+            .unwrap_or_else(|e| {
+                eprintln!("cai job: the limits of the models are not known: {e:#}");
+                BTreeMap::new()
+            });
+        for tier in &mut kind.tiers {
+            tier.candidates.retain(|c| {
+                // A candidate that names no access is left to the check of the finished file.
+                let access = c.access.as_deref().unwrap_or_default();
+                let why = limits_of(&sheets, &req.kind, &c.model, access)
+                    .and_then(|limits| want.out_of_reach(limits));
+                match why {
+                    None => true,
+                    Some(why) => {
+                        out_of_reach.push(format!("{} by {access}: {why}", c.model));
+                        false
+                    }
+                }
+            });
+        }
+        if none_left(kind) && !out_of_reach.is_empty() {
+            let why = format!("no offer can make it: {}", out_of_reach.join("; "));
+            return finish(&no_offer(&why));
+        }
     }
 
     let mut brief_for_model = String::from_utf8_lossy(&brief_bytes).into_owned();
@@ -530,7 +638,7 @@ pub fn run(args: JobArgs) -> Result<ExitCode> {
         answer_gate: true,
     };
 
-    let mut outcomes: Vec<crate::run::AttemptOutcome> = Vec::new();
+    let mut outcomes: Vec<AttemptOutcome> = Vec::new();
     let records = crate::run::execute_with_outcomes(
         &catalog,
         &ledger,
@@ -570,7 +678,12 @@ pub fn run(args: JobArgs) -> Result<ExitCode> {
                     seed: req.seed,
                     wanted_file: &wanted_file,
                 });
-                let mut result = base_result(&req, &job_id, paid.execution, paid.failure_class);
+                let mut result = match &paid.reason {
+                    None => base_result(&req, &job_id, paid.execution, paid.failure_class),
+                    Some(why) => {
+                        not_completed(&req, &job_id, paid.execution, paid.failure_class, why)
+                    }
+                };
                 if let Some(maker) = paid.maker {
                     result["maker"] = json!(maker);
                 }
@@ -600,30 +713,39 @@ pub fn run(args: JobArgs) -> Result<ExitCode> {
                 }
                 return finish(&result);
             }
-            eprintln!("cai job: {e:#}");
-            let mut result = base_result(&req, &job_id, "no_offer", "none");
+            let mut why = format!("{e:#}");
+            if !out_of_reach.is_empty() {
+                why.push_str(&format!("; cannot make it: {}", out_of_reach.join("; ")));
+            }
+            let mut result = no_offer(&why);
             if let Some(at) = &none.retry_at {
                 result["retry_after"] = json!(at);
             }
             return finish(&result);
         }
-        eprintln!("cai job: {e:#}");
     }
     let interrupted = records
         .as_ref()
         .is_err_and(|e| e.is::<crate::run::InterruptedError>());
+    // Everything that went wrong, for `reason`. On a job that completes after all it is said on
+    // stderr only.
+    let mut trouble = if interrupted {
+        // What the signal cut off has no reason of its own.
+        Vec::new()
+    } else {
+        failed_attempts(&outcomes)
+    };
+    if let Err(e) = &records {
+        trouble.push(format!("{e:#}"));
+    }
 
     let now = cais::now_secs();
     // The last attempt that ran; one that could not start is in the journal only.
     let last = outcomes.last();
     let Some(outcome) = last else {
         // Nothing ran: nothing was spent or reported.
-        let mut result = base_result(
-            &req,
-            &job_id,
-            if interrupted { "cancelled" } else { "failed" },
-            "harness",
-        );
+        let execution = if interrupted { "cancelled" } else { "failed" };
+        let mut result = not_completed(&req, &job_id, execution, "harness", &trouble.join("; "));
         result["usage"] =
             json!({"tokens_in": null, "tokens_out": null, "tokens_cached": null, "cost": null});
         return finish(&result);
@@ -641,14 +763,14 @@ pub fn run(args: JobArgs) -> Result<ExitCode> {
                     "media_type": "text/plain",
                 }));
             }
-            Err(e) => eprintln!("cai job: cannot write the answer: {e}"),
+            Err(e) => trouble.push(format!("cannot write the answer: {e}")),
         }
     }
     let mut outputs = None;
     if let Some(accepted) = &folders.accepted {
         match accepted.store(&out) {
             Ok(list) => outputs = Some(list),
-            Err(e) => eprintln!("cai job: {e:#}"),
+            Err(e) => trouble.push(format!("{e:#}")),
         }
     }
     let done = output.is_some() || outputs.is_some();
@@ -662,7 +784,14 @@ pub fn run(args: JobArgs) -> Result<ExitCode> {
     } else {
         ("failed", kind.map_or("harness", failure_class))
     };
-    let mut result = base_result(&req, &job_id, execution, failure);
+    let mut result = if done {
+        for line in &trouble {
+            eprintln!("cai job: {line}");
+        }
+        base_result(&req, &job_id, execution, failure)
+    } else {
+        not_completed(&req, &job_id, execution, failure, &trouble.join("; "))
+    };
     result["maker"] = json!(rec.maker);
     // What the harness says it ran; the name in our declarations may be an alias.
     let said = |s: &Option<String>| s.clone().filter(|s| !s.trim().is_empty());

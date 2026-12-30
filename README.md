@@ -67,10 +67,17 @@ earlier one left. The answer of a completed run lands in `DIR/answer.txt`. The j
 (`runs.jsonl` in the state directory) records every attempt with the request's `order_id`,
 `slice_id`, and `request_id`, and never the answer. Free
 and plan offers come first; paid work needs a person's yes (below). Work in
-a repository, an unknown kind or an unknown tier get a `no_offer` result. `model` asks for
+a repository, an unknown kind or an unknown tier get a `no_offer` result. No tier, or an empty
+one, is the default tier of the kind. `model` asks for
 that model or `no_offer`. The result names the model and the usage of the last attempt; the
 journal has them all. Exit 0 when completed, 1 when a result was written with
 anything else, 2 when nothing ran and there is no result.
+
+A result that is not `completed` says why in `reason`: one line in our own words, the same that
+goes to standard error. Without an offer it names what speaks against each one, after failed
+attempts what each of them missed, with the measured value and the wanted one
+(`aspect: 864x1152, wanted 4:5; min_width: 864, wanted 1080`). Nothing a model or its harness
+wrote is repeated there.
 
 Paid work: a request with a `price_limit` for which no free or plan offer is left becomes a
 question to an approval service (`CAI_APPROVAL_URL`, this computer only; the caller's secret in
@@ -91,7 +98,10 @@ MP3, WAV, FLAC, OGG, MP4, WebM). Checked besides: for pictures `aspect` (within 
 5%). `seed`, `tempo`, `sound`, `language`, `voice`, the size of film and the length of MP3, OGG,
 MP4 and WebM are asked for in words only and not checked. On a completed job, every wish that
 was not checked is named on standard error, one line each (`cai job: not checked: <name>`), as
-the result contract has no field for it. Accepted files land in `DIR/files/` under plain
+the result contract has no field for it. What a model can never make is not tried: where its
+prompt sheet lists the shapes it makes, and their sizes, an order for another shape or for other
+pixels passes that offer over, and is `no_offer` at once when none is left. A limit that is not
+known holds nobody back. Accepted files land in `DIR/files/` under plain
 names and are listed in `outputs` with what was measured. If none of `media_types` can be
 recognised, the answer is `no_offer`. `seed` is put into the brief, but no harness reports one
 yet, so no result claims it. The failure class `refused` is not produced yet: no harness answer
@@ -121,8 +131,9 @@ files only: no model is started, no quota read, nothing written.
 `MODEL` is a model or the beginning of its name. `--kind K` alone answers another question: who
 can do this kind of work now, in the order `cai` would try them. `--json` is for programs. There
 `model` is the name to put into an order and `reader` the model that reads the text in the end;
-the two differ where a driver hands the text on. `offered` says whether it can be ordered now.
-No rules is an empty list; an unknown kind or model ends with exit 2.
+the two differ where a driver hands the text on. `offered` says whether an offer leads there.
+`limits` are the known ones only, among them `aspects`, the shapes a picture can have, and
+`sizes`, the pixels a shape comes in. No rules is an empty list; an unknown kind or model ends with exit 2.
 
 ## Observation
 

@@ -672,6 +672,9 @@ fn run_cli(cli: Cli) -> Result<ExitCode> {
                 catalog: cat,
                 ledger,
                 harnesses,
+                prompt_sheets: cli
+                    .prompt_sheets
+                    .unwrap_or_else(|| cli.profiles.join("prompt")),
                 launcher_dirs,
                 repo_root: repo_root.map(PathBuf::from),
                 order_id,

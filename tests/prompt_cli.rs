@@ -582,14 +582,14 @@ prompt_chars = 500
 }
 
 #[test]
-fn cli_version_is_0_3_0() {
+fn version_names_the_crate_version() {
     let out = Command::new(CAI_BIN)
         .arg("--version")
         .output()
         .expect("run");
     assert!(out.status.success());
     let ver = String::from_utf8_lossy(&out.stdout);
-    assert!(ver.contains("0.3.0"), "{ver}");
+    assert_eq!(ver.trim(), concat!("cai ", env!("CARGO_PKG_VERSION")));
 }
 
 #[test]
@@ -643,4 +643,39 @@ fn a_beginning_of_a_name_and_no_kind_show_every_sheet_that_fits() {
         text.contains("  - Say it plainly.\n    https://example.invalid/example-image-1\n"),
         "{text}"
     );
+    assert!(!text.contains("limits"), "{text}");
+    let text = fx.run(&["prompt", "rules", "other-1"]);
+    let text = String::from_utf8(text.stdout).expect("utf-8");
+    assert!(
+        text.starts_with("other-1 (text-to-image; not offered;"),
+        "{text}"
+    );
+}
+
+#[test]
+fn the_known_limits_are_shown_in_one_line() {
+    let fx = Fixture::new(None);
+    fx.write_sheet(
+        "example-image-1",
+        r#"
+schema = 1
+reader = "example-image-1"
+read = "2026-12-30"
+kinds = ["text-to-image"]
+answers = [{ model = "example-driver-1", access = "example-alt" }]
+
+[limits]
+prompt_chars = 1500
+inputs = 3
+aspects = ["1:1", "3:4"]
+sizes = { "3:4" = "864x1152" }
+media_types = ["image/jpeg", "image/png"]
+seconds = [4, 8]
+"#,
+    );
+    let text = fx.run(&["prompt", "rules", "--kind", "text-to-image"]);
+    let text = String::from_utf8(text.stdout).expect("utf-8");
+    let line = "\n  limits: 1500 characters; 3 inputs; shapes 1:1, 3:4 (864x1152); \
+                gives image/jpeg or image/png; 4 or 8 seconds\n";
+    assert!(text.contains(line), "{text}");
 }

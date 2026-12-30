@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use caih::error::{ErrorInfo, ErrorKind};
+use caip::prompt::PromptLimits;
 use caiu::RunRecord;
 use rustix::fs::{Dir, Mode, OFlags, open, openat};
 use serde::Deserialize;
@@ -91,38 +92,84 @@ impl Want {
         out
     }
 
-    /// What is wrong with a file, as far as it can be measured.
-    fn miss(&self, m: &Measured) -> Option<&'static str> {
+    /// Every wish a file misses, as far as it can be measured, each as
+    /// `<field of want>: <measured>, wanted <asked for>`. All of them and not the first only: who
+    /// orders again has to know the whole distance.
+    fn misses(&self, m: &Measured) -> Vec<String> {
         if !self.media_types.iter().any(|t| t == m.media_type) {
-            return Some("a file has a media type that was not asked for");
+            // Of another type nothing else can be compared.
+            let wanted = self.media_types.join(" or ");
+            return vec![format!("media_types: {}, wanted {wanted}", m.media_type)];
         }
-        if m.media_type.starts_with("image/") && m.size.is_none() {
-            return Some("the size of a picture cannot be read from its header");
-        }
-        if let Some((w, h)) = m.size {
-            let (w, h) = (u64::from(w), u64::from(h));
-            let ratio = self.aspect.as_deref().and_then(|a| {
-                let (x, y) = a.split_once(':')?;
-                Some(x.parse::<f64>().ok()? / y.parse::<f64>().ok()?)
-            });
-            if ratio.is_some_and(|r| (w as f64 / h as f64 - r).abs() > r * 0.01) {
-                return Some("a picture has another shape than asked for");
+        let mut missed = match m.size {
+            Some((w, h)) => self.size_misses(w, h),
+            None if m.media_type.starts_with("image/") => {
+                vec!["the size of a picture cannot be read from its header".to_owned()]
             }
-            if self.min_width.is_some_and(|n| w < n) {
-                return Some("a picture is narrower than asked for");
-            }
-            if self.width.is_some_and(|n| w != n) || self.height.is_some_and(|n| h != n) {
-                return Some("a picture does not have the exact size asked for");
-            }
-        }
+            None => Vec::new(),
+        };
         if let (Some(want), Some(got)) = (self.seconds, m.seconds)
             && (got - want).abs() > want * 0.05
         {
-            return Some("a file has another length than asked for");
+            missed.push(format!("seconds: {got:.2}, wanted {want}"));
         }
-        None
+        missed
+    }
+
+    /// The part of [`Want::misses`] about pixels, also used for a size that is only expected.
+    fn size_misses(&self, w: u32, h: u32) -> Vec<String> {
+        let mut missed = Vec::new();
+        if let Some(a) = &self.aspect
+            && !ratio(a).is_some_and(|r| same_shape(f64::from(w) / f64::from(h), r))
+        {
+            missed.push(format!("aspect: {w}x{h}, wanted {a}"));
+        }
+        let (w, h) = (u64::from(w), u64::from(h));
+        if let Some(n) = self.min_width.filter(|&n| w < n) {
+            missed.push(format!("min_width: {w}, wanted {n}"));
+        }
+        if let Some(n) = self.width.filter(|&n| w != n) {
+            missed.push(format!("width: {w}, wanted {n}"));
+        }
+        if let Some(n) = self.height.filter(|&n| h != n) {
+            missed.push(format!("height: {h}, wanted {n}"));
+        }
+        missed
+    }
+
+    /// Why a model with these limits can never hand back what is wanted; `None` where it can, or
+    /// where nobody knows. Only shape and size are weighed: they are fixed by the tool that draws.
+    /// The media types in a sheet are only what came back so far, so they turn nobody down.
+    pub(crate) fn out_of_reach(&self, limits: &PromptLimits) -> Option<String> {
+        let makes = limits.aspects.as_deref()?;
+        let (shape, said) = match (&self.aspect, self.width, self.height) {
+            (Some(a), _, _) => (ratio(a)?, a.clone()),
+            // An exact size is a shape too, also where nobody wrote it as one.
+            (None, Some(w), Some(h)) => (w as f64 / h as f64, format!("{w}x{h}")),
+            _ => return None,
+        };
+        let same = |a: &&String| ratio(a).is_some_and(|r| same_shape(r, shape));
+        let Some(aspect) = makes.iter().find(same) else {
+            return Some(format!("no shape {said}, only {}", makes.join(", ")));
+        };
+        let (w, h) = limits.size_of(aspect)?;
+        let missed = self.size_misses(w, h);
+        (!missed.is_empty()).then(|| format!("{aspect} comes as {w}x{h}: {}", missed.join("; ")))
     }
 }
+
+/// `16:9` as a number.
+fn ratio(aspect: &str) -> Option<f64> {
+    let (x, y) = aspect.split_once(':')?;
+    Some(x.parse::<f64>().ok()? / y.parse::<f64>().ok()?)
+}
+
+/// One percent apart is the same shape: whole pixels seldom hit one exactly.
+fn same_shape(got: f64, want: f64) -> bool {
+    (got - want).abs() <= want * 0.01
+}
+
+const NO_TYPE: &str = "a file has no media type that is recognised";
 
 /// What a file's own bytes say.
 #[derive(Debug, PartialEq)]
@@ -323,8 +370,8 @@ struct Found {
 }
 
 /// Read what lies in `work/files`. The error is why the attempt missed; it never
-/// repeats anything the harness wrote.
-fn collect(work: &Path, want: &Want) -> std::result::Result<Vec<Found>, &'static str> {
+/// repeats anything the harness wrote (a file is named by its place, not by its name).
+fn collect(work: &Path, want: &Want) -> std::result::Result<Vec<Found>, String> {
     const GONE: &str = "the folder files/ is missing, a link, or cannot be read";
     let folder = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let work = open(work, folder, Mode::empty()).map_err(|_| GONE)?;
@@ -337,12 +384,16 @@ fn collect(work: &Path, want: &Want) -> std::result::Result<Vec<Found>, &'static
         }
     }
     if names.len() as u64 != want.count {
-        return Err("files/ does not hold the number of files asked for");
+        let (got, wanted) = (names.len(), want.count);
+        return Err(format!(
+            "count: {got} in the folder files/, wanted {wanted}"
+        ));
     }
     names.sort();
     let mut taken = BTreeSet::new();
     let mut found = Vec::new();
-    for raw in names {
+    let mut missed = Vec::new();
+    for (at, raw) in names.into_iter().enumerate() {
         const ODD: &str = "files/ holds something that is not a plain file of its own";
         // NONBLOCK: a pipe under that name must not hold us up.
         let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
@@ -352,14 +403,16 @@ fn collect(work: &Path, want: &Want) -> std::result::Result<Vec<Found>, &'static
         let meta = file.metadata().map_err(|_| ODD)?;
         // A second name means the file may be one from elsewhere.
         if !meta.is_file() || meta.nlink() != 1 {
-            return Err(ODD);
+            return Err(ODD.to_owned());
         }
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes).map_err(|_| ODD)?;
-        let measured = measure(&bytes).ok_or("a file has no media type that is recognised")?;
-        if let Some(why) = want.miss(&measured) {
-            return Err(why);
-        }
+        let measured = measure(&bytes).ok_or(NO_TYPE)?;
+        let of_file = |why: String| match want.count {
+            1 => why,
+            _ => format!("file {}: {why}", at + 1),
+        };
+        missed.extend(want.misses(&measured).into_iter().map(of_file));
         let name = safe_name(&raw, &taken);
         taken.insert(name.clone());
         found.push(Found {
@@ -368,21 +421,26 @@ fn collect(work: &Path, want: &Want) -> std::result::Result<Vec<Found>, &'static
             measured,
         });
     }
-    Ok(found)
+    if missed.is_empty() {
+        Ok(found)
+    } else {
+        Err(missed.join("; "))
+    }
 }
 
 /// Validate raw bytes returned by the approval service against `want` using the
 /// same header inspection and wish checks as harness files.
-pub(crate) fn accept_bytes(
-    bytes: Vec<u8>,
-    want: &Want,
-) -> std::result::Result<Accepted, &'static str> {
+pub(crate) fn accept_bytes(bytes: Vec<u8>, want: &Want) -> std::result::Result<Accepted, String> {
     if want.count != 1 {
-        return Err("only a single output file can be accepted from one paid call");
+        return Err(format!(
+            "count: 1 from one paid call, wanted {}",
+            want.count
+        ));
     }
-    let measured = measure(&bytes).ok_or("a file has no media type that is recognised")?;
-    if let Some(why) = want.miss(&measured) {
-        return Err(why);
+    let measured = measure(&bytes).ok_or(NO_TYPE)?;
+    let missed = want.misses(&measured);
+    if !missed.is_empty() {
+        return Err(missed.join("; "));
     }
     let ext = match measured.media_type {
         "image/png" => "png",
@@ -546,11 +604,11 @@ impl crate::run::AttemptHooks for Folders {
         self.fresh()
     }
 
-    fn judge(&mut self, record: &mut RunRecord, answer: &mut Option<String>) {
+    fn judge(&mut self, record: &mut RunRecord, answer: &mut Option<String>) -> Option<String> {
         self.used = true;
         // No gate result: the harness itself failed, so there is nothing to accept.
         let (Some(want), Some(_)) = (&self.want, &record.gate) else {
-            return;
+            return None;
         };
         // For files the files are the answer, so words or no words decide nothing.
         *answer = None;
@@ -561,8 +619,11 @@ impl crate::run::AttemptHooks for Folders {
         record.gate = Some(if pass { "pass" } else { "fail" }.to_owned());
         record.error = (!pass).then(|| ErrorInfo::new(ErrorKind::GateFailed));
         match verdict {
-            Ok(found) => self.accepted = Some(Accepted(found)),
-            Err(why) => eprintln!("cai job: attempt {}: {why}", record.attempt),
+            Ok(found) => {
+                self.accepted = Some(Accepted(found));
+                None
+            }
+            Err(why) => Some(why),
         }
     }
 }

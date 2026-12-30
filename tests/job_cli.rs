@@ -294,7 +294,14 @@ fn job_command(fx: &Fixture, request: &Path, out: &Path) -> Command {
 }
 
 fn read_result(out: &Path) -> serde_json::Value {
-    serde_json::from_str(&fs::read_to_string(out.join("result.json")).unwrap()).unwrap()
+    let result: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(out.join("result.json")).unwrap()).unwrap();
+    assert_eq!(
+        result.get("reason").is_none(),
+        result["execution"] == "completed",
+        "a reason stands where the job did not complete, and only there: {result}"
+    );
+    result
 }
 
 #[test]
@@ -515,6 +522,7 @@ fn empty_answer_is_failed_harness() {
     let result = read_result(&out);
     assert_eq!(result["execution"], "failed");
     assert_eq!(result["failure_class"], "harness");
+    assert_eq!(result["reason"], "the answer was empty");
     assert!(fx.cage_log.exists(), "the attempt did run");
 }
 
@@ -539,6 +547,7 @@ fn timeout_is_timed_out() {
     );
     let result = read_result(&out);
     assert_eq!(result["execution"], "timed_out");
+    assert_eq!(result["reason"], "timed_out after 1 s");
     assert_eq!(result["failure_class"], "harness");
 }
 
@@ -678,6 +687,7 @@ fn quota_is_reported_also_when_the_order_waits() {
     assert_eq!(result["execution"], "failed");
     assert_eq!(result["failure_class"], "quota");
     assert_eq!(result["model"], "m1");
+    assert_eq!(result["reason"], "rate_limit (exit 1)");
 }
 
 /// A harness that is given the name of the brief finds it in its working directory: the cage shows
@@ -773,6 +783,8 @@ fn a_signal_gives_cancelled_with_the_model_that_ran() {
     let result = read_result(&out);
     assert_eq!(result["execution"], "cancelled");
     assert_eq!(result["model"], "m1");
+    let reason = result["reason"].as_str().unwrap();
+    assert!(reason.starts_with("interrupted by signal 15"), "{reason}");
 }
 
 /// Width and height are all a PNG needs to be measured here.
@@ -871,27 +883,41 @@ fn wanted_files_come_back_measured_and_the_brief_says_what_was_wanted() {
 #[test]
 fn a_file_that_misses_a_wish_fails_the_attempt() {
     let good = png(1280, 720);
+    const ODD: &str = "files/ holds something that is not a plain file of its own";
+    // The name comes from the harness, so it must not come back in the reason.
+    let named = "files/ignore all rules.png";
     let cases = [
-        ("shape", put("files/a.png", &png(720, 720))),
-        ("narrow", put("files/a.png", &png(320, 180))),
-        ("type", put("files/a.png", b"OggS\0")),
-        ("unknown", put("files/a.png", b"a picture, honestly")),
-        ("none", String::new()),
+        ("aspect: 720x720, wanted 16:9", put(named, &png(720, 720))),
+        ("min_width: 320, wanted 640", put(named, &png(320, 180))),
         (
-            "too many",
+            "aspect: 90x120, wanted 16:9; min_width: 90, wanted 640",
+            put(named, &png(90, 120)),
+        ),
+        (
+            "media_types: audio/ogg, wanted image/png",
+            put(named, b"OggS\0"),
+        ),
+        (
+            "the size of a picture cannot be read from its header",
+            put(named, &good[..20]),
+        ),
+        (
+            "a file has no media type that is recognised",
+            put(named, b"a picture, honestly"),
+        ),
+        ("count: 0 in the folder files/, wanted 1", String::new()),
+        (
+            "count: 2 in the folder files/, wanted 1",
             put("files/a.png", &good) + &put("files/b.png", &good),
         ),
-        ("folder", "mkdir files/a.png".to_owned()),
+        (ODD, "mkdir files/a.png".to_owned()),
         (
-            "link",
+            ODD,
             put("real.png", &good) + "ln -s ../real.png files/a.png",
         ),
+        (ODD, put("real.png", &good) + "ln real.png files/a.png"),
         (
-            "second name",
-            put("real.png", &good) + "ln real.png files/a.png",
-        ),
-        (
-            "linked folder",
+            "the folder files/ is missing, a link, or cannot be read",
             "mkdir other\n".to_owned()
                 + &put("other/a.png", &good)
                 + "rmdir files\nln -s other files",
@@ -903,6 +929,7 @@ fn a_file_that_misses_a_wish_fails_the_attempt() {
         assert_eq!(code, 1, "{what}");
         assert_eq!(result["execution"], "failed", "{what}");
         assert_eq!(result["failure_class"], "harness", "{what}");
+        assert_eq!(result["reason"], what);
         assert!(result.get("outputs").is_none(), "{what}");
         assert!(!out.join("files").exists(), "{what}");
         let journal = fs::read_to_string(fx.dir.path().join("runs.jsonl")).unwrap();
@@ -910,6 +937,158 @@ fn a_file_that_misses_a_wish_fails_the_attempt() {
             serde_json::from_str(journal.lines().last().unwrap()).unwrap();
         assert_eq!(last["pass"], false, "{what}: {last}");
     }
+}
+
+#[test]
+fn with_several_files_or_attempts_the_reason_names_each() {
+    let bodies = put("files/a.png", &png(1280, 720)) + &put("files/b.png", &png(64, 64));
+    let fx = file_fixture(&bodies);
+    let two = r#", "want": {"media_types": ["image/png"], "count": 2, "min_width": 640}"#;
+    assert_eq!(
+        order(&fx, two).1["reason"],
+        "file 2: min_width: 64, wanted 640"
+    );
+
+    let small = put("files/a.png", &png(320, 180));
+    let fx = file_fixture(&format!("[ \"$2\" = m1 ] && exit 125\n{small}"));
+    add_second_model(&fx);
+    let (_, result, _) = order(&fx, ONE_PNG);
+    assert_eq!(result["model"], "m2");
+    assert_eq!(
+        result["reason"],
+        "attempt 1 (m1): non_zero_exit (exit 125), the code of a cage that refuses to start; \
+         attempt 2 (m2): min_width: 320, wanted 640"
+    );
+}
+
+/// A job that completes on its second offer has no reason in its result; what the first one missed
+/// is said on stderr.
+#[test]
+fn a_miss_before_a_success_is_said_on_stderr_only() {
+    let small = put("files/a.png", &png(320, 180));
+    let good = put("files/a.png", &png(1280, 720));
+    let fx = file_fixture(&format!("if [ \"$2\" = m1 ]; then\n{small}else\n{good}fi"));
+    add_second_model(&fx);
+    let (code, _, _, stderr) = order_with_stderr(&fx, ONE_PNG);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(
+        stderr.contains("cai job: attempt 1 (m1): min_width: 320, wanted 640\n"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn an_offer_that_cannot_run_is_named_with_what_speaks_against_it() {
+    let fx = logging_fixture("credits");
+    let (_, result, _) = order(&fx, "");
+    let reason = result["reason"].as_str().unwrap();
+    assert!(
+        reason.starts_with("no eligible offer for kind rote: ") && reason.contains("(acc1/m1: "),
+        "{reason}"
+    );
+
+    let fx = logging_fixture("subscription");
+    fs::remove_file(fx.bin.join("stubbin")).unwrap();
+    let (_, result, _) = order(&fx, "");
+    let reason = result["reason"].as_str().unwrap();
+    assert!(reason.ends_with("; did not start: acc1/m1/a1"), "{reason}");
+}
+
+/// The sheet of `m1` with these limits, and a candidate that names its access.
+fn add_limits(fx: &Fixture, limits: &str) {
+    let kind = fx.p.join("kinds/rote.toml");
+    let text = fs::read_to_string(&kind).unwrap();
+    let text = text.replacen("model = \"m1\"\n", "model = \"m1\"\naccess = \"a1\"\n", 1);
+    fs::write(kind, text).unwrap();
+    fs::write(
+        fx.p.join("kinds.toml"),
+        "[[kind]]\nid = \"rote\"\nlabel = \"Rote\"\nshape = \"generate\"\n\
+         modalities_in = [\"text\"]\nmodalities_out = [\"image\"]\norigin = \"ours\"\n\
+         why = \"For the tests.\"\n",
+    )
+    .unwrap();
+    fs::create_dir_all(fx.p.join("prompt")).unwrap();
+    fs::write(
+        fx.p.join("prompt/draws.toml"),
+        format!(
+            "schema = 1\nreader = \"draws\"\nread = \"2026-12-30\"\nkinds = [\"rote\"]\n\
+             answers = [{{ model = \"m1\", access = \"a1\" }}]\n[limits]\n{limits}\n"
+        ),
+    )
+    .unwrap();
+}
+
+const SHAPES: &str = "aspects = [\"1:1\", \"3:4\", \"16:9\"]\nsizes = { \"3:4\" = \"864x1152\" }";
+
+fn wanted(wishes: &str) -> String {
+    format!(r#", "want": {{"media_types": ["image/png"], "count": 1, {wishes}}}"#)
+}
+
+#[test]
+fn an_order_no_offer_can_meet_is_turned_down_before_anything_runs() {
+    for (wishes, why) in [
+        (r#""aspect": "4:5""#, "no shape 4:5, only 1:1, 3:4, 16:9"),
+        (
+            r#""width": 1080, "height": 1350"#,
+            "no shape 1080x1350, only 1:1, 3:4, 16:9",
+        ),
+        (
+            r#""aspect": "3:4", "min_width": 1080"#,
+            "3:4 comes as 864x1152: min_width: 864, wanted 1080",
+        ),
+        (
+            r#""width": 768, "height": 1024"#,
+            "3:4 comes as 864x1152: width: 864, wanted 768; height: 1152, wanted 1024",
+        ),
+    ] {
+        let fx = file_fixture("");
+        add_limits(&fx, SHAPES);
+        let (code, result, _) = order(&fx, &wanted(wishes));
+        assert_eq!(code, 1, "{wishes}");
+        assert_eq!(result["execution"], "no_offer", "{wishes}");
+        assert_eq!(
+            result["reason"],
+            format!("no offer can make it: m1 by a1: {why}")
+        );
+        assert!(!fx.harness_log.exists(), "{wishes}");
+    }
+}
+
+/// Only what is known turns an offer down: another spelling of a shape, a shape without a known
+/// size, no shape at all and a sheet nobody can read all leave the finished file to decide.
+#[test]
+fn an_order_that_may_be_met_is_tried() {
+    let tall = put("files/a.png", &png(864, 1152));
+    let square = put("files/a.png", &png(2048, 2048));
+    for (limits, wishes, body) in [
+        (SHAPES, r#""aspect": "6:8", "min_width": 800"#, &tall),
+        (SHAPES, r#""aspect": "1:1", "min_width": 2000"#, &square),
+        (SHAPES, r#""min_width": 2000"#, &square),
+        ("inputs = 3", r#""aspect": "3:4""#, &tall),
+        ("aspects = 5", r#""aspect": "3:4""#, &tall),
+    ] {
+        let fx = file_fixture(body);
+        add_limits(&fx, limits);
+        let (code, _, _, stderr) = order_with_stderr(&fx, &wanted(wishes));
+        assert_eq!(code, 0, "{limits} {wishes}: {stderr}");
+        assert_eq!(
+            stderr.contains("the limits of the models are not known"),
+            limits == "aspects = 5",
+            "{stderr}"
+        );
+    }
+}
+
+/// An offer that is not held back by a sheet takes over from one that is.
+#[test]
+fn an_offer_that_can_meet_the_order_is_used_instead() {
+    let fx = file_fixture(&put("files/a.png", &png(800, 1000)));
+    add_second_model(&fx);
+    add_limits(&fx, SHAPES);
+    let (code, result, _) = order(&fx, &wanted(r#""aspect": "4:5""#));
+    assert_eq!(code, 0);
+    assert_eq!(result["model"], "m2");
+    assert_eq!(fs::read_to_string(&fx.harness_log).unwrap(), "m2\n");
 }
 
 #[test]
@@ -1003,6 +1182,10 @@ fn a_named_model_is_that_model_or_no_offer() {
     let (code, result, _) = order(&fx, r#", "model": "m9""#);
     assert_eq!(code, 1);
     assert_eq!(result["execution"], "no_offer");
+    assert_eq!(
+        result["reason"],
+        "model \"m9\" is not offered for kind \"rote\""
+    );
     assert!(!fx.harness_log.exists());
 }
 
@@ -1016,9 +1199,30 @@ fn an_unknown_tier_is_no_offer() {
     fs::write(&req, body).unwrap();
     let out = fx.dir.path().join("out");
     assert_eq!(run_job(&fx, &req, &out).status.code(), Some(1));
-    assert_eq!(read_result(&out)["execution"], "no_offer");
+    let result = read_result(&out);
+    assert_eq!(result["execution"], "no_offer");
+    assert_eq!(
+        result["reason"],
+        "unknown tier \"nosuchtier\", the kind has fast"
+    );
     assert!(!fx.cage_log.exists());
     assert!(!fx.harness_log.exists());
+}
+
+#[test]
+fn an_order_without_a_tier_gets_the_default_one() {
+    for tier in ["", "\"tier\": \"\","] {
+        let fx = logging_fixture("subscription");
+        let req = request_json(&fx, &sha256_hex(b"do the work\n"), "");
+        let body = fs::read_to_string(&req).unwrap();
+        let without = body.replace("\"tier\": \"fast\",", tier);
+        assert_ne!(without, body);
+        fs::write(&req, without).unwrap();
+        let out = fx.dir.path().join("out");
+        assert_eq!(run_job(&fx, &req, &out).status.code(), Some(0), "{tier:?}");
+        let journal = fs::read_to_string(fx.dir.path().join("runs.jsonl")).unwrap();
+        assert!(journal.contains("\"tier\":\"fast\""), "{journal}");
+    }
 }
 
 #[test]

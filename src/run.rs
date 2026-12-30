@@ -18,7 +18,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use cai_m::{
-    BriefVia, Catalog, Decision, Offer, Order, OrderType, PriceLimit, Zone,
+    BriefVia, Catalog, Decision, Offer, Order, OrderType, PriceLimit, SkippedOffer, Zone,
     match_order_excluding_access, match_target_offer, offer_key_of,
 };
 use caib::case::Case;
@@ -318,7 +318,8 @@ pub trait AttemptHooks {
     /// The folder the next harness runs in, with its `brief.md`.
     fn folder(&mut self) -> Result<PathBuf>;
     /// May turn an attempt that ran into a failed one, or an empty answer into a pass.
-    fn judge(&mut self, record: &mut RunRecord, answer: &mut Option<String>);
+    /// Where it turned one down: why, in words of our own.
+    fn judge(&mut self, record: &mut RunRecord, answer: &mut Option<String>) -> Option<String>;
 }
 
 /// Single entry point in the workspace for starting a model harness. Requires an admitted
@@ -588,9 +589,25 @@ fn select_offer(
         } => Ok(SelectedDecision::Wait {
             tier,
             earliest_reset_at,
-            reason,
+            reason: with_skipped(reason, &plan.skipped),
         }),
-        Decision::NoEligible { reason } => Ok(SelectedDecision::NoEligible { reason }),
+        Decision::NoEligible { reason } => Ok(SelectedDecision::NoEligible {
+            reason: with_skipped(reason, &plan.skipped),
+        }),
+    }
+}
+
+/// `reason` and what spoke against each offer: without it "no eligible offer" leaves open whether
+/// a quota is used up, an account is switched off or nothing was ever declared.
+fn with_skipped(reason: String, skipped: &[SkippedOffer]) -> String {
+    let each: Vec<String> = skipped
+        .iter()
+        .map(|s| format!("{}/{}: {}", s.account, s.model, s.reason))
+        .collect();
+    if each.is_empty() {
+        reason
+    } else {
+        format!("{reason} ({})", each.join("; "))
     }
 }
 
@@ -604,6 +621,8 @@ struct AttemptCtx<'a> {
 /// What a finished attempt reported beyond its journal record.
 #[derive(Debug, Default)]
 struct AttemptExtra {
+    /// Why it failed, where the kind of error in the record does not say it.
+    why: Option<String>,
     answer: Option<String>,
     session_id: Option<String>,
     reported_model: Option<String>,
@@ -1356,11 +1375,11 @@ fn run_attempt<'a>(
             guard,
             exhausted,
             Some(AttemptExtra {
-                answer: None,
                 session_id: parsed.session_id.clone(),
                 reported_model: parsed.model.clone(),
                 retry_after_secs: retry_s,
                 reset_at_epoch: reset_ep,
+                ..AttemptExtra::default()
             }),
         ));
     }
@@ -1380,11 +1399,12 @@ fn run_attempt<'a>(
             guard,
             None,
             Some(AttemptExtra {
-                answer: None,
+                why: Some("its result could not be fetched from the other machine".to_owned()),
                 session_id: parsed.session_id.clone(),
                 reported_model: parsed.model.clone(),
                 retry_after_secs: parsed.retry_after_secs,
                 reset_at_epoch: parsed.reset_at_epoch,
+                ..AttemptExtra::default()
             }),
         ));
     }
@@ -1415,6 +1435,7 @@ fn run_attempt<'a>(
             guard,
             None,
             Some(AttemptExtra {
+                why: (!pass).then(|| "the answer was empty".to_owned()),
                 answer,
                 session_id: parsed.session_id.clone(),
                 reported_model: parsed.model.clone(),
@@ -1468,11 +1489,11 @@ fn run_attempt<'a>(
                 guard,
                 None,
                 Some(AttemptExtra {
-                    answer: None,
                     session_id: parsed.session_id.clone(),
                     reported_model: parsed.model.clone(),
                     retry_after_secs: parsed.retry_after_secs,
                     reset_at_epoch: parsed.reset_at_epoch,
+                    ..AttemptExtra::default()
                 }),
             ))
         }
@@ -1500,6 +1521,9 @@ fn run_attempt<'a>(
 #[derive(Debug)]
 pub struct AttemptOutcome {
     pub record: RunRecord,
+    /// Why it failed, where more is known than the kind of error in the record. In words of our
+    /// own, never the harness's.
+    pub why: Option<String>,
     pub answer: Option<String>,
     pub session_id: Option<String>,
     pub reported_model: Option<String>,
@@ -1563,6 +1587,8 @@ fn execute_with_backend<B: RunBackend>(
     let mut skip: Vec<(String, String)> = Vec::new();
     let mut skip_access: Vec<(String, String, String)> = Vec::new();
     let mut records: Vec<RunRecord> = Vec::new();
+    // Offers whose harness never started: the matcher only knows that they were tried.
+    let mut not_started: Vec<String> = Vec::new();
     let mut attempt: u8 = 0;
     let wait_started = now_secs();
 
@@ -1608,13 +1634,15 @@ fn execute_with_backend<B: RunBackend>(
                     AttemptResult::Ran(mut rec, guard, exhausted, extra) => {
                         let mut extra = extra.unwrap_or_default();
                         if let Some(h) = hooks.as_deref_mut() {
-                            h.judge(&mut rec, &mut extra.answer);
+                            let turned_down = h.judge(&mut rec, &mut extra.answer);
+                            extra.why = turned_down.or(extra.why).filter(|_| !rec.pass);
                         }
                         let passed = rec.pass;
                         // First of all: it ran, and the caller has to know, whatever fails below.
                         if let Some(list) = outcomes.as_deref_mut() {
                             list.push(AttemptOutcome {
                                 record: (*rec).clone(),
+                                why: extra.why,
                                 answer: extra.answer,
                                 session_id: extra.session_id,
                                 reported_model: extra.reported_model,
@@ -1658,6 +1686,7 @@ fn execute_with_backend<B: RunBackend>(
                         if let Some(list) = outcomes.as_deref_mut() {
                             list.push(AttemptOutcome {
                                 record: *rec,
+                                why: None,
                                 answer: None,
                                 session_id: None,
                                 reported_model: None,
@@ -1672,6 +1701,7 @@ fn execute_with_backend<B: RunBackend>(
                         // do NOT count as a failed attempt of this offer in the report
                         // (attempt number is rewound), and move to the next candidate.
                         let _ = append(&opts.runs_path, &rec);
+                        not_started.push(offer_key_of(&offer));
                         if let Some(guard) = guard {
                             obs = backend.settle(guard)?;
                         }
@@ -1796,8 +1826,14 @@ fn execute_with_backend<B: RunBackend>(
             }
             SelectedDecision::NoEligible { reason } => {
                 if records.is_empty() {
+                    let mut said =
+                        format!("no eligible offer for kind {}: {reason}", opts.order.kind);
+                    if !not_started.is_empty() {
+                        said.push_str("; did not start: ");
+                        said.push_str(&not_started.join(", "));
+                    }
                     return Err(NoOffer {
-                        said: format!("no eligible offer for kind {}: {reason}", opts.order.kind),
+                        said,
                         retry_at: None,
                     }
                     .into());
