@@ -1,4 +1,4 @@
-//! `cai job climb`, declared `slot take`, and `cai test run` admission & settlement orchestration.
+//! How an order (`cai job`, `cai job climb`) and a test case (`cai test run`) get a slot, run and end.
 //!
 //! Invariants:
 //! - Structured errors (`ErrorInfo`) only: never write free text from a harness, observer, or
@@ -9,12 +9,11 @@
 //!   reserve EVERY pool on the offer under `state.lock` (where `cai-s` reads the newest balance
 //!   directly from `observe-cache.json`, checks age, subtracts active reservations, and checks
 //!   the declared reserve), then start the harness.
-//! - A quota is read for a candidate whose turn has come, never for all of them beforehand: one
-//!   plan's own command takes up to twenty seconds, and most orders end at the first offer.
-//! - Once a harness was started, settlement is ONE step under `state.lock`: publish the refreshed
-//!   balance OR mark every consumed pool unknown, and ONLY THEN release the reservation(s). If
-//!   neither can be written, the command exits non-zero and the reservation stays. Where nothing
-//!   ran, nothing was drawn: the slots are given back and the last reading still holds.
+//! - A quota is read for a candidate whose turn has come, never for all of them beforehand, and
+//!   never after a run: one plan's own command takes up to 23 seconds, longer than many an answer.
+//! - Once a harness was started, its slots end with it, and their units stay off the plan until it
+//!   is asked again (`cais`). If that cannot be written, the command exits non-zero and the slots
+//!   stay. Where nothing ran, nothing was drawn: the slots are given back.
 //! - A gate runs what the harness wrote, so with a cage it runs in the cage as well.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -278,8 +277,8 @@ impl RunOptions {
 pub use cais::DeclaredTakeOutcome;
 
 /// Reserve `units` on a declared pool using ONLY its declared metadata from `a/`. Everything
-/// (reaping dead holders, reading the newest cached balance, checking age, subtracting active
-/// reservations, checking `protected_reserve`, and granting) runs under `state.lock`.
+/// (reading the newest cached balance, checking its age, taking off what is held and what ended
+/// since, checking `protected_reserve`, and granting) runs under `state.lock`.
 pub fn take_declared_slot(
     catalog: &Catalog,
     ledger: &Ledger,
@@ -307,55 +306,39 @@ pub fn take_declared_slot(
     )
 }
 
-/// Active reservation guard for an admitted harness launch.
-///
-/// Dropping this guard without settling (e.g. during a panic unwind) runs one-step unknown
-/// settlement under `state.lock`: mark every consumed pool unknown FIRST, and ONLY THEN release
-/// the reservations. If `observe-cache.json` cannot be written, the reservations stay.
+/// The slots of an admitted launch. Dropped without a word (an error on the way, a panic), they end
+/// like those of a run: something may have been drawn on them.
 struct SlotGuard<'a> {
     ledger: &'a Ledger,
     ids: Vec<String>,
-    pools: Vec<String>,
-    settled: bool,
 }
 
-impl<'a> SlotGuard<'a> {
-    fn new(ledger: &'a Ledger, ids: Vec<String>, pools: Vec<String>) -> Self {
-        Self {
-            ledger,
-            ids,
-            pools,
-            settled: false,
-        }
+impl SlotGuard<'_> {
+    /// What ran on them has ended. `limit_reached`: the provider said that nothing is left.
+    /// Where that cannot be written the slots stay, and dropping the guard would only fail again.
+    fn end(mut self, limit_reached: bool) -> Result<()> {
+        self.ledger
+            .end(&std::mem::take(&mut self.ids), limit_reached)
     }
 
-    fn mark_settled(&mut self) {
-        self.settled = true;
-    }
-
-    /// Give the slots back without a new reading: nothing was started on them, so nothing was
-    /// drawn from the pools and their last reading still holds. Asking a plan again would cost up
-    /// to twenty seconds for an answer already known.
+    /// Nothing was started on them, so nothing was drawn.
     fn give_back(mut self) -> Result<()> {
-        self.ledger.settle_observations(&[], &[], &self.ids)?;
-        self.mark_settled();
-        Ok(())
+        self.ledger.give_back(&std::mem::take(&mut self.ids))
     }
 }
 
 impl Drop for SlotGuard<'_> {
     fn drop(&mut self) {
-        if !self.settled && !self.ids.is_empty() {
-            let pool_refs: Vec<&str> = self.pools.iter().map(String::as_str).collect();
+        if !self.ids.is_empty() {
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let _ = self.ledger.settle_unknown(&pool_refs, &self.ids);
+                let _ = self.ledger.end(&self.ids, false);
             }));
         }
     }
 }
 
 /// Returned when `cai job climb` or `cai test run` was interrupted by `SIGINT` or `SIGTERM` after
-/// forwarding the signal to the harness's process group, waiting for it, and settling pools unknown.
+/// forwarding the signal to the harness's process group, waiting for it, and ending its slots.
 #[derive(Debug, Clone, Copy)]
 pub struct InterruptedError {
     pub signal: i32,
@@ -363,11 +346,7 @@ pub struct InterruptedError {
 
 impl fmt::Display for InterruptedError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "interrupted by signal {} (harness stopped and pools settled unknown)",
-            self.signal
-        )
+        write!(f, "interrupted by signal {}", self.signal)
     }
 }
 
@@ -451,8 +430,7 @@ pub trait AttemptHooks {
 }
 
 /// Single entry point in the workspace for starting a model harness. Requires an admitted
-/// `SlotGuard` whose reservations record the harness's process group and will be settled under
-/// `state.lock` after execution.
+/// `SlotGuard` whose reservations record the harness's process group and end after it.
 /// `spawned` tells a failed start (nothing ran, nothing spent) from a failure after it.
 fn start_admitted_harness(
     guard: &SlotGuard<'_>,
@@ -465,83 +443,71 @@ fn start_admitted_harness(
     })
 }
 
-fn settle_interrupted(ledger: &Ledger, mut guard: SlotGuard<'_>, signal: i32) -> anyhow::Error {
-    let pool_refs: Vec<&str> = guard.pools.iter().map(String::as_str).collect();
-    let res = ledger.settle_unknown(&pool_refs, &guard.ids);
-    guard.mark_settled();
-    match res {
-        Ok(()) => InterruptedError { signal }.into(),
-        Err(unk_err) => anyhow::Error::new(InterruptedError { signal }).context(format!(
-            "interrupted by signal {signal} and could not mark pools unknown (reservation retained): {unk_err:#}"
+fn end_interrupted(guard: SlotGuard<'_>, signal: i32) -> anyhow::Error {
+    let interrupted = anyhow::Error::new(InterruptedError { signal });
+    match guard.end(false) {
+        Ok(()) => interrupted,
+        Err(e) => interrupted.context(format!(
+            "interrupted by signal {signal}, and its slots could not be freed: {e:#}"
         )),
     }
-}
-
-/// Where a run gets its readings from, and where its slots are settled.
-trait RunBackend {
-    /// The newest reading of each of `pools`, as far as there is one. What this run has read
-    /// already is not read again.
-    fn readings(&mut self, pools: &[String]) -> Result<Vec<PoolObservation>>;
-    /// A waiting order looks again, to see a refill: what was read so far no longer counts.
-    fn look_again(&mut self) -> Result<()>;
-    /// Read what the harness drew from, then release its slots.
-    fn settle(&mut self, guard: SlotGuard<'_>) -> Result<()>;
 }
 
 /// Sleep between two polls of a waiting order.
 const POLL_SECS: u64 = 5;
 
-struct LiveBackend<'a> {
-    ledger: &'a Ledger,
+/// How old the last reading of a plan may be for an order, in seconds, as long as what ended since
+/// cannot have used up much of what was free (`cais` keeps count). Asking takes 3 seconds
+/// (`claude-go usage`) to 23 (`agy usage`), longer than many an answer.
+pub const READING_SECS: u64 = 300;
+
+/// Tells what is left of these pools, and asks the plans whose last reading is older than so many
+/// seconds or no longer serves.
+type Look<'a> = Box<dyn FnMut(&[PoolTarget], u64) -> Result<Vec<PoolObservation>> + 'a>;
+
+/// What a run knows about what is left of the plans, and how it finds out more.
+struct Readings<'a> {
     targets: Vec<PoolTarget>,
+    /// How old a reading may be; 0 = none is good enough.
     max_age_secs: u64,
-    quota_timeout: Option<u64>,
-    repo_root: Option<&'a Path>,
-    /// The readings of this run, by pool.
+    look: Look<'a>,
+    /// What was read for the attempt that is being chosen, by pool.
     read: HashMap<String, PoolObservation>,
 }
 
-impl<'a> LiveBackend<'a> {
-    fn new(
+impl<'a> Readings<'a> {
+    fn new(catalog: &Catalog, max_age_secs: u64, look: Look<'a>) -> Self {
+        Self {
+            targets: catalog.pool_targets(),
+            max_age_secs,
+            look,
+            read: HashMap::new(),
+        }
+    }
+
+    /// Readings of the plans themselves, by the commands their accounts declare.
+    fn live(
         catalog: &Catalog,
         ledger: &'a Ledger,
         max_age_secs: u64,
         quota_timeout: Option<u64>,
         repo_root: Option<&'a Path>,
     ) -> Self {
-        Self {
-            ledger,
-            targets: catalog.pool_targets(),
-            max_age_secs,
-            quota_timeout,
-            repo_root,
-            read: HashMap::new(),
-        }
+        let look = move |targets: &[PoolTarget], max_age_secs| {
+            let seen = ledger.observe_all(targets, max_age_secs, quota_timeout, repo_root)?;
+            Ok(seen.pools)
+        };
+        Self::new(catalog, max_age_secs, Box::new(look))
     }
 
-    fn targets(&self, wanted: impl Fn(&str) -> bool) -> Vec<PoolTarget> {
-        let targets = self.targets.iter();
-        targets.filter(|t| wanted(&t.pool)).cloned().collect()
-    }
-
-    fn keep(&mut self, read: Vec<PoolObservation>) {
-        self.read
-            .extend(read.into_iter().map(|o| (o.pool.clone(), o)));
-    }
-}
-
-impl RunBackend for LiveBackend<'_> {
-    fn readings(&mut self, pools: &[String]) -> Result<Vec<PoolObservation>> {
-        let missing =
-            self.targets(|p| !self.read.contains_key(p) && pools.iter().any(|want| want == p));
+    /// The newest reading of each of `pools`, as far as there is one.
+    fn of(&mut self, pools: &[String]) -> Result<Vec<PoolObservation>> {
+        let mut missing = self.targets.clone();
+        missing.retain(|t| pools.contains(&t.pool) && !self.read.contains_key(&t.pool));
         if !missing.is_empty() {
-            let snap = self.ledger.observe_all(
-                &missing,
-                self.max_age_secs,
-                self.quota_timeout,
-                self.repo_root,
-            )?;
-            self.keep(snap.pools);
+            let seen = (self.look)(&missing, self.max_age_secs)?;
+            self.read
+                .extend(seen.into_iter().map(|o| (o.pool.clone(), o)));
         }
         Ok(pools
             .iter()
@@ -549,114 +515,16 @@ impl RunBackend for LiveBackend<'_> {
             .collect())
     }
 
-    // From here on no reading of before the wait is good enough, however young it is.
-    fn look_again(&mut self) -> Result<()> {
+    /// An attempt has ended: the next one hears anew what is left.
+    fn next_attempt(&mut self) {
+        self.read.clear();
+    }
+
+    /// A waiting order looks again, to see a refill. From here on no reading of before the wait is
+    /// good enough, however young it is.
+    fn look_again(&mut self) {
         self.read.clear();
         self.max_age_secs = 0;
-        Ok(())
-    }
-
-    fn settle(&mut self, mut guard: SlotGuard<'_>) -> Result<()> {
-        let pool_refs: Vec<&str> = guard.pools.iter().map(String::as_str).collect();
-        // Only what the harness drew from has changed.
-        let drawn = self.targets(|p| pool_refs.contains(&p));
-        match self.ledger.settle_refresh(
-            &drawn,
-            &pool_refs,
-            &guard.ids,
-            self.quota_timeout,
-            self.repo_root,
-        ) {
-            Ok(snap) => {
-                guard.mark_settled();
-                self.keep(snap.pools);
-                Ok(())
-            }
-            Err(refresh_err) => {
-                let fallback = self.ledger.settle_unknown(&pool_refs, &guard.ids);
-                guard.mark_settled();
-                match fallback {
-                    Ok(()) => Err(refresh_err),
-                    Err(unk_err) => Err(refresh_err.context(format!(
-                        "settlement failed and could not mark pools unknown (reservation retained): {unk_err:#}"
-                    ))),
-                }
-            }
-        }
-    }
-}
-
-/// Readings that come from two functions of the caller, for tests: one for the start, one for
-/// every look after that.
-struct CallbackBackend<'a, F1, F2> {
-    ledger: &'a Ledger,
-    initial: Option<F1>,
-    refresh: F2,
-    read: Vec<PoolObservation>,
-}
-
-impl<'a, F1, F2> CallbackBackend<'a, F1, F2> {
-    fn new(ledger: &'a Ledger, initial: F1, refresh: F2) -> Self {
-        Self {
-            ledger,
-            initial: Some(initial),
-            refresh,
-            read: Vec::new(),
-        }
-    }
-
-    fn publish(&mut self, read: Vec<PoolObservation>) -> Result<()> {
-        if !read.is_empty() {
-            self.ledger.publish_observations(&read)?;
-        }
-        self.read = read;
-        Ok(())
-    }
-}
-
-impl<F1, F2> RunBackend for CallbackBackend<'_, F1, F2>
-where
-    F1: FnOnce() -> Result<Vec<PoolObservation>>,
-    F2: FnMut(&[&str]) -> Result<Vec<PoolObservation>>,
-{
-    fn readings(&mut self, pools: &[String]) -> Result<Vec<PoolObservation>> {
-        if let Some(initial) = self.initial.take() {
-            self.publish(initial()?)?;
-        }
-        let wanted = |o: &&PoolObservation| pools.contains(&o.pool);
-        Ok(self.read.iter().filter(wanted).cloned().collect())
-    }
-
-    fn look_again(&mut self) -> Result<()> {
-        let read = (self.refresh)(&[])?;
-        self.publish(read)
-    }
-
-    fn settle(&mut self, mut guard: SlotGuard<'_>) -> Result<()> {
-        let pool_refs: Vec<&str> = guard.pools.iter().map(String::as_str).collect();
-        // Run refresh callback OUTSIDE state.lock while guard keeps reservations active.
-        // If `refresh` panics, `guard`'s Drop runs one-step `settle_unknown` under state.lock.
-        match (self.refresh)(&pool_refs) {
-            Ok(new_obs) => {
-                let res = self
-                    .ledger
-                    .settle_observations(&new_obs, &pool_refs, &guard.ids);
-                guard.mark_settled();
-                res?;
-                self.read = new_obs;
-                Ok(())
-            }
-            Err(refresh_err) => {
-                let fallback = self.ledger.settle_unknown(&pool_refs, &guard.ids);
-                guard.mark_settled();
-                match fallback {
-                    Ok(()) => Err(refresh_err),
-                    Err(unk_err) => Err(refresh_err.context(format!(
-                        "settlement failed and could not mark pools unknown (reservation retained): {unk_err:#}"
-                    ))),
-                }
-            }
-        }
     }
 }
 
@@ -677,14 +545,14 @@ fn found_away(record: &RunRecord) -> bool {
 
 /// This machine, as the matcher asks about it: can the offer be started here, and what is left
 /// on its pools.
-struct Here<'h, 'c, B> {
+struct Here<'h, 'c, 'r> {
     starter: &'h Starter<'c>,
     order: &'h Order,
-    backend: &'h mut B,
+    readings: &'h mut Readings<'r>,
     away: &'h Away,
 }
 
-impl<B: RunBackend> Site for Here<'_, '_, B> {
+impl Site for Here<'_, '_, '_> {
     fn refuses(&mut self, offer: &Offer) -> Option<String> {
         // Without this an order asks a pool that is away once for each of its models, and each
         // of them gets a failed attempt into the journal.
@@ -697,7 +565,7 @@ impl<B: RunBackend> Site for Here<'_, '_, B> {
     }
 
     fn readings(&mut self, pools: &[String]) -> Result<Vec<PoolObservation>> {
-        self.backend.readings(pools)
+        self.readings.of(pools)
     }
 }
 
@@ -758,11 +626,10 @@ fn acquire_offer_slots<'a>(
     }
 
     match ledger.take_many(&take_reqs)? {
-        TakeManyOutcome::Granted(list) => Ok(AcquireOutcome::Granted(SlotGuard::new(
+        TakeManyOutcome::Granted(list) => Ok(AcquireOutcome::Granted(SlotGuard {
             ledger,
-            list.into_iter().map(|r| r.id).collect(),
-            offer.quota_pools.clone(),
-        ))),
+            ids: list.into_iter().map(|r| r.id).collect(),
+        })),
         TakeManyOutcome::Refused(err) => Ok(AcquireOutcome::Refused(err.to_string())),
     }
 }
@@ -1335,8 +1202,8 @@ fn run_attempt<'a>(
     )?;
     let output_format = start.launch.output.clone();
 
-    // Acquire ALL pools atomically under state.lock; guard stays alive across return so
-    // reservations are settled (publish OR mark unknown, then release) in one lock step.
+    // Acquire ALL pools atomically under state.lock. The guard goes back to the caller, who
+    // journals the attempt before the slots end.
     let holder = format!("{}:a{attempt}", opts.order.holder);
     let guard = match acquire_offer_slots(
         catalog,
@@ -1354,8 +1221,8 @@ fn run_attempt<'a>(
 
     // Remote harness (remote over ssh): stage the repository snapshot on the other
     // machine BEFORE the run, as declared data on the card (bundle, prepare, copy, unpack).
-    // A staging failure cleans up local/remote staging, hands the slot back to be settled, and
-    // records `start_failed` (never counted as the offer's failed attempt).
+    // A staging failure cleans up local/remote staging, hands the slot back, and records
+    // `start_failed` (never counted as the offer's failed attempt).
     let mut remote_created = false;
     let mut bundle_file: Option<PathBuf> = None;
     if let Some(transport) = &remote_transport {
@@ -1465,7 +1332,7 @@ fn run_attempt<'a>(
                     remote_created,
                 );
             }
-            // Journal the in-flight attempt BEFORE settling: a signalled attempt that ran
+            // Journal the in-flight attempt BEFORE its slots end: a signalled attempt that ran
             // must never be lost (graceful SIGINT/SIGTERM path).
             let rec = make_record(
                 false,
@@ -1710,8 +1577,8 @@ fn run_attempt<'a>(
         false,
     ) {
         Ok((Some(signal), _verdict)) => {
-            // Signal during the gate: the in-flight journal line above stands; settle
-            // unknown and surface the interruption (never die unrecorded).
+            // Signal during the gate: the in-flight journal line above stands; end the slots
+            // and surface the interruption (never die unrecorded).
             Ok(AttemptResult::Interrupted(
                 Box::new(make_record(
                     false,
@@ -1788,11 +1655,11 @@ pub struct AttemptOutcome {
     pub reset_at_epoch: Option<u64>,
 }
 
-fn execute_with_backend<B: RunBackend>(
+fn execute_with(
     catalog: &Catalog,
     ledger: &Ledger,
     opts: &RunOptions,
-    backend: &mut B,
+    readings: &mut Readings<'_>,
     mut outcomes: Option<&mut Vec<AttemptOutcome>>,
     mut hooks: Option<&mut dyn AttemptHooks>,
 ) -> Result<Vec<RunRecord>> {
@@ -1856,7 +1723,7 @@ fn execute_with_backend<B: RunBackend>(
         let mut here = Here {
             starter: &starter,
             order: &opts.order,
-            backend: &mut *backend,
+            readings: &mut *readings,
             away: &away,
         };
         match select_offer(catalog, &opts.order, &mut here, ledger, &skip, &skip_access)? {
@@ -1882,8 +1749,8 @@ fn execute_with_backend<B: RunBackend>(
                     }
                     None => None,
                 };
-                // Held until the attempt is journaled and its slot settled: a SIGINT or
-                // SIGTERM must not kill `cai` between the harness and the settlement.
+                // Held until the attempt is journaled and its slots are free: a SIGINT or
+                // SIGTERM must not kill `cai` between the end of the harness and theirs.
                 let sig_guard = proc::SignalGuard::install()?;
                 attempt = attempt.saturating_add(1);
                 let key = offer_key_of(&offer);
@@ -1928,12 +1795,14 @@ fn execute_with_backend<B: RunBackend>(
                         let append_res = append(&opts.runs_path, &rec);
                         // Before the slot is freed, and whatever became of the journal:
                         // whoever gets the lane next must see the offer as exhausted.
+                        let hit = exhausted.is_some();
                         let mark_res = exhausted.map_or(Ok(()), |(until_epoch, reason)| {
                             ledger.mark_offer_exhausted(&key, until_epoch, now_secs(), reason)
                         });
-                        let settle_res = backend.settle(guard);
+                        let end_res = guard.end(hit);
+                        readings.next_attempt();
                         append_res?;
-                        settle_res?;
+                        end_res?;
                         mark_res?;
                         if found_away(&rec) {
                             away.insert(offer.account.clone(), attempt);
@@ -1954,7 +1823,7 @@ fn execute_with_backend<B: RunBackend>(
                     }
                     AttemptResult::Interrupted(rec, guard, signal) => {
                         // Journal the interrupted in-flight attempt first (fsynced), then
-                        // settle pools unknown; the attempt is never lost.
+                        // end its slots; the attempt is never lost.
                         let _ = append(&opts.runs_path, &rec);
                         if let Some(list) = outcomes.as_deref_mut() {
                             list.push(AttemptOutcome {
@@ -1967,7 +1836,7 @@ fn execute_with_backend<B: RunBackend>(
                                 reset_at_epoch: None,
                             });
                         }
-                        return Err(settle_interrupted(ledger, guard, signal));
+                        return Err(end_interrupted(guard, signal));
                     }
                     AttemptResult::StartFailed(rec, guard, why) => {
                         // Journal as start_failed, do NOT count as a failed attempt of this
@@ -1991,8 +1860,8 @@ fn execute_with_backend<B: RunBackend>(
                         // Busy lane / refused slot race lost under state.lock.
                         // - `now`/`upgrade`: skip this candidate at once, never queue.
                         // - `wait` (ThisTierWait): do NOT permanently skip the offer;
-                        //   poll observations and retry — the lane frees when its holder
-                        //   settles. Bounded by the same wait budget as the Wait arm.
+                        //   poll observations and retry — the lane frees when what its holder
+                        //   runs has ended. Bounded by the same wait budget as the Wait arm.
                         attempt = attempt.saturating_sub(1);
                         if opts.order.order_type == OrderType::ThisTierWait {
                             let signal = proc::pending_signal();
@@ -2031,7 +1900,7 @@ fn execute_with_backend<B: RunBackend>(
                                 None => POLL_SECS,
                             };
                             std::thread::sleep(Duration::from_secs(sleep_s));
-                            backend.look_again()?;
+                            readings.look_again();
                         } else {
                             skip_access.push((
                                 offer.account.clone(),
@@ -2041,7 +1910,7 @@ fn execute_with_backend<B: RunBackend>(
                         }
                     }
                 }
-                // A signal that came while settling: do not start another attempt. (After
+                // A signal that came after the harness: do not start another attempt. (After
                 // the drop above there is nothing pending.)
                 let signal = proc::pending_signal();
                 if signal != 0 {
@@ -2097,7 +1966,7 @@ fn execute_with_backend<B: RunBackend>(
                     None => POLL_SECS,
                 };
                 std::thread::sleep(Duration::from_secs(sleep_s));
-                backend.look_again()?;
+                readings.look_again();
             }
             SelectedDecision::NoEligible { reason } => {
                 if records.is_empty() {
@@ -2119,41 +1988,25 @@ fn execute_with_backend<B: RunBackend>(
     }
 }
 
-/// Execute `opts` with caller-supplied observation callbacks (allows deterministic testing).
-pub fn execute_with_observer<F1, F2>(
-    catalog: &Catalog,
-    ledger: &Ledger,
-    opts: &RunOptions,
-    initial_obs: F1,
-    refresh_obs: F2,
-) -> Result<Vec<RunRecord>>
-where
-    F1: FnOnce() -> Result<Vec<PoolObservation>>,
-    F2: FnMut(&[&str]) -> Result<Vec<PoolObservation>>,
-{
-    let mut backend = CallbackBackend::new(ledger, initial_obs, refresh_obs);
-    execute_with_backend(catalog, ledger, opts, &mut backend, None, None)
-}
-
-/// Live execution using shared `state.lock` observation, admission, and one-step settlement.
+/// Carry out one order.
 pub fn execute(
     catalog: &Catalog,
     ledger: &Ledger,
     opts: &RunOptions,
     repo_root: Option<&Path>,
 ) -> Result<Vec<RunRecord>> {
-    let mut backend = LiveBackend::new(
+    let mut readings = Readings::live(
         catalog,
         ledger,
         opts.max_age_secs,
         opts.quota_timeout,
         repo_root,
     );
-    execute_with_backend(catalog, ledger, opts, &mut backend, None, None)
+    execute_with(catalog, ledger, opts, &mut readings, None, None)
 }
 
-/// Live execution collecting per-attempt outcomes (answer text for a passing
-/// job attempt, session/model/retry hints) alongside the journal records.
+/// The same for a job: with what each attempt brought besides its record in the journal (the answer
+/// of the one that passed, session, model, when to try again).
 pub fn execute_with_outcomes(
     catalog: &Catalog,
     ledger: &Ledger,
@@ -2162,24 +2015,24 @@ pub fn execute_with_outcomes(
     outcomes: &mut Vec<AttemptOutcome>,
     hooks: &mut dyn AttemptHooks,
 ) -> Result<Vec<RunRecord>> {
-    let mut backend = LiveBackend::new(
+    let mut readings = Readings::live(
         catalog,
         ledger,
         opts.max_age_secs,
         opts.quota_timeout,
         repo_root,
     );
-    execute_with_backend(
+    execute_with(
         catalog,
         ledger,
         opts,
-        &mut backend,
+        &mut readings,
         Some(outcomes),
         Some(hooks),
     )
 }
 
-/// Settings for `cai test run` using the same admission, reservation, and settlement path as `cai job climb`.
+/// Settings for `cai test run`, whose cases get their slots like the attempts of an order.
 #[derive(Debug, Clone)]
 pub struct EvalOptions {
     pub account: String,
@@ -2197,19 +2050,19 @@ pub struct EvalOptions {
     pub cage: Option<PathBuf>,
 }
 
-/// Summary of running one or more eval cases with admission, reservation, and post-case settlement.
+/// What became of the cases of one `cai test run`.
 #[derive(Debug)]
 pub struct EvalOutcome {
     pub records: Vec<EvalRecord>,
     pub refused: Vec<(String, String)>,
 }
 
-fn eval_cases_with_backend<B: RunBackend>(
+fn eval_cases_with(
     catalog: &Catalog,
     ledger: &Ledger,
     cases: &[Case],
     opts: &EvalOptions,
-    backend: &mut B,
+    readings: &mut Readings<'_>,
 ) -> Result<EvalOutcome> {
     let has_offer = catalog.derive_offers().iter().any(|o| {
         o.account == opts.account
@@ -2268,7 +2121,7 @@ fn eval_cases_with_backend<B: RunBackend>(
             &mut Here {
                 starter: &starter,
                 order: &case_order,
-                backend: &mut *backend,
+                readings: &mut *readings,
                 away: &Away::new(),
             },
             ledger,
@@ -2317,7 +2170,7 @@ fn eval_cases_with_backend<B: RunBackend>(
             }
         };
 
-        // Same rule as in `cai job climb`: held from the slot until its settlement.
+        // Same rule as in `cai job climb`: held as long as the slot.
         let _sig_guard = proc::SignalGuard::install()?;
         let guard = match acquire_offer_slots(
             catalog,
@@ -2385,7 +2238,7 @@ fn eval_cases_with_backend<B: RunBackend>(
                 )
             }
             Ok(HarnessOutcome::Interrupted { signal, .. }) => {
-                return Err(settle_interrupted(ledger, guard, signal));
+                return Err(end_interrupted(guard, signal));
             }
             Err(err) => Err(err),
         };
@@ -2393,24 +2246,24 @@ fn eval_cases_with_backend<B: RunBackend>(
         // A signal during the gate: what it graded counts for nothing.
         let signal = proc::pending_signal();
         if signal != 0 {
-            return Err(settle_interrupted(ledger, guard, signal));
+            return Err(end_interrupted(guard, signal));
         }
 
         match run_res {
             Ok(rec) => {
                 let append_res = eval::append(&opts.results_path, &rec);
-                let settle_res = backend.settle(guard);
+                let end_res = guard.end(false);
                 append_res?;
-                settle_res?;
+                end_res?;
                 records.push(rec);
             }
             Err(exec_or_gate_err) => {
-                // Harness was started: ALWAYS settle (publish OR mark unknown, then release)
-                // in one lock step, even when the gate errors after model execution.
-                backend.settle(guard)?;
+                // The harness ran, so its slots end whatever became of the gate.
+                guard.end(false)?;
                 refused.push((c.id.clone(), format!("{exec_or_gate_err:#}")));
             }
         }
+        readings.next_attempt();
         let signal = proc::pending_signal();
         if signal != 0 {
             return Err(InterruptedError { signal }.into());
@@ -2420,25 +2273,7 @@ fn eval_cases_with_backend<B: RunBackend>(
     Ok(EvalOutcome { records, refused })
 }
 
-/// Run benchmark `cases` through the exact same admission and settlement path as `cai job climb`
-/// with caller-supplied observation callbacks (deterministic testing).
-pub fn eval_cases_with_observer<F1, F2>(
-    catalog: &Catalog,
-    ledger: &Ledger,
-    cases: &[Case],
-    opts: &EvalOptions,
-    initial_obs: F1,
-    refresh_obs: F2,
-) -> Result<EvalOutcome>
-where
-    F1: FnOnce() -> Result<Vec<PoolObservation>>,
-    F2: FnMut(&[&str]) -> Result<Vec<PoolObservation>>,
-{
-    let mut backend = CallbackBackend::new(ledger, initial_obs, refresh_obs);
-    eval_cases_with_backend(catalog, ledger, cases, opts, &mut backend)
-}
-
-/// Live `cai test run` execution using shared `state.lock` observation, admission, and settlement.
+/// Run test cases with one offer, each let in like an order.
 pub fn eval_cases(
     catalog: &Catalog,
     ledger: &Ledger,
@@ -2446,14 +2281,14 @@ pub fn eval_cases(
     opts: &EvalOptions,
     repo_root: Option<&Path>,
 ) -> Result<EvalOutcome> {
-    let mut backend = LiveBackend::new(
+    let mut readings = Readings::live(
         catalog,
         ledger,
         opts.max_age_secs,
         opts.quota_timeout,
         repo_root,
     );
-    eval_cases_with_backend(catalog, ledger, cases, opts, &mut backend)
+    eval_cases_with(catalog, ledger, cases, opts, &mut readings)
 }
 
 #[cfg(test)]
@@ -2563,6 +2398,70 @@ model = "m3"
         )
         .unwrap();
         Catalog::load(&v, &a, &dir.join("p")).unwrap()
+    }
+
+    /// Readings from two functions: one for the first look, one for every look after that, which is
+    /// told whose plans are asked for.
+    fn seen_by<'a, F1, F2>(
+        catalog: &Catalog,
+        ledger: &'a Ledger,
+        first: F1,
+        mut later: F2,
+    ) -> Readings<'a>
+    where
+        F1: FnOnce() -> Result<Vec<PoolObservation>> + 'a,
+        F2: FnMut(&[&str]) -> Result<Vec<PoolObservation>> + 'a,
+    {
+        let mut first = Some(first);
+        let look = move |targets: &[PoolTarget], _: u64| {
+            let pools: Vec<&str> = targets.iter().map(|t| t.pool.as_str()).collect();
+            let read = first
+                .take()
+                .map_or_else(|| later(&pools), |first| first())?;
+            ledger.publish_observations(&read)?;
+            Ok(read)
+        };
+        Readings::new(catalog, 0, Box::new(look))
+    }
+
+    fn execute_seen_by<'a, F1, F2>(
+        catalog: &Catalog,
+        ledger: &'a Ledger,
+        opts: &RunOptions,
+        first: F1,
+        later: F2,
+    ) -> Result<Vec<RunRecord>>
+    where
+        F1: FnOnce() -> Result<Vec<PoolObservation>> + 'a,
+        F2: FnMut(&[&str]) -> Result<Vec<PoolObservation>> + 'a,
+    {
+        let mut readings = seen_by(catalog, ledger, first, later);
+        execute_with(catalog, ledger, opts, &mut readings, None, None)
+    }
+
+    fn eval_cases_seen_by<'a, F1, F2>(
+        catalog: &Catalog,
+        ledger: &'a Ledger,
+        cases: &[Case],
+        opts: &EvalOptions,
+        first: F1,
+        later: F2,
+    ) -> Result<EvalOutcome>
+    where
+        F1: FnOnce() -> Result<Vec<PoolObservation>> + 'a,
+        F2: FnMut(&[&str]) -> Result<Vec<PoolObservation>> + 'a,
+    {
+        let mut readings = seen_by(catalog, ledger, first, later);
+        eval_cases_with(catalog, ledger, cases, opts, &mut readings)
+    }
+
+    /// One run on one unit of `acc1/g1` has ended: its slot is free, the reading of before it
+    /// still stands, and the unit is off it.
+    fn one_run_ended(ledger: &Ledger) {
+        assert!(ledger.list(None).unwrap().is_empty());
+        let kept = caio::read_cached_pool(ledger.state_dir(), "acc1/g1", now_secs()).unwrap();
+        assert_eq!(kept.unwrap().status, ObservationStatus::Ok);
+        assert_eq!(ledger.active_reserved("acc1/g1").unwrap(), 1.0);
     }
 
     fn fresh_obs(pool: &str, left: f64, resets_at: Option<&str>) -> PoolObservation {
@@ -2682,10 +2581,10 @@ model = "m3"
     }
 
     #[test]
-    fn retry_refreshes_after_both_attempts_and_records_structured_error_only() {
-        // Findings 1 & 7 regression:
-        // - Attempt 1 fails with Basic auth + echoed brief + 429 -> structured RateLimit only.
-        // - Refresh called after attempt 1 AND after attempt 2!
+    fn an_attempt_that_hits_a_limit_makes_the_order_look_again() {
+        // Attempt 1 fails with a password, the echoed brief and a 429: the journal has the kind of
+        // error only. Half of the plan is left, but a limit was hit, so the plan is asked again
+        // before another of its models gets the order.
         let dir = tempfile::tempdir().unwrap();
         let brief = dir.path().join("brief.txt");
         std::fs::write(&brief, "SECRET_BRIEF_XYZ").unwrap();
@@ -2700,8 +2599,8 @@ model = "m3"
         let mut opts = base_opts(dir.path(), brief, runs.clone(), "test -f ok");
         opts.harnesses = stub_cards(&cat);
 
-        let mut refresh_calls: Vec<Vec<String>> = Vec::new();
-        let recs = execute_with_observer(
+        let mut looks: Vec<Vec<String>> = Vec::new();
+        let recs = execute_seen_by(
             &cat,
             &ledger,
             &opts,
@@ -2711,8 +2610,11 @@ model = "m3"
                     fresh_obs("acc1/g2", 50.0, None),
                 ])
             },
-            |refreshed| {
-                refresh_calls.push(refreshed.iter().map(|s| (*s).to_owned()).collect());
+            |pools| {
+                looks.push(pools.iter().map(|s| (*s).to_owned()).collect());
+                let kept = caio::read_cached_pool(ledger.state_dir(), "acc1/g1", now_secs());
+                let status = kept.unwrap().unwrap().status;
+                assert_eq!(status, ObservationStatus::Error, "the limit made it void");
                 Ok(vec![
                     fresh_obs("acc1/g1", 0.0, None),
                     fresh_obs("acc1/g2", 50.0, None),
@@ -2735,68 +2637,34 @@ model = "m3"
         assert!(!dir.path().join("wrong_sibling").exists());
         assert!(ledger.list(None).unwrap().is_empty());
 
-        // Refresh MUST have been called after attempt 1 (acc1/g1) AND after attempt 2 (acc1/g2).
-        assert_eq!(
-            refresh_calls,
-            vec![vec!["acc1/g1".to_string()], vec!["acc1/g2".to_string()]]
-        );
+        assert_eq!(looks, [["acc1/g1"]]);
     }
 
     #[test]
-    fn passing_first_attempt_and_eval_always_refresh_consumed_pools() {
-        // Finding 7 regression: successful attempt 1 AND eval MUST refresh consumed pools.
+    fn a_run_ends_without_asking_the_plan_and_its_units_stay_off_it() {
         let dir = tempfile::tempdir().unwrap();
         let brief = dir.path().join("brief.txt");
         std::fs::write(&brief, "do work").unwrap();
         let cat = test_catalog(
             dir.path(),
-            r#"["sh", "-c", "touch ok; printf '%s' '{\"result\":\"done\",\"usage\":{\"input_tokens\":5,\"output_tokens\":2}}'"]"#,
+            r#"["sh", "-c", "touch ok; printf '%s' '{\"result\":\"done\"}'"]"#,
             r#"["true"]"#,
             r#"["true"]"#,
         );
-        let ledger = Ledger::new(dir.path().join("state"));
-        let runs = dir.path().join("runs.jsonl");
-        let mut opts = base_opts(dir.path(), brief, runs, "test -f ok");
+        let mut opts = base_opts(dir.path(), brief, dir.path().join("runs"), "test -f ok");
         opts.harnesses = stub_cards(&cat);
-
-        let mut refreshed_run: Vec<Vec<String>> = Vec::new();
-        let recs = execute_with_observer(
-            &cat,
-            &ledger,
-            &opts,
-            || {
-                Ok(vec![
-                    fresh_obs("acc1/g1", 50.0, None),
-                    fresh_obs("acc1/g2", 50.0, None),
-                ])
-            },
-            |pools| {
-                refreshed_run.push(pools.iter().map(|s| (*s).to_owned()).collect());
-                Ok(vec![
-                    fresh_obs("acc1/g1", 49.0, None),
-                    fresh_obs("acc1/g2", 50.0, None),
-                ])
-            },
-        )
-        .unwrap();
-        assert_eq!(recs.len(), 1);
-        assert!(recs[0].pass);
-        assert_eq!(refreshed_run, vec![vec!["acc1/g1".to_string()]]);
-
-        // Now verify eval refreshes consumed pool after running a case (using full admission path).
         let case = Case::parse(
             "c1",
             dir.path(),
             "bucket = \"rote\"\nprivate = false\nprompt = \"hi\"\n[gate]\nkind = \"command\"\ncommand = \"test -f ok\"\n",
         )
         .unwrap();
-        let results_path = dir.path().join("results.jsonl");
         let eval_opts = EvalOptions {
             account: "acc1".into(),
             model: "m1".into(),
             access: None,
             timeout_override: None,
-            results_path,
+            results_path: dir.path().join("results.jsonl"),
             units: 1.0,
             holder: "eval-test".into(),
             quota_timeout: Some(5),
@@ -2805,22 +2673,18 @@ model = "m3"
             launcher_dirs: std::collections::BTreeMap::new(),
             cage: None,
         };
-        let mut refreshed_eval: Vec<Vec<String>> = Vec::new();
-        let ev = eval_cases_with_observer(
-            &cat,
-            &ledger,
-            &[case],
-            &eval_opts,
-            || Ok(vec![fresh_obs("acc1/g1", 50.0, None)]),
-            |pools| {
-                refreshed_eval.push(pools.iter().map(|s| (*s).to_owned()).collect());
-                Ok(vec![fresh_obs("acc1/g1", 49.0, None)])
-            },
-        )
-        .unwrap();
-        assert_eq!(ev.records.len(), 1);
+        let seen = || Ok(vec![fresh_obs("acc1/g1", 12.0, None)]);
+        let not_again = |_: &[&str]| unreachable!("a plan is not asked after a run");
+
+        let ledger = Ledger::new(dir.path().join("run"));
+        let recs = execute_seen_by(&cat, &ledger, &opts, seen, not_again).unwrap();
+        assert!(recs[0].pass);
+        one_run_ended(&ledger);
+
+        let ledger = Ledger::new(dir.path().join("eval"));
+        let ev = eval_cases_seen_by(&cat, &ledger, &[case], &eval_opts, seen, not_again).unwrap();
         assert!(ev.records[0].pass);
-        assert_eq!(refreshed_eval, vec![vec!["acc1/g1".to_string()]]);
+        one_run_ended(&ledger);
     }
 
     #[test]
@@ -2922,7 +2786,7 @@ model = "m-std"
         let deadline_ts = caio::time::format_rfc3339(now_secs() + 7200);
         opts.order.deadline = Some(deadline_ts);
 
-        let err = execute_with_observer(
+        let err = execute_seen_by(
             &cat,
             &ledger,
             &opts,
@@ -3019,9 +2883,8 @@ model = "m-std"
     }
 
     #[test]
-    fn run_reserves_all_pools_including_shared_and_refreshes_all() {
-        // Finding 8 regression in execution path: multi-pool offer with shared pool must reserve
-        // EVERY pool while running and refresh EVERY pool on completion.
+    fn an_offer_holds_all_its_pools_while_it_runs() {
+        // An offer with a pool of its own and a shared one holds both while it runs.
         let dir = tempfile::tempdir().unwrap();
         let v = dir.path().join("v");
         let a = dir.path().join("a");
@@ -3116,24 +2979,18 @@ model = "m1"
         let mut opts = base_opts(dir.path(), brief, dir.path().join("runs.jsonl"), "true");
         opts.harnesses = stub_cards(&cat);
 
-        let mut refreshed: Vec<Vec<String>> = Vec::new();
-        let recs = execute_with_observer(
+        let recs = execute_seen_by(
             &cat,
             &ledger,
             &opts,
             || {
-                Ok(vec![
-                    fresh_obs("member/local", 80.0, None),
-                    fresh_obs("shared/global", 70.0, None),
-                ])
+                let shared = PoolObservation {
+                    protected_reserve: 20.0,
+                    ..fresh_obs("shared/global", 25.0, None)
+                };
+                Ok(vec![fresh_obs("member/local", 80.0, None), shared])
             },
-            |pools| {
-                refreshed.push(pools.iter().map(|s| (*s).to_owned()).collect());
-                Ok(vec![
-                    fresh_obs("member/local", 79.0, None),
-                    fresh_obs("shared/global", 69.0, None),
-                ])
-            },
+            |_| unreachable!("a plan is not asked after a run"),
         )
         .unwrap();
 
@@ -3153,16 +3010,11 @@ model = "m1"
             .map(|r| r["pool"].as_str().unwrap())
             .collect();
         assert_eq!(active_pools, vec!["member/local", "shared/global"]);
-        // Both released after completion.
+        // Both are free afterwards, and what the run may have drawn is off both.
         assert!(ledger.list(None).unwrap().is_empty());
-        // Both refreshed after completion.
-        assert_eq!(
-            refreshed,
-            vec![vec![
-                "member/local".to_string(),
-                "shared/global".to_string()
-            ]]
-        );
+        for pool in active_pools {
+            assert_eq!(ledger.active_reserved(pool).unwrap(), 1.0);
+        }
     }
 
     #[test]
@@ -3273,9 +3125,7 @@ model = "m1"
     }
 
     #[test]
-    fn run_refreshes_consumed_pools_even_when_jsonl_append_fails() {
-        // Finding 7 regression: a JSONL append failure after harness execution must still refresh
-        // consumed pools before returning an error.
+    fn a_run_that_cannot_be_journaled_ends_all_the_same() {
         let dir = tempfile::tempdir().unwrap();
         let brief = dir.path().join("brief.txt");
         std::fs::write(&brief, "work").unwrap();
@@ -3292,96 +3142,21 @@ model = "m1"
         let mut opts = base_opts(dir.path(), brief, bad_runs, "true");
         opts.harnesses = stub_cards(&cat);
 
-        let mut refresh_calls: Vec<Vec<String>> = Vec::new();
-        let res = execute_with_observer(
+        let res = execute_seen_by(
             &cat,
             &ledger,
             &opts,
-            || Ok(vec![fresh_obs("acc1/g1", 50.0, None)]),
-            |pools| {
-                refresh_calls.push(pools.iter().map(|s| (*s).to_owned()).collect());
-                Ok(vec![fresh_obs("acc1/g1", 49.0, None)])
-            },
+            || Ok(vec![fresh_obs("acc1/g1", 15.0, None)]),
+            |_| unreachable!("a plan is not asked after a run"),
         );
         assert!(res.is_err(), "expected append failure to propagate");
-        assert_eq!(
-            refresh_calls,
-            vec![vec!["acc1/g1".to_string()]],
-            "consumed pool must be refreshed even when runs.jsonl append fails"
-        );
-        assert!(ledger.list(None).unwrap().is_empty());
-    }
-
-    #[test]
-    fn reservation_stays_active_until_refresh_publishes_balance() {
-        // Finding H2 regression: reservations must remain active in slots.json while refresh_obs
-        // is running, blocking any competing taker against the old balance until refresh completes.
-        let dir = tempfile::tempdir().unwrap();
-        let brief = dir.path().join("brief.txt");
-        std::fs::write(&brief, "work").unwrap();
-        let cat = test_catalog(
-            dir.path(),
-            r#"["sh", "-c", "printf '%s' '{\"result\":\"ok\"}'"]"#,
-            r#"["true"]"#,
-            r#"["true"]"#,
-        );
-        let ledger = Ledger::new(dir.path().join("state"));
-        let mut opts = base_opts(dir.path(), brief, dir.path().join("runs.jsonl"), "true");
-        opts.harnesses = stub_cards(&cat);
-        opts.order.units = 10.0; // left=20, reserve=10 -> spendable=10 (exactly 1 slot fits)
-
-        let mut saw_active_during_refresh = false;
-        let mut competing_refused = false;
-        let recs = execute_with_observer(
-            &cat,
-            &ledger,
-            &opts,
-            || Ok(vec![fresh_obs("acc1/g1", 20.0, None)]),
-            |_| {
-                let active = ledger.list(Some("acc1/g1")).unwrap();
-                saw_active_during_refresh = !active.is_empty();
-                let competing = ledger
-                    .take(&TakeRequest {
-                        pool: "acc1/g1".into(),
-                        units: 1.0,
-                        holder: "competitor".into(),
-                        capacity: 100.0,
-                        protected_reserve: 10.0,
-                        max_age_secs: 900,
-                        unmetered: false,
-                        process: HolderProcess::current().unwrap(),
-                        offer_key: String::new(),
-                        lanes: 0,
-                        order_id: String::new(),
-                        attempt: 0,
-                        floors: Vec::new(),
-                    })
-                    .unwrap();
-                competing_refused = matches!(competing, cais::TakeOutcome::Refused(_));
-                Ok(vec![fresh_obs("acc1/g1", 10.0, None)])
-            },
-        )
-        .unwrap();
-        assert_eq!(recs.len(), 1);
-        assert!(
-            saw_active_during_refresh,
-            "reservation was released before refresh_obs completed"
-        );
-        assert!(
-            competing_refused,
-            "competing taker succeeded against old balance while refresh was pending"
-        );
-        assert!(
-            ledger.list(None).unwrap().is_empty(),
-            "reservation must be released after refresh completes"
-        );
+        one_run_ended(&ledger);
     }
 
     #[test]
     fn eval_enforces_admission_reserve_and_reservations_per_case() {
-        // Finding H1 regression: eval must observe, match, and reserve per case on the same path
-        // as run — refusing protected/exhausted/unknown/already-reserved pools without ever
-        // launching the harness, and stopping subsequent cases once reserve is reached.
+        // Each case is let in like an order: no harness starts on a pool that is at its reserve or
+        // unknown, and once the reserve is reached the cases after that are refused.
         let dir = tempfile::tempdir().unwrap();
         let ran_marker = dir.path().join("harness_ran_count");
         let state = dir.path().join("state");
@@ -3420,13 +3195,13 @@ model = "m1"
         };
 
         // 1. At protected_reserve (left=10.0, reserve=10.0) -> refused without launching harness.
-        let ev_reserve = eval_cases_with_observer(
+        let ev_reserve = eval_cases_seen_by(
             &cat,
             &ledger,
             &[make_case("c-res")],
             &eval_opts,
             || Ok(vec![fresh_obs("acc1/g1", 10.0, None)]),
-            |_| unreachable!("refresh must not run when case was refused before start"),
+            |_| unreachable!("a refused case asks once"),
         )
         .unwrap();
         assert!(ev_reserve.records.is_empty());
@@ -3437,13 +3212,13 @@ model = "m1"
         );
 
         // 2. Unknown / missing observation -> refused without launching harness.
-        let ev_unknown = eval_cases_with_observer(
+        let ev_unknown = eval_cases_seen_by(
             &cat,
             &ledger,
             &[make_case("c-unk")],
             &eval_opts,
             || Ok(vec![]),
-            |_| unreachable!("refresh must not run when observation is missing"),
+            |_| unreachable!("a refused case asks once"),
         )
         .unwrap();
         assert!(ev_unknown.records.is_empty());
@@ -3453,20 +3228,17 @@ model = "m1"
             "harness launched with unknown capacity"
         );
 
-        // 3. Two cases with left=11.0 (reserve=10.0, units=1.0 -> room for 1 case only):
-        //    Case 1 reserves slot, executes, refreshes to 10.0 (holding slot during refresh),
-        //    releases slot; Case 2 sees 10.0 and is refused without launching harness.
-        let mut saw_active_during_eval_refresh = false;
-        let mut refresh_calls: Vec<Vec<String>> = Vec::new();
-        let ev_two = eval_cases_with_observer(
+        // 3. Two cases with left=11.0 (reserve=10.0, units=1.0 -> room for 1 case only): the look
+        //    before case 2 finds 10.0, and it is refused.
+        let mut looks: Vec<Vec<String>> = Vec::new();
+        let ev_two = eval_cases_seen_by(
             &cat,
             &ledger,
             &[make_case("c1"), make_case("c2")],
             &eval_opts,
             || Ok(vec![fresh_obs("acc1/g1", 11.0, None)]),
             |pools| {
-                refresh_calls.push(pools.iter().map(|s| (*s).to_owned()).collect());
-                saw_active_during_eval_refresh = !ledger.list(Some("acc1/g1")).unwrap().is_empty();
+                looks.push(pools.iter().map(|s| (*s).to_owned()).collect());
                 Ok(vec![fresh_obs("acc1/g1", 10.0, None)])
             },
         )
@@ -3484,25 +3256,19 @@ model = "m1"
             1,
             "only case c1 may launch harness"
         );
-        assert!(
-            saw_active_during_eval_refresh,
-            "eval reservation was released before refresh completed"
-        );
         // Verify reservation was active in slots.json WHILE eval harness ran.
         let snap: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&seen_slots).unwrap()).unwrap();
         assert_eq!(snap["reservations"].as_array().unwrap().len(), 1);
         assert_eq!(snap["reservations"][0]["pool"], "acc1/g1");
-        assert_eq!(refresh_calls, vec![vec!["acc1/g1".to_string()]]);
+        assert_eq!(looks, [["acc1/g1"]]);
         assert!(ledger.list(None).unwrap().is_empty());
     }
 
     #[test]
-    fn eval_gate_error_and_append_failure_still_refresh_before_releasing() {
-        // Finding 7 & H2 regression for eval:
-        // 1. When the gate errors after model execution (scratch cwd deleted by harness), eval
-        //    MUST still refresh consumed pools while keeping reservations active until refresh finishes.
-        // 2. When results.jsonl append fails after model execution, eval MUST still refresh.
+    fn a_case_whose_gate_or_result_fails_ends_all_the_same() {
+        // The gate cannot run (the harness removed its folder), or the result cannot be written:
+        // the model has worked all the same.
         let dir = tempfile::tempdir().unwrap();
         let cat = test_catalog(
             dir.path(),
@@ -3510,7 +3276,7 @@ model = "m1"
             r#"["sh", "-c", "printf '%s' '{\"result\":\"ok\"}'"]"#,
             r#"["true"]"#,
         );
-        let ledger = Ledger::new(dir.path().join("state"));
+        let ledger = Ledger::new(dir.path().join("gate"));
         let case = Case::parse(
             "c-gate-err",
             dir.path(),
@@ -3532,262 +3298,92 @@ model = "m1"
             cage: None,
         };
 
-        let mut gate_err_refreshed = false;
-        let mut active_during_refresh = false;
-        let ev = eval_cases_with_observer(
+        let ev = eval_cases_seen_by(
             &cat,
             &ledger,
             std::slice::from_ref(&case),
             &eval_opts,
-            || Ok(vec![fresh_obs("acc1/g1", 50.0, None)]),
-            |pools| {
-                assert_eq!(pools, &["acc1/g1"]);
-                gate_err_refreshed = true;
-                active_during_refresh = !ledger.list(Some("acc1/g1")).unwrap().is_empty();
-                Ok(vec![fresh_obs("acc1/g1", 49.0, None)])
-            },
+            || Ok(vec![fresh_obs("acc1/g1", 15.0, None)]),
+            |_| unreachable!("a plan is not asked after a run"),
         )
         .unwrap();
         assert!(ev.records.is_empty());
         assert_eq!(ev.refused.len(), 1);
-        assert!(
-            gate_err_refreshed,
-            "consumed pool must be refreshed even when eval gate errors after model execution"
-        );
-        assert!(
-            active_during_refresh,
-            "reservation must stay active during refresh after eval gate error"
-        );
-        assert!(ledger.list(None).unwrap().is_empty());
+        one_run_ended(&ledger);
 
         // Now test eval results.jsonl append failure (results_path is a directory).
+        let ledger = Ledger::new(dir.path().join("result"));
         let bad_results = dir.path().join("results_dir_blocker");
         std::fs::create_dir_all(&bad_results).unwrap();
         let mut append_opts = eval_opts;
         append_opts.model = "m2".into();
         append_opts.results_path = bad_results;
-        let mut append_err_refreshed = false;
-        let res = eval_cases_with_observer(
+        let res = eval_cases_seen_by(
             &cat,
             &ledger,
             &[case],
             &append_opts,
-            || Ok(vec![fresh_obs("acc1/g1", 50.0, None)]),
-            |pools| {
-                assert_eq!(pools, &["acc1/g1"]);
-                append_err_refreshed = true;
-                assert!(!ledger.list(Some("acc1/g1")).unwrap().is_empty());
-                Ok(vec![fresh_obs("acc1/g1", 49.0, None)])
-            },
+            || Ok(vec![fresh_obs("acc1/g1", 15.0, None)]),
+            |_| unreachable!("a plan is not asked after a run"),
         );
         assert!(res.is_err(), "expected eval append error to propagate");
-        assert!(
-            append_err_refreshed,
-            "consumed pool must be refreshed even when eval results.jsonl append fails"
-        );
-        assert!(ledger.list(None).unwrap().is_empty());
+        one_run_ended(&ledger);
     }
 
     #[test]
-    fn panic_or_refresh_error_marks_pool_unknown_before_releasing_reservation() {
-        // Finding 7 & H2 regression: when refresh fails or panics after harness start, the guard
-        // MUST mark the consumed pool unknown in observe-cache.json strictly BEFORE releasing the
-        // reservation in slots.json.
+    fn a_panic_ends_the_slots() {
         let dir = tempfile::tempdir().unwrap();
         let state = dir.path().join("state");
-        std::fs::create_dir_all(&state).unwrap();
-        let brief = dir.path().join("brief.txt");
-        std::fs::write(&brief, "work").unwrap();
-        let cat = test_catalog(
-            dir.path(),
-            r#"["sh", "-c", "printf '%s' '{\"result\":\"ok\"}'"]"#,
-            r#"["true"]"#,
-            r#"["true"]"#,
-        );
-
-        let seed_fresh = |state_dir: &Path| {
-            let now = now_secs();
-            let cache = serde_json::json!({
-                "schema_version": 2,
-                "entries": {
-                    "acc1/g1": {
-                        "observed_epoch": now,
-                        "source": "agy-usage",
-                        "status": "ok",
-                        "windows": [{"left": 80.0}]
-                    }
-                }
-            });
-            std::fs::write(
-                state_dir.join("observe-cache.json"),
-                serde_json::to_string(&cache).unwrap(),
-            )
+        let cat = test_catalog(dir.path(), r#"["true"]"#, r#"["true"]"#, r#"["true"]"#);
+        let ledger = Ledger::new(state.clone());
+        ledger
+            .publish_observations(&[fresh_obs("acc1/g1", 80.0, None)])
             .unwrap();
+        let process = HolderProcess::current().unwrap();
+        let taken = take_declared_slot(&cat, &ledger, "acc1/g1", 1.0, "h", process).unwrap();
+        let DeclaredTakeOutcome::Granted(slot) = taken else {
+            panic!("{taken:?}");
         };
 
-        // Case A: refresh_obs returns Err -> pool is marked unknown before reservation release.
-        seed_fresh(&state);
-        let ledger = Ledger::new(state.clone());
-        let mut opts = base_opts(
-            dir.path(),
-            brief.clone(),
-            dir.path().join("r1.jsonl"),
-            "true",
-        );
-        opts.harnesses = stub_cards(&cat);
-        let err = execute_with_observer(
-            &cat,
-            &ledger,
-            &opts,
-            || Ok(vec![fresh_obs("acc1/g1", 80.0, None)]),
-            |_| anyhow::bail!("simulated refresh failure"),
-        );
-        assert!(err.is_err());
-        let cached = caio::read_cached_pool(&state, "acc1/g1", now_secs())
-            .unwrap()
-            .expect("unknown marker must be written to cache");
-        assert_eq!(cached.status, ObservationStatus::Error);
-        assert_eq!(cached.left, None);
-        assert!(ledger.list(None).unwrap().is_empty());
-
-        // Case B: panic during refresh_obs while another thread holds state.lock -> proves
-        // SlotGuard::drop executes settle_unknown under state.lock (blocking until lock is free,
-        // never releasing slots.json before observe-cache.json is marked unknown).
-        seed_fresh(&state);
-        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
-        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
-        let state_bg = state.clone();
-        let dir_bg = dir.path().to_path_buf();
-        let brief_bg = brief.clone();
+        let of_worker = Ledger::new(state);
         let worker = std::thread::spawn(move || {
-            let cat_bg =
-                Catalog::load(&dir_bg.join("v"), &dir_bg.join("a"), &dir_bg.join("p")).unwrap();
-            let ledger_bg = Ledger::new(state_bg);
-            let mut opts_bg = base_opts(&dir_bg, brief_bg, dir_bg.join("r2.jsonl"), "true");
-            opts_bg.harnesses = stub_cards(&cat);
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let _ = execute_with_observer(
-                    &cat_bg,
-                    &ledger_bg,
-                    &opts_bg,
-                    || Ok(vec![fresh_obs("acc1/g1", 80.0, None)]),
-                    |_| {
-                        entered_tx.send(()).unwrap();
-                        locked_rx.recv().unwrap();
-                        panic!("simulated panic during post-harness refresh");
-                    },
-                );
-            }))
+            let _guard = SlotGuard {
+                ledger: &of_worker,
+                ids: vec![slot.id],
+            };
+            panic!("simulated panic after the harness ran");
         });
-
-        // Wait until worker entered refresh_obs (after taking slot & finishing harness).
-        entered_rx.recv().unwrap();
-        let state_lock = caio::StateLock::acquire(&state).unwrap();
-        locked_tx.send(()).unwrap();
-        std::thread::sleep(Duration::from_millis(150));
-
-        // While state.lock is held, SlotGuard::drop cannot settle yet: slots.json MUST still hold
-        // the active reservation!
-        let raw_slots: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(state.join("slots.json")).unwrap())
-                .unwrap();
-        assert_eq!(
-            raw_slots["reservations"].as_array().unwrap().len(),
-            1,
-            "reservation was released while state.lock was held!"
-        );
-
-        // Unlock state.lock so settle_unknown completes atomically (mark unknown, then release).
-        drop(state_lock);
-        let caught = worker.join().unwrap();
-        assert!(caught.is_err(), "expected panic to be caught");
-
-        let cached_after = caio::read_cached_pool(&state, "acc1/g1", now_secs())
-            .unwrap()
-            .expect("unknown marker must be written on panic");
-        assert_eq!(cached_after.status, ObservationStatus::Error);
-        assert_eq!(cached_after.left, None);
-        assert!(
-            ledger.list(None).unwrap().is_empty(),
-            "reservation must be released after settle_unknown completes"
-        );
+        assert!(worker.join().is_err());
+        one_run_ended(&ledger);
     }
 
     #[test]
-    fn failed_refresh_and_failed_unknown_write_keeps_reservation_and_errors_in_run_and_eval() {
-        // Finding 7 & H2 regression: when observe-cache.json cannot be written during settlement
-        // (whether refresh returned Err OR Ok), BOTH `cai job climb` and `cai test run` must return Err
-        // (non-zero exit) AND keep the reservation in slots.json instead of releasing it!
+    fn an_order_says_so_where_its_slots_could_not_be_freed() {
         let dir = tempfile::tempdir().unwrap();
         let brief = dir.path().join("brief.txt");
         std::fs::write(&brief, "work").unwrap();
-        let cat = test_catalog(
-            dir.path(),
-            r#"["sh", "-c", "printf '%s' '{\"result\":\"ok\"}'"]"#,
-            r#"["true"]"#,
-            r#"["true"]"#,
+        let state = dir.path().join("state");
+        // While the harness runs a folder takes the place of the cache.
+        let cache = caio::cache_path(&state);
+        let command = format!(
+            "rm {0} && mkdir {0} && printf '%s' '{{\"result\":\"ok\"}}'",
+            cache.display()
         );
+        let command = serde_json::to_string(&["sh", "-c", &command]).unwrap();
+        let cat = test_catalog(dir.path(), &command, r#"["true"]"#, r#"["true"]"#);
+        let seen = || Ok(vec![fresh_obs("acc1/g1", 15.0, None)]);
+        let not_again = |_: &[&str]| unreachable!("a plan is not asked after a run");
 
-        // 1. `cai job climb`: refresh fails AND marking unknown fails (observe-cache.json becomes a dir).
-        let state1 = dir.path().join("state1");
-        let ledger1 = Ledger::new(state1.clone());
-        let mut opts1 = base_opts(
-            dir.path(),
-            brief.clone(),
-            dir.path().join("runs1.jsonl"),
-            "true",
-        );
-        opts1.harnesses = stub_cards(&cat);
-        let state1_cb = state1.clone();
-        let res1 = execute_with_observer(
-            &cat,
-            &ledger1,
-            &opts1,
-            || Ok(vec![fresh_obs("acc1/g1", 50.0, None)]),
-            |_| {
-                let cp = caio::cache_path(&state1_cb);
-                std::fs::remove_file(&cp).unwrap();
-                std::fs::create_dir(&cp).unwrap();
-                anyhow::bail!("simulated refresh failure");
-            },
-        );
-        assert!(res1.is_err(), "expected settlement failure to return Err");
-        assert_eq!(
-            ledger1.list(Some("acc1/g1")).unwrap().len(),
-            1,
-            "reservation must STAY in slots.json when neither balance nor unknown can be written"
-        );
+        let ledger = Ledger::new(state.clone());
+        let mut opts = base_opts(dir.path(), brief, dir.path().join("runs.jsonl"), "true");
+        opts.harnesses = stub_cards(&cat);
+        assert!(execute_seen_by(&cat, &ledger, &opts, seen, not_again).is_err());
+        std::fs::remove_dir(&cache).unwrap();
+        assert_eq!(ledger.list(Some("acc1/g1")).unwrap().len(), 1);
 
-        // 2. `cai job climb`: refresh returns Ok, but writing the refreshed balance fails!
-        let state2 = dir.path().join("state2");
-        let ledger2 = Ledger::new(state2.clone());
-        let mut opts2 = base_opts(dir.path(), brief, dir.path().join("runs2.jsonl"), "true");
-        opts2.harnesses = stub_cards(&cat);
-        let state2_cb = state2.clone();
-        let res2 = execute_with_observer(
-            &cat,
-            &ledger2,
-            &opts2,
-            || Ok(vec![fresh_obs("acc1/g1", 50.0, None)]),
-            |_| {
-                let cp = caio::cache_path(&state2_cb);
-                std::fs::remove_file(&cp).unwrap();
-                std::fs::create_dir(&cp).unwrap();
-                Ok(vec![fresh_obs("acc1/g1", 49.0, None)])
-            },
-        );
-        assert!(res2.is_err(), "expected cache write failure to return Err");
-        assert_eq!(
-            ledger2.list(Some("acc1/g1")).unwrap().len(),
-            1,
-            "reservation must STAY when publishing refreshed balance fails"
-        );
-
-        // 3. `cai test run`: refresh fails AND marking unknown fails -> returns Err & keeps slot!
-        let state3 = dir.path().join("state3");
-        let ledger3 = Ledger::new(state3.clone());
+        std::fs::remove_dir_all(&state).unwrap();
         let case = Case::parse(
-            "c-fail-settle",
+            "c",
             dir.path(),
             "bucket = \"rote\"\nprivate = false\nprompt = \"hi\"\n[gate]\nkind = \"command\"\ncommand = \"true\"\n",
         )
@@ -3797,7 +3393,7 @@ model = "m1"
             model: "m1".into(),
             access: None,
             timeout_override: None,
-            results_path: dir.path().join("eval-fail.jsonl"),
+            results_path: dir.path().join("results.jsonl"),
             units: 1.0,
             holder: "eval-fail".into(),
             quota_timeout: Some(5),
@@ -3806,142 +3402,10 @@ model = "m1"
             launcher_dirs: std::collections::BTreeMap::new(),
             cage: None,
         };
-        let state3_cb = state3.clone();
-        let res3 = eval_cases_with_observer(
-            &cat,
-            &ledger3,
-            &[case],
-            &eval_opts,
-            || Ok(vec![fresh_obs("acc1/g1", 50.0, None)]),
-            |_| {
-                let cp = caio::cache_path(&state3_cb);
-                std::fs::remove_file(&cp).unwrap();
-                std::fs::create_dir(&cp).unwrap();
-                anyhow::bail!("simulated eval refresh failure");
-            },
-        );
-        assert!(res3.is_err(), "expected eval settlement error to propagate");
-        assert_eq!(
-            ledger3.list(Some("acc1/g1")).unwrap().len(),
-            1,
-            "eval reservation must STAY when neither refreshed balance nor unknown can be written"
-        );
-    }
-
-    #[test]
-    fn paused_second_declared_taker_cannot_breach_reserve_after_settlement() {
-        // Finding H3 regression at the `cai` admission layer:
-        // Pool `acc1/g1` has 26 units left and protected_reserve = 25.
-        // Two takers want 1 unit each; Taker 2 pauses between reading the initial balance (26)
-        // and calling `take_declared_slot` (acquiring `state.lock`) while Taker 1 takes 1 unit
-        // and settles `acc1/g1` to 25. Exactly one grant must succeed.
-        let dir = tempfile::tempdir().unwrap();
-        let v = dir.path().join("v");
-        let a = dir.path().join("a");
-        let p = dir.path().join("p/kinds");
-        let state = dir.path().join("state");
-        std::fs::create_dir_all(&v).unwrap();
-        std::fs::create_dir_all(&a).unwrap();
-        std::fs::create_dir_all(&p).unwrap();
-
-        std::fs::write(
-            v.join("vend.toml"),
-            r#"
-title = "V"
-[[access]]
-id = "a1"
-path = "h"
-timeout_secs = 1800
-argv = ["true"]
-[[models]]
-id = "m1"
-maker = "mk"
-access = ["a1"]
-quota_group = "g1"
-"#,
-        )
-        .unwrap();
-        std::fs::write(
-            a.join("acc1.toml"),
-            r#"
-title = "A1"
-vendor = "vend"
-form = "subscription"
-zones = ["public"]
-enabled_access = ["a1"]
-[[pools]]
-id = "acc1/g1"
-quota_groups = ["g1"]
-capacity = 100.0
-protected_reserve = 25.0
-"#,
-        )
-        .unwrap();
-        std::fs::write(
-            dir.path().join("p/order.toml"),
-            "account_order = [\"acc1\"]\n",
-        )
-        .unwrap();
-        std::fs::write(
-            p.join("rote.toml"),
-            r#"
-kind = "rote"
-default_tier = "fast"
-[[tiers]]
-id = "fast"
-[tiers.settings]
-[[tiers.candidates]]
-account = "acc1"
-model = "m1"
-"#,
-        )
-        .unwrap();
-
-        let cat = Catalog::load(&v, &a, &dir.path().join("p")).unwrap();
-        let ledger = Ledger::new(state.clone());
-        ledger
-            .publish_observations(&[fresh_obs("acc1/g1", 26.0, None)])
-            .unwrap();
-
-        let (read_tx, read_rx) = std::sync::mpsc::channel();
-        let (resume_tx, resume_rx) = std::sync::mpsc::channel();
-
-        let cat_t2 = cat.clone();
-        let state_t2 = state.clone();
-        let t2 = std::thread::spawn(move || {
-            let pre = caio::read_cached_pool(&state_t2, "acc1/g1", now_secs())
-                .unwrap()
-                .unwrap();
-            assert_eq!(pre.left, Some(26.0));
-            read_tx.send(()).unwrap();
-            resume_rx.recv().unwrap();
-
-            let ledger2 = Ledger::new(state_t2);
-            let proc = HolderProcess::current().unwrap();
-            take_declared_slot(&cat_t2, &ledger2, "acc1/g1", 1.0, "taker-2", proc).unwrap()
-        });
-
-        read_rx.recv().unwrap();
-
-        let proc = HolderProcess::current().unwrap();
-        let t1_out = take_declared_slot(&cat, &ledger, "acc1/g1", 1.0, "taker-1", proc).unwrap();
-        let DeclaredTakeOutcome::Granted(res1) = t1_out else {
-            panic!("expected Taker 1 to be granted, got {t1_out:?}");
-        };
-        ledger
-            .settle_observations(
-                &[fresh_obs("acc1/g1", 25.0, None)],
-                &["acc1/g1"],
-                &[res1.id],
-            )
-            .unwrap();
-
-        resume_tx.send(()).unwrap();
-        let t2_out = t2.join().unwrap();
-        assert!(
-            matches!(t2_out, DeclaredTakeOutcome::Refused(_)),
-            "expected paused Taker 2 to be refused against settled 25.0 balance, got {t2_out:?}"
-        );
+        let cases = [case];
+        assert!(eval_cases_seen_by(&cat, &ledger, &cases, &eval_opts, seen, not_again).is_err());
+        std::fs::remove_dir(&cache).unwrap();
+        assert_eq!(ledger.list(Some("acc1/g1")).unwrap().len(), 1);
     }
 
     #[test]
@@ -3961,7 +3425,7 @@ model = "m1"
         opts.harnesses = stub_cards(&cat);
         opts.timeout_override = Some(1);
         opts.order_id = "o-hang".into();
-        let recs = execute_with_observer(
+        let recs = execute_seen_by(
             &cat,
             &ledger,
             &opts,
@@ -4012,7 +3476,7 @@ model = "m1"
         opts.order.tier = Some("fast".into());
         opts.wait_max_secs = 20;
         let mut polls = 0usize;
-        let recs = execute_with_observer(
+        let recs = execute_seen_by(
             &cat,
             &ledger,
             &opts,
@@ -4050,7 +3514,7 @@ model = "m1"
     }
 
     #[test]
-    fn exhaustion_is_written_before_the_slot_is_released() {
+    fn the_next_look_finds_the_offer_exhausted() {
         let dir = tempfile::tempdir().unwrap();
         let brief = dir.path().join("brief.txt");
         std::fs::write(&brief, "work").unwrap();
@@ -4065,8 +3529,7 @@ model = "m1"
         let mut opts = base_opts(dir.path(), brief, dir.path().join("runs.jsonl"), "true");
         opts.harnesses = stub_cards(&cat);
         let mut seen = Vec::new();
-        let _ = execute_with_observer(&cat, &ledger, &opts, refilled, |_| {
-            // The slot is still held while the balance is read again.
+        let _ = execute_seen_by(&cat, &ledger, &opts, refilled, |_| {
             let cache = std::fs::read_to_string(state.join("observe-cache.json")).unwrap();
             seen.push(cache.contains("acc1/m1/a1"));
             refilled()
@@ -4088,13 +3551,13 @@ model = "m1"
         let ledger = Ledger::new(dir.path().join("state"));
         let mut opts = base_opts(dir.path(), brief, dir.path().join("runs.jsonl"), "true");
         opts.harnesses = stub_cards(&cat);
-        let mut backend = CallbackBackend::new(&ledger, refilled, |_: &[&str]| refilled());
+        let mut readings = seen_by(&cat, &ledger, refilled, |_| refilled());
         let mut outcomes = Vec::new();
-        let _ = execute_with_backend(
+        let _ = execute_with(
             &cat,
             &ledger,
             &opts,
-            &mut backend,
+            &mut readings,
             Some(&mut outcomes),
             None,
         );
@@ -4128,52 +3591,38 @@ model = "m1"
         };
         // The pool refills only at the second poll, after the announced reset.
         let mut polls = 0;
-        let recs = execute_with_observer(&cat, &ledger, &opts, empty, |used| {
-            if used.is_empty() {
-                polls += 1;
-                if polls < 2 {
-                    return empty();
-                }
-            }
-            refilled()
+        let recs = execute_seen_by(&cat, &ledger, &opts, empty, |_| {
+            polls += 1;
+            if polls < 2 { empty() } else { refilled() }
         })
         .unwrap();
         assert!(recs[0].pass, "{recs:?}");
     }
 
     #[test]
-    fn a_poll_does_not_reuse_a_reading_older_than_one_poll() {
+    fn a_waiting_order_asks_the_plan_however_young_its_last_reading_is() {
         let dir = tempfile::tempdir().unwrap();
         let cat = test_catalog(dir.path(), r#"["true"]"#, r#"["true"]"#, r#"["true"]"#);
         let ledger = Ledger::new(dir.path().join("state"));
-        let mut targets = cat.pool_targets();
-        targets.truncate(1);
-        targets[0].observer = caio::ObserverConfig {
+        ledger
+            .publish_observations(&[fresh_obs("acc1/g1", 0.0, None)])
+            .unwrap();
+        // The plan itself says that 77 are left by now.
+        let mut readings = Readings::live(&cat, &ledger, READING_SECS, Some(5), None);
+        readings.targets.retain(|t| t.pool == "acc1/g1");
+        readings.targets[0].observer = caio::ObserverConfig {
             kind: caio::ObserverKind::AgyUsage,
             provider: None,
             group: Some("G".into()),
-            argv: vec![
-                "printf".into(),
-                "%b".into(),
-                "G\tWindow\t50%\t2099-01-01T00:00:00Z\n".into(),
-            ],
+            argv: ["printf", "%b", "G\tWindow\t77%\t2099-01-01T00:00:00Z\n"]
+                .map(str::to_owned)
+                .to_vec(),
             timeout_secs: 25,
         };
-        let mut old = fresh_obs(&targets[0].pool, 0.0, None);
-        old.observed_at = caio::time::format_rfc3339(now_secs() - 1);
-        ledger.publish_observations(&[old]).unwrap();
-        let mut backend = LiveBackend {
-            ledger: &ledger,
-            targets,
-            max_age_secs: 900,
-            quota_timeout: Some(5),
-            repo_root: None,
-            read: HashMap::new(),
-        };
-        let pool = [backend.targets[0].pool.clone()];
-        assert_eq!(backend.readings(&pool).unwrap()[0].left, Some(0.0));
-        backend.look_again().unwrap();
-        assert_eq!(backend.readings(&pool).unwrap()[0].left, Some(50.0));
+        let pool = ["acc1/g1".to_owned()];
+        assert_eq!(readings.of(&pool).unwrap()[0].left, Some(0.0));
+        readings.look_again();
+        assert_eq!(readings.of(&pool).unwrap()[0].left, Some(77.0));
     }
 
     #[test]
@@ -4201,7 +3650,7 @@ model = "m1"
                 fresh_obs("acc1/g2", 0.0, None),
             ])
         };
-        let recs = execute_with_observer(&cat, &ledger, &opts, empty, |_| refilled()).unwrap();
+        let recs = execute_seen_by(&cat, &ledger, &opts, empty, |_| refilled()).unwrap();
         assert!(recs[0].pass, "{recs:?}");
 
         // SlotRefused arm: disk cache stays at 0.0 so acquire refuses, deadline reached -> NoOffer.
@@ -4209,20 +3658,8 @@ model = "m1"
             .publish_observations(&[fresh_obs("acc1/g1", 0.0, None)])
             .unwrap();
         opts.order.deadline = Some(caio::time::format_rfc3339(now_secs()));
-        struct StaleCacheBackend;
-        impl RunBackend for StaleCacheBackend {
-            fn readings(&mut self, _pools: &[String]) -> Result<Vec<PoolObservation>> {
-                refilled()
-            }
-            fn look_again(&mut self) -> Result<()> {
-                Ok(())
-            }
-            fn settle(&mut self, _guard: SlotGuard<'_>) -> Result<()> {
-                Ok(())
-            }
-        }
-        let mut backend = StaleCacheBackend;
-        let err = execute_with_backend(&cat, &ledger, &opts, &mut backend, None, None).unwrap_err();
+        let mut readings = Readings::new(&cat, 0, Box::new(|_, _| refilled()));
+        let err = execute_with(&cat, &ledger, &opts, &mut readings, None, None).unwrap_err();
         assert!(err.is::<NoOffer>(), "expected NoOffer, got {err:#}");
     }
 }

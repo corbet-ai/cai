@@ -179,7 +179,7 @@ declares it; a review-only account is never used for builds). Each offer declare
 data; a busy offer is skipped, never queued behind (except order type `this-tier-wait`, which polls
 its named tier). The quota of an offer is read when its turn comes, not those of all accounts
 beforehand. Every attempt reserves its slot(s) and lane through the slot ledger before the harness
-starts and settles them when it ends; gate failure, harness death, or timeout steps up to the next
+starts, and they end with it; gate failure, harness death, or timeout steps up to the next
 candidate. One JSON line per attempt lands in the journal (`--runs`, default `runs.jsonl` in the
 state directory): order id, slice id (default: the order id), request id (default: a new
 `r-<seconds>-<pid>` per run), kind, tier, offer, harness, maker, start, seconds, exit, gate result,
@@ -217,14 +217,16 @@ the two differ where a driver hands the text on. `offered` says whether an offer
 
 ## Observation
 
-No timer runs inside `cai`. `cai quota --json` reads on demand (and an order refreshes the used pool
-after attempt 1 before selecting a retry), caching readings with their age in
-`<state_dir>/observe-cache.json`. The JSON schema is defined by `caio` and is the
-single interface for desktop bars, web dashboards, and the separate optimiser.
+No timer runs inside `cai`. A plan is asked by `cai quota`, and by an order that has to know what is
+left when the last reading no longer tells: it is older than five minutes (`--max-age`), or what
+ended since might have used up a tenth of what was free. Asking takes 3 to 23 seconds, longer than
+many an answer. So nobody asks when a run has ended: what it may have drawn is taken off until the
+next reading. Readings are kept with their age in `<state_dir>/observe-cache.json`. The JSON schema
+is defined by `caio` and is the single interface for desktop bars, web dashboards, and the separate
+optimiser.
 
-`caio` uses `CodexBarCLI` (when installed via `CAI_CODEXBAR_BIN`, `.tools/codexbar/CodexBarCLI`,
-or `PATH`) for `claude`, `codex`, and `opencodego`, and falls back to native `agy usage` for the
-Google plan's two separate quota pools (`Gemini Models` and `Claude and GPT models`).
+How a plan is read is said in its account file, under `[pools.observer]`. The README of `caio` tells
+which ways there are.
 
 ## Security invariants
 
@@ -243,10 +245,10 @@ Google plan's two separate quota pools (`Gemini Models` and `Claude and GPT mode
   unknown capacity and grant no slot or match except on pools declared `unmetered = true`.
 - **Single state lock, per-pool sequence order, and liveness-based reservations:** ONE exclusive
   lock (`state.lock`) guards both `observe-cache.json` and `slots.json`. `take` reads the newest
-  balance from cache, checks age, subtracts live reservations, checks the declared reserve, and
-  grants under that lock. Publish order is a per-pool sequence number (`seq`). Reservations record
-  holder PID and process start time and never expire while their holder lives; settlement publishes
-  the refreshed balance OR marks the pool unknown before releasing in one lock step.
+  balance from cache, checks its age, takes off what is held and what ended since, checks the
+  declared reserve, and grants under that lock. Publish order is a per-pool sequence number (`seq`).
+  Reservations record holder PID and process start time and never expire while their holder lives.
+  Where the provider said that a limit is reached, the reading is void before the slots are free.
 - **Strict harness parsing:** object-valued `error` fields and malformed promised JSON always
   produce an error and never pass silently.
 - **Safe maker exclusion:** routed pool offers declare `maker = "routed"` and

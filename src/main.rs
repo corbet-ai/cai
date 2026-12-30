@@ -470,7 +470,7 @@ struct TestArgs {
     #[arg(long, value_name = "SECS")]
     quota_timeout: Option<u64>,
     /// Use a quota reading up to this many seconds old
-    #[arg(long, value_name = "SECS", default_value_t = 60)]
+    #[arg(long, value_name = "SECS", default_value_t = run::READING_SECS)]
     max_age: u64,
     /// The journal [default: results.jsonl in the state directory]
     #[arg(long, value_name = "FILE")]
@@ -583,7 +583,7 @@ struct Wish {
     #[arg(long, default_value = "cai")]
     holder: String,
     /// Use a quota reading up to this many seconds old
-    #[arg(long, value_name = "SECS", default_value_t = 60)]
+    #[arg(long, value_name = "SECS", default_value_t = run::READING_SECS)]
     max_age: u64,
 }
 

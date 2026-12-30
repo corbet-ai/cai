@@ -454,20 +454,11 @@ fn defect1_sigterm_and_sigint_mid_gate_stop_gate_release_slot_and_journal() {
             "{sig_name}: gate grandchild {grandchild_pid} outlived cai"
         );
 
-        // Reservation must be released and pool marked unknown.
         let slots: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(state.join("slots.json")).unwrap()).unwrap();
         assert!(
-            slots["reservations"].as_array().unwrap().is_empty(),
-            "{sig_name}: reservation still held after gate interruption: {slots}"
-        );
-        let cache: serde_json::Value =
-            serde_json::from_str(&fs::read_to_string(state.join("observe-cache.json")).unwrap())
-                .unwrap();
-        assert_eq!(
-            cache["entries"]["acc1/g1"]["status"].as_str(),
-            Some("error"),
-            "{sig_name}: pool not marked unknown on gate interruption: {cache}"
+            slots["reservations"][0]["ended_at"].is_u64(),
+            "{sig_name}: slot still held after gate interruption: {slots}"
         );
 
         // Journal must contain a completed killed_by_signal record.
@@ -1545,16 +1536,8 @@ model = "sonnet"
     let slots: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(state.join("slots.json")).unwrap()).unwrap();
     assert!(
-        slots["reservations"].as_array().unwrap().is_empty(),
-        "reservation still held after staging interruption: {slots}"
-    );
-    let cache: serde_json::Value =
-        serde_json::from_str(&fs::read_to_string(state.join("observe-cache.json")).unwrap())
-            .unwrap();
-    assert_eq!(
-        cache["entries"]["example-claude-second/plan"]["status"].as_str(),
-        Some("error"),
-        "pool not marked unknown on staging interruption: {cache}"
+        slots["reservations"][0]["ended_at"].is_u64(),
+        "slot still held after staging interruption: {slots}"
     );
 
     let raw = fs::read_to_string(&runs).unwrap();

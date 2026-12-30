@@ -642,15 +642,18 @@ BEFORE_REL="$("$CAI" --vendors "$TMP/v" --accounts "$TMP/a" --profiles "$TMP/p" 
 "$CAI" --vendors "$TMP/v" --accounts "$TMP/a" --profiles "$TMP/p" --state-dir "$RACE_STATE" quota release --id "$FIRST_ID" >/dev/null
 AFTER_REL="$("$CAI" --vendors "$TMP/v" --accounts "$TMP/a" --profiles "$TMP/p" --state-dir "$RACE_STATE" quota list --json | python3 -I -c 'import json,sys; print(len(json.load(sys.stdin)))')"
 test "$AFTER_REL" -eq "$((BEFORE_REL - 1))"
-# Explicit release marks the pool unknown: immediate retake MUST be refused until refreshed.
+# A release frees the slot. Its units stay off the pool until the plan is asked again: an immediate
+# retake MUST be refused.
 if "$CAI" --vendors "$TMP/v" --accounts "$TMP/a" --profiles "$TMP/p" --state-dir "$RACE_STATE" \
   quota take --pool race-acc/shared --units 10 --holder "repl" --pid "$$" >/dev/null 2>&1; then
-  echo "FAIL: slot take succeeded after explicit release without refresh" >&2; exit 1
+  echo "FAIL: slot take succeeded after explicit release without a new reading" >&2; exit 1
 fi
+# A reading of the same second still counts as one of before the release.
+sleep 1
 "$CAI" --vendors "$TMP/v" --accounts "$TMP/a" --profiles "$TMP/p" --state-dir "$RACE_STATE" quota --json >/dev/null
 "$CAI" --vendors "$TMP/v" --accounts "$TMP/a" --profiles "$TMP/p" --state-dir "$RACE_STATE" \
   quota take --pool race-acc/shared --units 10 --holder "repl" --pid "$$" >/dev/null
-echo "slot release settlement + observe + retake (declared reserve): ok"
+echo "slot release + observe + retake (declared reserve): ok"
 
 echo "== offline fail-closed stale observation check =="
 mkdir -p "$TMP/stale_state"
@@ -680,15 +683,17 @@ if "$CAI" --vendors "$TMP/v" --accounts "$TMP/a" --profiles "$TMP/p" --state-dir
   quota take --pool priv-acc/g1 --units 1 --holder h1 --pid "$$" >/dev/null 2>&1; then
   echo "FAIL: stale observation granted a slot" >&2; exit 1
 fi
+# An order does not go by it either. Whatever age it was told to accept, it asks a plan again whose
+# account takes no reading that old.
 "$CAI" --vendors "$TMP/v" --accounts "$TMP/a" --profiles "$TMP/p" --state-dir "$TMP/stale_state" \
   job plan --kind rote --zone private --max-age 3600 --json | python3 -I -c '
-import json, sys
+import json, sys, time
 d = json.load(sys.stdin)
-assert d["decision"]["action"] == "no_eligible", d["decision"]
-assert "unknown capacity" in d["decision"]["reason"], d["decision"]
-assert len(d["eligible_offers"]) == 0, d["eligible_offers"]
-print("stale observation fail-closed in dry-run + slot take: ok")
-'
+assert d["decision"]["action"] == "take", d["decision"]
+kept = json.load(open(sys.argv[1]))["entries"]["priv-acc/g1"]
+assert time.time() - kept["observed_epoch"] < 60, kept
+print("stale observation: no slot, and an order reads anew: ok")
+' "$TMP/stale_state/observe-cache.json"
 
 echo "== offline legacy v1 cache discard check =="
 mkdir -p "$TMP/v1_state"

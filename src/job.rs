@@ -33,11 +33,6 @@ use crate::ask::{Ask, Files, InputFile};
 use crate::job_files::{Folders, InputNeeds, Want, needs_of, tokens_of_text};
 use crate::run::AttemptOutcome;
 
-/// How old a reading of a quota may be. Every run ends with a fresh one of the plan it drew from,
-/// so jobs that follow each other share it, instead of asking the same plan twice per job at up
-/// to twenty seconds each.
-const READING_SECS: u64 = 60;
-
 /// Room for the answer in the context of a model. Few answers are longer; one that does not fit
 /// comes back as cut off, and the next model is asked.
 const ANSWER_TOKENS: u64 = 8_000;
@@ -691,7 +686,7 @@ pub fn run(args: JobArgs) -> Result<ExitCode> {
         gate_timeout: 600,
         runs_path: runs,
         quota_timeout: None,
-        max_age_secs: READING_SECS,
+        max_age_secs: crate::run::READING_SECS,
         order_id: req.order_id.clone(),
         slice_id: req.slice_id.clone(),
         request_id: req.request_id.clone(),

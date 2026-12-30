@@ -257,7 +257,7 @@ fn wait_until(timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
 }
 
 #[test]
-fn b1_cli_release_settles_unknown_hides_id_and_forbids_live_holder_release() {
+fn b1_cli_release_hides_id_and_forbids_live_holder_release() {
     let dir = tempfile::tempdir().unwrap();
     let (v, a, p) = write_catalog(dir.path(), r#"["true"]"#, 26.0);
     let state = dir.path().join("state");
@@ -362,8 +362,8 @@ fn b1_cli_release_settles_unknown_hides_id_and_forbids_live_holder_release() {
     .unwrap();
     assert_eq!(rows_still.as_array().unwrap().len(), 1);
 
-    // Explicit release by --id MUST settle (mark acc1/g1 unknown in observe-cache.json, bump seq)
-    // BEFORE removing the reservation.
+    // A release by --id frees the slot at once. Its unit stays off the pool: something may have
+    // been drawn on it, and the plan was not asked since.
     let rel_id = Command::new(CAI_BIN)
         .args([
             "--state-dir",
@@ -381,20 +381,14 @@ fn b1_cli_release_settles_unknown_hides_id_and_forbids_live_holder_release() {
         String::from_utf8_lossy(&rel_id.stderr)
     );
 
-    let cache_after: serde_json::Value =
-        serde_json::from_str(&fs::read_to_string(state.join("observe-cache.json")).unwrap())
-            .unwrap();
+    let slots: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(state.join("slots.json")).unwrap()).unwrap();
     assert!(
-        cache_after["entries"]["acc1/g1"]["seq"].as_u64().unwrap() >= 2,
-        "explicit release must advance cache seq: {cache_after}"
-    );
-    assert_eq!(
-        cache_after["entries"]["acc1/g1"]["status"].as_str(),
-        Some("error"),
-        "explicit release must mark pool unknown: {cache_after}"
+        slots["reservations"][0]["ended_at"].is_u64(),
+        "the slot has ended: {slots}"
     );
 
-    // Second take WITHOUT a fresh observation MUST be refused (no H3 double-spend).
+    // One unit was free beyond the reserve: a second take WITHOUT a fresh reading is refused.
     let take2 = Command::new(CAI_BIN)
         .args([
             "--vendors",
@@ -426,7 +420,7 @@ fn b1_cli_release_settles_unknown_hides_id_and_forbids_live_holder_release() {
 }
 
 #[test]
-fn b2_sigterm_and_sigint_forward_to_harness_group_wait_and_settle_unknown() {
+fn b2_sigterm_and_sigint_forward_to_harness_group_wait_and_end_the_slots() {
     for (sig_name, sig_flag) in [("SIGTERM", "-TERM"), ("SIGINT", "-INT")] {
         let dir = tempfile::tempdir().unwrap();
         let pid_file = dir.path().join("harness.pids");
@@ -525,20 +519,12 @@ fn b2_sigterm_and_sigint_forward_to_harness_group_wait_and_settle_unknown() {
             "{sig_name}: grandchild {grandchild_pid} outlived cai!"
         );
 
-        // Pool must be marked unknown and reservation removed.
-        let cache: serde_json::Value =
-            serde_json::from_str(&fs::read_to_string(state.join("observe-cache.json")).unwrap())
-                .unwrap();
-        assert_eq!(
-            cache["entries"]["acc1/g1"]["status"].as_str(),
-            Some("error"),
-            "{sig_name}: interrupted run must settle pool unknown: {cache}"
-        );
+        // The slot is free, and what the harness may have drawn is off the pool.
         let slots: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(state.join("slots.json")).unwrap()).unwrap();
         assert!(
-            slots["reservations"].as_array().unwrap().is_empty(),
-            "{sig_name}: reservation should be cleared after harness died and pool marked unknown"
+            slots["reservations"][0]["ended_at"].is_u64(),
+            "{sig_name}: the slot has ended: {slots}"
         );
     }
 }
@@ -704,8 +690,7 @@ fn b2_sigkill_kills_harness_via_pdeathsig_and_keeps_reservation_while_group_live
             "competitor crossed reserve while grandchild in harness_pgid still lives!"
         );
 
-        // 3. Kill grandchild; once the entire process group is gone, reaping succeeds and marks
-        //    acc1/g1 unknown!
+        // 3. Kill grandchild; once the entire process group is gone, the slot has ended.
         send_signal("-KILL", grandchild_pid);
         assert!(
             wait_until(PATIENCE, || !is_pgid_live(harness_pid)),
@@ -725,20 +710,13 @@ fn b2_sigkill_kills_harness_via_pdeathsig_and_keeps_reservation_while_group_live
         let rows_after: serde_json::Value = serde_json::from_slice(&list_after.stdout).unwrap();
         assert!(
             rows_after.as_array().unwrap().is_empty(),
-            "reservation should be reaped once both cai and harness_pgid are dead"
-        );
-        let cache: serde_json::Value =
-            serde_json::from_str(&fs::read_to_string(state.join("observe-cache.json")).unwrap())
-                .unwrap();
-        assert_eq!(
-            cache["entries"]["acc1/g1"]["status"].as_str(),
-            Some("error")
+            "the slot should have ended once both cai and harness_pgid are dead"
         );
     }
 }
 
 #[test]
-fn b2_eval_sigterm_forwards_to_harness_group_and_settles_unknown() {
+fn b2_eval_sigterm_forwards_to_harness_group_and_ends_the_slots() {
     let dir = tempfile::tempdir().unwrap();
     let pid_file = dir.path().join("eval_harness.pids");
     let cases_dir = dir.path().join("cases/eval-hang");
@@ -825,12 +803,11 @@ fn b2_eval_sigterm_forwards_to_harness_group_and_settles_unknown() {
         !results.exists(),
         "interrupted eval must not write a pass record"
     );
-    let cache: serde_json::Value =
-        serde_json::from_str(&fs::read_to_string(state.join("observe-cache.json")).unwrap())
-            .unwrap();
-    assert_eq!(
-        cache["entries"]["acc1/g1"]["status"].as_str(),
-        Some("error")
+    let slots: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(state.join("slots.json")).unwrap()).unwrap();
+    assert!(
+        slots["reservations"][0]["ended_at"].is_u64(),
+        "the slot has ended: {slots}"
     );
 }
 

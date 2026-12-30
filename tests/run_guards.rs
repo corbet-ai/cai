@@ -3,7 +3,7 @@
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 const OK_HARNESS: &str =
@@ -148,6 +148,10 @@ impl Fx {
     }
 
     fn cai(&self, args: &[&str]) -> Output {
+        ended(self.start(args))
+    }
+
+    fn start(&self, args: &[&str]) -> Child {
         let d = self.dir.path();
         fs::write(
             d.join("launchers.toml"),
@@ -156,7 +160,7 @@ impl Fx {
                 .collect::<String>(),
         )
         .unwrap();
-        let mut child = Command::new(env!("CARGO_BIN_EXE_cai"))
+        Command::new(env!("CARGO_BIN_EXE_cai"))
             .current_dir(d)
             .env_remove("CAI_CAGE")
             .args([
@@ -172,16 +176,7 @@ impl Fx {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .unwrap();
-        let start = Instant::now();
-        while child.try_wait().unwrap().is_none() {
-            if start.elapsed() > Duration::from_secs(20) {
-                child.kill().unwrap();
-                panic!("cai did not end: {args:?}");
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        child.wait_with_output().unwrap()
+            .unwrap()
     }
 
     /// A cage that knows the harnesses `names`, notes what it is told to start, and starts it as
@@ -256,6 +251,18 @@ impl Fx {
     fn harness_ran(&self) -> bool {
         self.path("work/ran").exists()
     }
+}
+
+fn ended(mut cai: Child) -> Output {
+    let start = Instant::now();
+    while cai.try_wait().unwrap().is_none() {
+        if start.elapsed() > Duration::from_secs(20) {
+            cai.kill().unwrap();
+            panic!("cai did not end");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    cai.wait_with_output().unwrap()
 }
 
 fn code(o: &Output) -> i32 {
@@ -338,9 +345,9 @@ fn a_refusal_of_the_cage_is_no_attempt_and_costs_no_reading() {
     assert_eq!(rows[1]["pass"], true);
     let line = "did not start: acc/m1/a1: the cage refused it: its key is missing";
     assert!(said(&out).contains(line), "{}", said(&out));
-    // One reading to choose by and one after the run; none for the start that never was.
+    // One reading to choose by; none for the start that never was, and none after the run.
     let calls = fs::read_to_string(fx.path("calls")).unwrap();
-    assert_eq!(calls.lines().count(), 2);
+    assert_eq!(calls.lines().count(), 1);
     let slots = String::from_utf8(fx.cai(&["quota", "list"]).stdout).unwrap();
     assert!(slots.contains("no active slots"), "{slots}");
 }
@@ -572,16 +579,42 @@ fn a_harness_that_never_started_leaves_the_shared_pool_usable() {
     }
 }
 
-/// Signals `cai` while it reads the pool again after the harness (the second observer call).
-const SIGNAL_AT_SETTLEMENT: &str = "[ $n -eq 2 ] && { kill -INT $PPID; sleep 0.2; }";
+/// Start `cai`, whose harness then ends with `last_words`, and send it a signal between the line of
+/// that run in `log` and the end of its slots, for which it needs the lock.
+fn signalled_before_its_slots_end(fx: &Fx, args: &[&str], last_words: &str, log: &str) -> Output {
+    let (state, go) = (fx.path("state"), fx.path("go"));
+    let body = format!(
+        "#!/bin/sh\ncat >/dev/null\nwhile [ ! -e {} ]; do sleep 0.02; done\n{last_words}\n",
+        go.display()
+    );
+    fx.harness(1, &body);
+    let until = |file: &str, says: fn(&str) -> bool| {
+        let start = Instant::now();
+        while !says(&fs::read_to_string(fx.path(file)).unwrap_or_default()) {
+            assert!(start.elapsed() < Duration::from_secs(10), "{file}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let cai = fx.start(args);
+    until("state/slots.json", |slots| slots.contains("harness_pgid"));
+    let lock = cai::o::StateLock::acquire(&state).unwrap();
+    fs::write(&go, "").unwrap();
+    until(log, |lines| lines.lines().any(|l| !l.contains("inflight")));
+    let pid = cai.id().to_string();
+    Command::new("kill").args(["-INT", &pid]).status().unwrap();
+    std::thread::sleep(Duration::from_millis(50));
+    drop(lock);
+    ended(cai)
+}
 
 #[test]
-fn a_signal_during_settlement_ends_the_order_after_it() {
+fn a_signal_before_the_slots_end_ends_the_order_after_them() {
     let fx = Fx::new(2);
-    fx.harness(1, "#!/bin/sh\ncat >/dev/null\nexit 1\n");
-    fx.observer(SIGNAL_AT_SETTLEMENT);
-    let out = fx.run(&[]);
-    assert_eq!(code(&out), 130);
+    let mut args = vec!["job", "climb", "--kind", "rote", "--brief", "brief.txt"];
+    args.extend(["--gate", "true", "--dir", "work", "--runs", "runs.jsonl"]);
+    args.extend(["--zone", "public", "--no-cage"]);
+    let out = signalled_before_its_slots_end(&fx, &args, "exit 1", "runs.jsonl");
+    assert_eq!(code(&out), 130, "{}", said(&out));
     assert_eq!(fx.journal().len(), 1);
     assert!(!fx.harness_ran(), "no further attempt after a signal");
     let slots = String::from_utf8(fx.cai(&["quota", "list"]).stdout).unwrap();
@@ -600,10 +633,10 @@ fn case(fx: &Fx, id: &str, private: bool) {
     .unwrap();
 }
 
+const EVAL: &str = "test run --no-cage --account acc --model m1 --results results.jsonl";
+
 fn eval(fx: &Fx) -> Output {
-    let mut args = vec!["test", "run", "--no-cage", "--account", "acc"];
-    args.extend(["--model", "m1", "--results", "results.jsonl"]);
-    fx.cai(&args)
+    fx.cai(&EVAL.split(' ').collect::<Vec<_>>())
 }
 
 #[test]
@@ -659,15 +692,22 @@ fn a_case_runs_in_the_cage_with_its_brief_in_the_folder() {
 }
 
 #[test]
-fn a_signal_during_eval_settlement_stops_after_it() {
+fn a_signal_before_the_slots_of_a_case_end_stops_after_them() {
     let fx = Fx::new(1);
     case(&fx, "one", false);
     case(&fx, "two", false);
-    fx.observer(SIGNAL_AT_SETTLEMENT);
-    let out = eval(&fx);
-    assert_eq!(code(&out), 130);
+    let args: Vec<&str> = EVAL.split(' ').collect();
+    let out = signalled_before_its_slots_end(
+        &fx,
+        &args,
+        "printf '%s' '{\"result\":\"ok\"}'",
+        "results.jsonl",
+    );
+    assert_eq!(code(&out), 130, "{}", said(&out));
     let results = fs::read_to_string(fx.path("results.jsonl")).unwrap();
     assert_eq!(results.lines().count(), 1, "the second case must not start");
+    let slots = String::from_utf8(fx.cai(&["quota", "list"]).stdout).unwrap();
+    assert!(slots.contains("no active slots"), "{slots}");
 }
 
 #[test]
