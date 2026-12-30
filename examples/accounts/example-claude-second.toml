@@ -2,7 +2,7 @@ title = "Claude Code (second example account)"
 vendor = "anthropic"
 form = "subscription"
 zones = ["public", "private"]
-enabled_access = ["claude-remote-ssh"]
+enabled_access = ["claude-notebook-ssh"]
 notes = "Second example account on another host, started over ssh."
 
 [[pools]]

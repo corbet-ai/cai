@@ -60,49 +60,26 @@ struct Cli {
     command: Cmd,
 }
 
-/// Where the declarations and the state lie. An installed `cai` brings them along.
+/// Where the declarations and the state lie. What is the same for everybody is built in; the
+/// accounts are one's own, and so is who is tried for which work.
 #[derive(Args)]
 #[command(next_help_heading = "Where things lie")]
 struct Places {
-    /// Vendor declarations
-    #[arg(
-        long,
-        global = true,
-        hide_short_help = true,
-        value_name = "DIR",
-        default_value = "v"
-    )]
-    vendors: PathBuf,
-    /// Account declarations
-    #[arg(
-        long,
-        global = true,
-        hide_short_help = true,
-        value_name = "DIR",
-        default_value = "a"
-    )]
-    accounts: PathBuf,
-    /// Kinds of work and who is tried for them
-    #[arg(
-        long,
-        global = true,
-        hide_short_help = true,
-        value_name = "DIR",
-        default_value = "p"
-    )]
-    profiles: PathBuf,
-    /// Prompt sheets [default: `prompt` below --profiles]
+    /// Account declarations [default: $XDG_CONFIG_HOME/cai/accounts]
+    #[arg(long, global = true, hide_short_help = true, value_name = "DIR")]
+    accounts: Option<PathBuf>,
+    /// Who is tried for which kind of work [default: $XDG_CONFIG_HOME/cai/profiles]
+    #[arg(long, global = true, hide_short_help = true, value_name = "DIR")]
+    profiles: Option<PathBuf>,
+    /// Vendor declarations [default: those built in]
+    #[arg(long, global = true, hide_short_help = true, value_name = "DIR")]
+    vendors: Option<PathBuf>,
+    /// Prompt sheets [default: `prompt` below --profiles, or else those built in]
     #[arg(long, global = true, hide_short_help = true, value_name = "DIR")]
     prompt_sheets: Option<PathBuf>,
-    /// Test cases with known answers
-    #[arg(
-        long,
-        global = true,
-        hide_short_help = true,
-        value_name = "DIR",
-        default_value = "cases"
-    )]
-    cases: PathBuf,
+    /// Test cases with known answers [default: those built in]
+    #[arg(long, global = true, hide_short_help = true, value_name = "DIR")]
+    cases: Option<PathBuf>,
     /// Catalogue of free allowances [default: the one built in]
     #[arg(long, global = true, hide_short_help = true, value_name = "FILE")]
     farm: Option<PathBuf>,
@@ -731,8 +708,32 @@ impl Places {
     /// What is declared, with the cards the harnesses are really started from: an offer is
     /// runnable where they have a launch for it.
     fn catalog(&self) -> Result<Catalog> {
-        let declared = Catalog::load(&self.vendors, &self.accounts, &self.profiles)?;
+        let accounts = usual(self.accounts.as_ref(), "accounts");
+        let declared = Catalog::declared(
+            self.vendors.as_deref(),
+            accounts.as_deref(),
+            self.profiles().as_deref(),
+        )?;
         Ok(declared.with_cards(self.cards()?))
+    }
+
+    /// The same for a command that cannot do without an account. A fresh installation has none.
+    fn catalog_with_accounts(&self) -> Result<Catalog> {
+        let catalog = self.catalog()?;
+        if catalog.accounts.is_empty() {
+            let usual = settings("accounts").context("--accounts is missing")?;
+            let dir = self.accounts.as_ref().unwrap_or(&usual);
+            bail!(
+                "no account is declared in {}; examples: https://git.corbet.ch/corbet-ai/cai, \
+                 folder examples",
+                dir.display()
+            );
+        }
+        Ok(catalog)
+    }
+
+    fn profiles(&self) -> Option<PathBuf> {
+        usual(self.profiles.as_ref(), "profiles")
     }
 
     /// The harness cards: those of `--harnesses-dir`, or else the ones built in.
@@ -752,9 +753,34 @@ impl Places {
         }
     }
 
-    fn prompt_sheets(&self) -> PathBuf {
+    /// The folder of the prompt sheets, where there is one.
+    fn prompt_sheets(&self) -> Option<PathBuf> {
+        let below = || self.profiles().map(|dir| dir.join("prompt"));
         let own = self.prompt_sheets.clone();
-        own.unwrap_or_else(|| self.profiles.join("prompt"))
+        own.or_else(|| below().filter(|dir| dir.is_dir()))
+    }
+
+    /// The test cases, or the one that is asked for: those of `--cases`, or else the ones built
+    /// in, which work from a folder that goes away with the second value.
+    fn cases(&self, id: Option<&str>) -> Result<(Vec<case::Case>, Option<tempfile::TempDir>)> {
+        let (dir, unpacked) = match &self.cases {
+            Some(dir) => (dir.clone(), None),
+            None => {
+                let unpacked = cai::cases::unpack()?;
+                (unpacked.path().to_owned(), Some(unpacked))
+            }
+        };
+        let cases = match id {
+            Some(id) if unpacked.is_some() && !dir.join(id).is_dir() => {
+                bail!("no such case: {id}; `cai test list` shows those built in")
+            }
+            Some(id) => vec![case::load(&dir, id)?],
+            None => case::load_all(&dir)?,
+        };
+        if cases.is_empty() {
+            bail!("no cases under {}", dir.display());
+        }
+        Ok((cases, unpacked))
     }
 
     fn state_dir(&self) -> PathBuf {
@@ -780,8 +806,21 @@ impl Places {
 
     /// The folder the vendor declarations lie in, where readers of quotas look for their tools.
     fn repo_root(&self) -> Option<&Path> {
-        self.vendors.parent().filter(|p| !p.as_os_str().is_empty())
+        let vendors = self.vendors.as_deref();
+        vendors?.parent().filter(|p| !p.as_os_str().is_empty())
     }
+}
+
+/// The folder that was named, or the one of that name among the settings of `cai`, if there is one.
+fn usual(named: Option<&PathBuf>, name: &str) -> Option<PathBuf> {
+    named
+        .cloned()
+        .or_else(|| settings(name).filter(|dir| dir.is_dir()))
+}
+
+/// Where something of that name lies among the settings: beside the file of the launchers.
+fn settings(name: &str) -> Option<PathBuf> {
+    cai::h::default_launcher_config().map(|file| file.with_file_name(name))
 }
 
 /// An offer as `cai offers` shows it.
@@ -849,7 +888,10 @@ impl ShownModel {
 }
 
 fn show_kinds(places: &Places, shape: Option<&str>, json: bool) -> Result<ExitCode> {
-    let vocab = m::load_kinds_vocab(&places.profiles.join("kinds.toml"))?;
+    let vocab = match places.profiles() {
+        Some(dir) => cai::p::load_kinds(&dir)?,
+        None => cai::p::built_in_kinds()?,
+    };
     let kinds = m::filter_kinds_by_shape(&vocab, shape)?;
     if json {
         return print_json(&kinds);
@@ -1130,7 +1172,7 @@ fn show_offers(
     cage: Option<&Path>,
     json: bool,
 ) -> Result<ExitCode> {
-    let catalog = places.catalog()?;
+    let catalog = places.catalog_with_accounts()?;
     let harnesses = places.cards()?;
     let dirs = places.launcher_dirs()?;
     let starter = Starter::new(&harnesses, &dirs, cage);
@@ -1265,7 +1307,7 @@ fn job(places: &Places, job: JobCmd) -> Result<ExitCode> {
         cage: job.cage.context("--cage or CAI_CAGE is missing")?,
         runs: places.journal(job.runs, "runs.jsonl"),
         wanted: job.file.wanted,
-        catalog: places.catalog()?,
+        catalog: places.catalog_with_accounts()?,
         ledger: places.ledger(),
         harnesses: places.cards()?,
         prompt_sheets: places.prompt_sheets(),
@@ -1276,7 +1318,7 @@ fn job(places: &Places, job: JobCmd) -> Result<ExitCode> {
 }
 
 fn plan(places: &Places, args: PlanArgs) -> Result<ExitCode> {
-    let catalog = places.catalog()?;
+    let catalog = places.catalog_with_accounts()?;
     let max_age = args.wish.max_age;
     let order = Order {
         runnable_only: !args.include_unrunnable,
@@ -1346,7 +1388,7 @@ fn plan(places: &Places, args: PlanArgs) -> Result<ExitCode> {
 }
 
 fn climb(places: &Places, args: ClimbArgs) -> Result<ExitCode> {
-    let mut catalog = places.catalog()?;
+    let mut catalog = places.catalog_with_accounts()?;
     let ledger = places.ledger();
     let now = s::now_secs();
     let pid = std::process::id();
@@ -1369,7 +1411,7 @@ fn climb(places: &Places, args: ClimbArgs) -> Result<ExitCode> {
     }
     if let Some(model) = &args.model {
         let Some(profile) = catalog.kinds.get_mut(&order.kind) else {
-            bail!(run::no_such_kind(&catalog, &order.kind));
+            bail!(catalog.unserved(&order.kind));
         };
         run::only_model(profile, model).map_err(anyhow::Error::msg)?;
     }
@@ -1414,7 +1456,7 @@ fn climb(places: &Places, args: ClimbArgs) -> Result<ExitCode> {
 }
 
 fn show_quota(places: &Places, max_age: u64, timeout: Option<u64>, json: bool) -> Result<ExitCode> {
-    let targets = places.catalog()?.pool_targets();
+    let targets = places.catalog_with_accounts()?.pool_targets();
     let snap = places
         .ledger()
         .observe_all(&targets, max_age, timeout, places.repo_root())?;
@@ -1700,7 +1742,8 @@ fn show_report(
 }
 
 fn list_cases(places: &Places) -> Result<ExitCode> {
-    let rows: Vec<Vec<String>> = case::load_all(&places.cases)?
+    let (cases, _unpacked) = places.cases(None)?;
+    let rows: Vec<Vec<String>> = cases
         .into_iter()
         .map(|c| {
             let gate = match &c.gate {
@@ -1721,13 +1764,7 @@ fn list_cases(places: &Places) -> Result<ExitCode> {
 }
 
 fn run_cases(places: &Places, args: TestArgs) -> Result<ExitCode> {
-    let cases = match args.case {
-        Some(id) => vec![case::load(&places.cases, &id)?],
-        None => case::load_all(&places.cases)?,
-    };
-    if cases.is_empty() {
-        bail!("no cases under {}", places.cases.display());
-    }
+    let (cases, _unpacked) = places.cases(args.case.as_deref())?;
     let opts = EvalOptions {
         account: args.account,
         model: args.model,
@@ -1743,7 +1780,7 @@ fn run_cases(places: &Places, args: TestArgs) -> Result<ExitCode> {
         cage: start::cage_choice(args.cage.cage, args.cage.no_cage)?,
     };
     let done = run::eval_cases(
-        &places.catalog()?,
+        &places.catalog_with_accounts()?,
         &places.ledger(),
         &cases,
         &opts,
@@ -1775,7 +1812,7 @@ fn run_cases(places: &Places, args: TestArgs) -> Result<ExitCode> {
 fn show_rules(places: &Places, what: PromptCmd) -> Result<ExitCode> {
     let PromptCmd::Rules { model, kind, json } = what;
     let catalog = places.catalog()?;
-    let sheets = cai::p::prompt::load_sheets(&places.prompt_sheets(), &catalog.kinds_vocab)?;
+    let sheets = cai::prompt::sheets(places.prompt_sheets().as_deref(), &catalog.kinds_vocab)?;
     let doc = cai::prompt::query(&catalog, &sheets, kind.as_deref(), model.as_deref())?;
     if json {
         return print_json(&doc);

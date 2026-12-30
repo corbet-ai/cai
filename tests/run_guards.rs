@@ -50,6 +50,20 @@ fn remote(bundle: &str, fetch: &str) -> String {
     )
 }
 
+/// Where things lie in the folder of an `Fx`.
+const PLACES: [&str; 10] = [
+    "--vendors",
+    "v",
+    "--accounts",
+    "a",
+    "--profiles",
+    "p",
+    "--harnesses-dir",
+    "cards",
+    "--state-dir",
+    "state",
+];
+
 /// One subscription account with one pool; offer `i` is model `m{i}` (maker `mk{i}`) on
 /// access `a{i}` of harness `h{i}`, tried in this order.
 struct Fx {
@@ -65,7 +79,7 @@ impl Fx {
         }
         let mut vendor = String::from("title = \"V\"\n");
         let mut kind = String::from(
-            "kind = \"rote\"\ndefault_tier = \"fast\"\n[[tiers]]\nid = \"fast\"\n[tiers.settings]\n",
+            "kind = \"act\"\ndefault_tier = \"fast\"\n[[tiers]]\nid = \"fast\"\n[tiers.settings]\n",
         );
         let mut enabled = Vec::new();
         for i in 1..=offers {
@@ -78,7 +92,7 @@ impl Fx {
             enabled.push(format!("\"a{i}\""));
         }
         fs::write(d.join("v/vend.toml"), vendor).unwrap();
-        fs::write(d.join("p/kinds/rote.toml"), kind).unwrap();
+        fs::write(d.join("p/kinds/act.toml"), kind).unwrap();
         fs::write(d.join("p/order.toml"), "account_order = [\"acc\"]\n").unwrap();
         fs::write(
             d.join("a/acc.toml"),
@@ -163,14 +177,8 @@ impl Fx {
         Command::new(env!("CARGO_BIN_EXE_cai"))
             .current_dir(d)
             .env_remove("CAI_CAGE")
-            .args([
-                "--harnesses-dir",
-                "cards",
-                "--state-dir",
-                "state",
-                "--cases",
-                "cases",
-            ])
+            .args(PLACES)
+            .args(["--cases", "cases"])
             .args(["--launcher-config", "launchers.toml"])
             .args(args)
             .stdout(Stdio::piped())
@@ -224,7 +232,7 @@ impl Fx {
             "job",
             "climb",
             "--kind",
-            "rote",
+            "act",
             "--brief",
             "brief.txt",
             "--gate",
@@ -425,7 +433,7 @@ fn a_quota_is_read_only_when_its_offer_is_looked_at() {
     fs::write(fx.path("a/acc2.toml"), second).unwrap();
     let meter = fs::read_to_string(fx.path("observe.sh")).unwrap();
     exe(&fx.path("observe2.sh"), &meter.replace("calls", "calls2"));
-    let kind = fx.path("p/kinds/rote.toml");
+    let kind = fx.path("p/kinds/act.toml");
     let text = fs::read_to_string(&kind).unwrap()
         + "[[tiers.candidates]]\naccount = \"acc2\"\nmodel = \"m1\"\n";
     fs::write(&kind, text).unwrap();
@@ -483,18 +491,15 @@ fn an_offer_without_a_card_never_runs_the_vendor_argv() {
     let out = Command::new(env!("CARGO_BIN_EXE_cai"))
         .current_dir(fx.dir.path())
         .env("PATH", path)
+        .args(PLACES)
         .args([
-            "--harnesses-dir",
-            "cards",
-            "--state-dir",
-            "state",
             "job",
             "climb",
             "--zone",
             "public",
             "--no-cage",
             "--kind",
-            "rote",
+            "act",
         ])
         .args([
             "--brief",
@@ -610,7 +615,7 @@ fn signalled_before_its_slots_end(fx: &Fx, args: &[&str], last_words: &str, log:
 #[test]
 fn a_signal_before_the_slots_end_ends_the_order_after_them() {
     let fx = Fx::new(2);
-    let mut args = vec!["job", "climb", "--kind", "rote", "--brief", "brief.txt"];
+    let mut args = vec!["job", "climb", "--kind", "act", "--brief", "brief.txt"];
     args.extend(["--gate", "true", "--dir", "work", "--runs", "runs.jsonl"]);
     args.extend(["--zone", "public", "--no-cage"]);
     let out = signalled_before_its_slots_end(&fx, &args, "exit 1", "runs.jsonl");
@@ -626,7 +631,7 @@ fn case(fx: &Fx, id: &str, private: bool) {
     fs::write(
         fx.path("cases").join(id).join("case.toml"),
         format!(
-            "title = \"c\"\nbucket = \"rote\"\nprivate = {private}\nprompt = \"p\"\n\
+            "title = \"c\"\nbucket = \"act\"\nprivate = {private}\nprompt = \"p\"\n\
              [gate]\nkind = \"command\"\ncommand = \"true\"\n"
         ),
     )
@@ -650,7 +655,7 @@ fn eval_succeeds_only_when_every_case_gave_a_result() {
     // A failing case takes precedence over a refused case (exit 1).
     fs::write(
         fx.path("cases/open/case.toml"),
-        "title = \"c\"\nbucket = \"rote\"\nprivate = false\nprompt = \"p\"\n\
+        "title = \"c\"\nbucket = \"act\"\nprivate = false\nprompt = \"p\"\n\
          [gate]\nkind = \"command\"\ncommand = \"false\"\n",
     )
     .unwrap();
@@ -718,7 +723,7 @@ fn a_signal_during_eval_gate_kills_the_gate_and_stops() {
     fs::write(
         fx.path("cases/slow/case.toml"),
         format!(
-            "title = \"slow\"\nbucket = \"rote\"\nprivate = false\nprompt = \"p\"\n\
+            "title = \"slow\"\nbucket = \"act\"\nprivate = false\nprompt = \"p\"\n\
              [gate]\nkind = \"command\"\ncommand = \"echo $$ > '{}' && sleep 30\"\n\
              timeout_secs = 30\n",
             ready.display()
@@ -733,11 +738,8 @@ fn a_signal_during_eval_gate_kills_the_gate_and_stops() {
     let mut child = Command::new(env!("CARGO_BIN_EXE_cai"))
         .current_dir(fx.dir.path())
         .env("PATH", path)
+        .args(PLACES)
         .args([
-            "--harnesses-dir",
-            "cards",
-            "--state-dir",
-            "state",
             "--cases",
             "cases",
             "test",
@@ -801,7 +803,7 @@ fn a_signal_during_eval_slot_refusal_stops_instead_of_continuing() {
     .unwrap();
     fs::write(
         c1_dir.join("case.toml"),
-        "title = \"c1\"\nbucket = \"rote\"\nprivate = false\nprompt_file = \"p.txt\"\n\
+        "title = \"c1\"\nbucket = \"act\"\nprivate = false\nprompt_file = \"p.txt\"\n\
          [gate]\nkind = \"command\"\ncommand = \"true\"\n",
     )
     .unwrap();
@@ -1179,13 +1181,13 @@ fn a_cage_in_the_environment_is_in_nobodys_way() {
         &["offers", "free", "--json"],
         &["job", "schema"],
         &["quota", "list"],
-        &["job", "plan", "--kind", "rote", "--zone", "public"],
+        &["job", "plan", "--kind", "act", "--zone", "public"],
     ];
     for args in words {
         let out = Command::new(env!("CARGO_BIN_EXE_cai"))
             .current_dir(fx.path("."))
             .env("CAI_CAGE", "/nowhere/cage")
-            .args(["--harnesses-dir", "cards", "--state-dir", "state"])
+            .args(PLACES)
             .args(args)
             .output()
             .unwrap();

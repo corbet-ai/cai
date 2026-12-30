@@ -276,7 +276,7 @@ impl RunOptions {
 /// Outcome of a declared-pool `cai quota take` operation.
 pub use cais::DeclaredTakeOutcome;
 
-/// Reserve `units` on a declared pool using ONLY its declared metadata from `a/`. Everything
+/// Reserve `units` on a declared pool using ONLY what the file of its account declares. Everything
 /// (reading the newest cached balance, checking its age, taking off what is held and what ended
 /// since, checking `protected_reserve`, and granting) runs under `state.lock`.
 pub fn take_declared_slot(
@@ -289,7 +289,7 @@ pub fn take_declared_slot(
 ) -> Result<DeclaredTakeOutcome> {
     let (_, decl) = catalog
         .pool_decl(pool)
-        .with_context(|| format!("unknown pool {pool:?} (must be declared under a/)"))?;
+        .with_context(|| format!("unknown pool {pool:?}: no account declares it"))?;
 
     cais::take_declared_slot(
         ledger,
@@ -383,20 +383,6 @@ pub fn ended(rec: &RunRecord) -> String {
         (None, Some(code)) => format!("{line}  gate exit {code}"),
         (None, None) => line,
     }
-}
-
-/// Why no order of this kind can be served: nobody knows the word, or nobody offers the work.
-pub fn no_such_kind(catalog: &Catalog, kind: &str) -> String {
-    let offered: Vec<&str> = catalog.kinds.keys().map(String::as_str).collect();
-    let what = if catalog.kinds_vocab.iter().any(|k| k.id == kind) {
-        "nothing is offered yet for kind"
-    } else {
-        "unknown kind"
-    };
-    format!(
-        "{what} {kind:?}; there are offers for {}",
-        offered.join(", ")
-    )
 }
 
 /// Returned when an order ends before any harness started: no eligible offer, or the time an
@@ -2377,9 +2363,9 @@ protected_reserve = 10.0
 
         std::fs::write(dir.join("p/order.toml"), "account_order = [\"acc1\"]\n").unwrap();
         std::fs::write(
-            p.join("rote.toml"),
+            p.join("act.toml"),
             r#"
-kind = "rote"
+kind = "act"
 default_tier = "fast"
 [[tiers]]
 id = "fast"
@@ -2527,7 +2513,7 @@ model = "m3"
     fn base_opts(dir: &Path, brief: PathBuf, runs: PathBuf, gate: &str) -> RunOptions {
         RunOptions {
             order: Order {
-                kind: "rote".into(),
+                kind: "act".into(),
                 tier: Some("fast".into()),
                 order_type: OrderType::NowAnyTier,
                 deadline: None,
@@ -2656,7 +2642,7 @@ model = "m3"
         let case = Case::parse(
             "c1",
             dir.path(),
-            "bucket = \"rote\"\nprivate = false\nprompt = \"hi\"\n[gate]\nkind = \"command\"\ncommand = \"test -f ok\"\n",
+            "bucket = \"act\"\nprivate = false\nprompt = \"hi\"\n[gate]\nkind = \"command\"\ncommand = \"test -f ok\"\n",
         )
         .unwrap();
         let eval_opts = EvalOptions {
@@ -2755,9 +2741,9 @@ protected_reserve = 10.0
         )
         .unwrap();
         std::fs::write(
-            p.join("rote.toml"),
+            p.join("act.toml"),
             r#"
-kind = "rote"
+kind = "act"
 default_tier = "fast"
 [[tiers]]
 id = "fast"
@@ -2958,9 +2944,9 @@ protected_reserve = 10.0
         )
         .unwrap();
         std::fs::write(
-            p.join("rote.toml"),
+            p.join("act.toml"),
             r#"
-kind = "rote"
+kind = "act"
 default_tier = "fast"
 [[tiers]]
 id = "fast"
@@ -3071,9 +3057,9 @@ max_age_secs = 2
         )
         .unwrap();
         std::fs::write(
-            p.join("rote.toml"),
+            p.join("act.toml"),
             r#"
-kind = "rote"
+kind = "act"
 default_tier = "fast"
 [[tiers]]
 id = "fast"
@@ -3175,7 +3161,7 @@ model = "m1"
             Case::parse(
                 id,
                 dir.path(),
-                "bucket = \"rote\"\nprivate = false\nprompt = \"hi\"\n[gate]\nkind = \"command\"\ncommand = \"true\"\n",
+                "bucket = \"act\"\nprivate = false\nprompt = \"hi\"\n[gate]\nkind = \"command\"\ncommand = \"true\"\n",
             )
             .unwrap()
         };
@@ -3280,7 +3266,7 @@ model = "m1"
         let case = Case::parse(
             "c-gate-err",
             dir.path(),
-            "bucket = \"rote\"\nprivate = false\nprompt = \"hi\"\n[gate]\nkind = \"command\"\ncommand = \"true\"\n",
+            "bucket = \"act\"\nprivate = false\nprompt = \"hi\"\n[gate]\nkind = \"command\"\ncommand = \"true\"\n",
         )
         .unwrap();
         let eval_opts = EvalOptions {
@@ -3385,7 +3371,7 @@ model = "m1"
         let case = Case::parse(
             "c",
             dir.path(),
-            "bucket = \"rote\"\nprivate = false\nprompt = \"hi\"\n[gate]\nkind = \"command\"\ncommand = \"true\"\n",
+            "bucket = \"act\"\nprivate = false\nprompt = \"hi\"\n[gate]\nkind = \"command\"\ncommand = \"true\"\n",
         )
         .unwrap();
         let eval_opts = EvalOptions {
@@ -3781,12 +3767,13 @@ mod repro_step2b_tests {
         assert!(!allowed(&any, &offer, &["mk2"]));
     }
 
-    /// The same for every offer of the declarations in this repository.
+    /// The same for every offer of the example accounts.
     #[test]
     fn no_declared_offer_escapes_an_excluded_maker() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let examples = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
+        let (accounts, profiles) = (examples.join("accounts"), examples.join("profiles"));
         let cards = caih::embedded_cards().unwrap();
-        let cat = Catalog::load(&root.join("v"), &root.join("a"), &root.join("p")).unwrap();
+        let cat = Catalog::declared(None, Some(&accounts), Some(&profiles)).unwrap();
         let mut seen = 0;
         for offer in cat.derive_offers() {
             let Some(card) = cards.iter().find(|c| c.harness == offer.harness) else {

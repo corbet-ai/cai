@@ -193,9 +193,9 @@ argv = {obs_cmd}
 
     fs::write(dir.join("p/order.toml"), "account_order = [\"acc1\"]\n").unwrap();
     fs::write(
-        p.join("rote.toml"),
+        p.join("act.toml"),
         r#"
-kind = "rote"
+kind = "act"
 default_tier = "fast"
 [[tiers]]
 id = "fast"
@@ -455,7 +455,7 @@ fn b2_sigterm_and_sigint_forward_to_harness_group_wait_and_end_the_slots() {
                 "public",
                 "--no-cage",
                 "--kind",
-                "rote",
+                "act",
                 "--brief",
                 brief.to_str().unwrap(),
                 "--gate",
@@ -569,7 +569,7 @@ fn b2_sigkill_kills_harness_via_pdeathsig_and_keeps_reservation_while_group_live
             "public",
             "--no-cage",
             "--kind",
-            "rote",
+            "act",
             "--brief",
             brief.to_str().unwrap(),
             "--gate",
@@ -723,7 +723,7 @@ fn b2_eval_sigterm_forwards_to_harness_group_and_ends_the_slots() {
     fs::create_dir_all(&cases_dir).unwrap();
     fs::write(
         cases_dir.join("case.toml"),
-        "title = \"Hang\"\nbucket = \"rote\"\nprivate = false\nprompt = \"hi\"\n[gate]\nkind = \"command\"\ncommand = \"true\"\n",
+        "title = \"Hang\"\nbucket = \"act\"\nprivate = false\nprompt = \"hi\"\n[gate]\nkind = \"command\"\ncommand = \"true\"\n",
     )
     .unwrap();
 
@@ -845,7 +845,7 @@ fn b2_run_timeout_kill_still_kills_harness_group() {
             "public",
             "--no-cage",
             "--kind",
-            "rote",
+            "act",
             "--brief",
             brief.to_str().unwrap(),
             "--gate",

@@ -1,8 +1,8 @@
 title = "Google through OpenCode"
-vendor = "google-gateway"
+vendor = "google-pilot"
 form = "subscription"
 zones = ["public", "private"]
-enabled_access = ["opencode-gateway"]
+enabled_access = ["opencode-pilot"]
 notes = "Shares the Gemini models meter with the Google plan through shared_with there."
 
 

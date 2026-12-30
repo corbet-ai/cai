@@ -2,7 +2,7 @@
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Command, Output};
 
 use serde_json::Value;
@@ -76,8 +76,6 @@ impl Fx {
             );
         }
         fx.write("p/order.toml", "account_order = [\"main\"]\n");
-        let kinds = Path::new(env!("CARGO_MANIFEST_DIR")).join("p/kinds.toml");
-        fs::copy(kinds, fx.path("p/kinds.toml")).unwrap();
         fx.curl("cp \"$from\" \"$to\"");
         fx.write("models.dev", MODELS_DEV);
         fx.write("litellm", LITELLM);

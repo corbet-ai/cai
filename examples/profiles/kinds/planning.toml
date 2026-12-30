@@ -19,7 +19,7 @@ status = "unmeasured"
 
 [[tiers.candidates]]
 account = "example-local"
-model = "local-default"
+model = "gpt-oss-20b-Q8_0"
 status = "unmeasured"
 
 [[tiers.candidates]]

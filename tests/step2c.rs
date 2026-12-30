@@ -198,6 +198,20 @@ headless_run = "unverified"
     )
 }
 
+/// A vendor whose one way is the card of `remote_card_toml`.
+const REMOTE_VENDOR: &str = r#"
+title = "Claude on another host"
+[[access]]
+id = "claude-remote-ssh"
+path = "h"
+harness = "claude-remote"
+[[models]]
+id = "sonnet"
+maker = "anthropic"
+access = ["claude-remote-ssh"]
+quota_group = "claude"
+"#;
+
 fn remote_card_toml() -> &'static str {
     r#"harness = "claude-remote"
 binary = "claude"
@@ -344,9 +358,9 @@ argv = ["printf", "%b", "G1\tW\t80%\t2099-01-01T00:00:00Z\n"]
     .unwrap();
     fs::write(dir.join("p/order.toml"), "account_order = [\"acc1\"]\n").unwrap();
     fs::write(
-        p.join("rote.toml"),
+        p.join("act.toml"),
         r#"
-kind = "rote"
+kind = "act"
 default_tier = "fast"
 [[tiers]]
 id = "fast"
@@ -395,7 +409,7 @@ fn defect1_sigterm_and_sigint_mid_gate_stop_gate_release_slot_and_journal() {
                 "public",
                 "--no-cage",
                 "--kind",
-                "rote",
+                "act",
                 "--brief",
                 brief.to_str().unwrap(),
                 "--gate",
@@ -507,7 +521,7 @@ fn defect1_harness_sigterm_journals_killed_by_signal() {
             "public",
             "--no-cage",
             "--kind",
-            "rote",
+            "act",
             "--brief",
             brief.to_str().unwrap(),
             "--gate",
@@ -643,9 +657,9 @@ unmetered = true
     )
     .unwrap();
     fs::write(
-        p.join("rote.toml"),
+        p.join("act.toml"),
         r#"
-kind = "rote"
+kind = "act"
 default_tier = "fast"
 [[tiers]]
 id = "fast"
@@ -683,7 +697,7 @@ model = "m2"
             "public",
             "--no-cage",
             "--kind",
-            "rote",
+            "act",
             "--brief",
             brief.to_str().unwrap(),
             "--gate",
@@ -827,9 +841,9 @@ unmetered = true
     )
     .unwrap();
     fs::write(
-        p.join("rote.toml"),
+        p.join("act.toml"),
         r#"
-kind = "rote"
+kind = "act"
 default_tier = "fast"
 [[tiers]]
 id = "fast"
@@ -866,7 +880,7 @@ model = "m2"
             "public",
             "--no-cage",
             "--kind",
-            "rote",
+            "act",
             "--brief",
             brief.to_str().unwrap(),
             "--gate",
@@ -938,7 +952,6 @@ fn defect5_remote_transport_executes_shipped_claude_remote_card_with_stub_ssh_sc
     //  2. remote harness runs inside `{remote_workdir}/repo` (NOT local `{workdir}`).
     //  3. `verdict.json` written on remote is fetched back to local `{workdir}/verdict.json`.
     //  4. remote workdir and local bundle file are cleaned up on BOTH success AND SIGTERM.
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let dir = tempfile::tempdir().unwrap();
     let remote_root = dir.path().join("remote-fs");
     fs::create_dir_all(&remote_root).unwrap();
@@ -1041,14 +1054,21 @@ dd if="$s" of="$d" bs=65536 status=none
     fs::create_dir_all(&v).unwrap();
     fs::create_dir_all(&a).unwrap();
     fs::create_dir_all(&p).unwrap();
-    fs::copy(root.join("v/anthropic.toml"), v.join("anthropic.toml")).unwrap();
-    let nb_acc = fs::read_to_string(root.join("a/example-claude-second.toml")).unwrap();
+    fs::write(v.join("anthropic.toml"), REMOTE_VENDOR).unwrap();
     fs::write(
         a.join("example-claude-second.toml"),
-        nb_acc.replace(
-            "protected_reserve = 25.0",
-            "protected_reserve = 0.0\nunmetered = true",
-        ),
+        r#"
+title = "Claude Second"
+vendor = "anthropic"
+form = "subscription"
+zones = ["public", "private"]
+enabled_access = ["claude-remote-ssh"]
+[[pools]]
+id = "example-claude-second/session"
+unit = "percent"
+capacity = 100.0
+unmetered = true
+"#,
     )
     .unwrap();
     fs::write(
@@ -1057,9 +1077,9 @@ dd if="$s" of="$d" bs=65536 status=none
     )
     .unwrap();
     fs::write(
-        p.join("review.toml"),
+        p.join("code-review.toml"),
         r#"
-kind = "review"
+kind = "code-review"
 default_tier = "standard"
 [[tiers]]
 id = "standard"
@@ -1092,7 +1112,7 @@ model = "sonnet"
             "public",
             "--no-cage",
             "--kind",
-            "review",
+            "code-review",
             "--not-maker",
             "google",
             "--brief",
@@ -1159,7 +1179,7 @@ model = "sonnet"
             "public",
             "--no-cage",
             "--kind",
-            "review",
+            "code-review",
             "--not-maker",
             "google",
             "--brief",
@@ -1206,21 +1226,16 @@ model = "sonnet"
 #[test]
 fn defect4_e2e_not_maker_longcat_runs_modelscope_provider_never_longcat() {
     // End-to-end reproduction of Review-2 Defect 4:
-    // Using the real `v/modelscope.toml`, `v/longcat.toml`, two free accounts and the embedded `claude-free` card, running with `--not-maker longcat`
+    // With the built-in vendors `modelscope` and `longcat`, two free accounts and the embedded `claude-free` card, running with `--not-maker longcat`
     // MUST invoke `claude-free --provider modelscope` and NEVER `--provider longcat`.
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let dir = tempfile::tempdir().unwrap();
-    let v = dir.path().join("v");
     let a = dir.path().join("a");
     let p = dir.path().join("p/kinds");
     let bin = dir.path().join("bin");
-    fs::create_dir_all(&v).unwrap();
     fs::create_dir_all(&a).unwrap();
     fs::create_dir_all(&p).unwrap();
     fs::create_dir_all(&bin).unwrap();
 
-    fs::copy(root.join("v/modelscope.toml"), v.join("modelscope.toml")).unwrap();
-    fs::copy(root.join("v/longcat.toml"), v.join("longcat.toml")).unwrap();
     fs::write(
         a.join("example-free-b.toml"),
         r#"
@@ -1299,7 +1314,6 @@ model = "deepseek-ai/DeepSeek-V4.1-Flash-1017"
 
     let out = Command::new(CAI_BIN)
         .env("CAI_PATH", &bin)
-        .args(["--vendors", v.to_str().unwrap()])
         .args(["--accounts", a.to_str().unwrap()])
         .args(["--profiles", dir.path().join("p").to_str().unwrap()])
         .args(["--state-dir", state.to_str().unwrap()])
@@ -1346,7 +1360,6 @@ fn defect1_sigterm_during_remote_staging_stops_promptly_cleans_up_and_journals()
     // records its PID and hangs during `copy_argv`. SIGTERM must interrupt staging promptly
     // (< 5s, not 300s), kill the scp process group, clean up local bundle and remote staging
     // dir, release the reservation, mark the pool unknown, and journal `killed_by_signal`.
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let dir = tempfile::tempdir().unwrap();
     let remote_root = dir.path().join("remote-fs");
     fs::create_dir_all(&remote_root).unwrap();
@@ -1407,7 +1420,7 @@ wait
     fs::create_dir_all(&v).unwrap();
     fs::create_dir_all(&a).unwrap();
     fs::create_dir_all(&p).unwrap();
-    fs::copy(root.join("v/anthropic.toml"), v.join("anthropic.toml")).unwrap();
+    fs::write(v.join("anthropic.toml"), REMOTE_VENDOR).unwrap();
     fs::write(
         a.join("example-claude-second.toml"),
         r#"
@@ -1435,9 +1448,9 @@ argv = ["printf", "%b", "G1\tW\t80%\t2099-01-01T00:00:00Z\n"]
     )
     .unwrap();
     fs::write(
-        p.join("review.toml"),
+        p.join("code-review.toml"),
         r#"
-kind = "review"
+kind = "code-review"
 default_tier = "standard"
 [[tiers]]
 id = "standard"
@@ -1469,7 +1482,7 @@ model = "sonnet"
             "public",
             "--no-cage",
             "--kind",
-            "review",
+            "code-review",
             "--not-maker",
             "google",
             "--brief",

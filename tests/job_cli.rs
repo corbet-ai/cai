@@ -191,9 +191,9 @@ unmetered = true
     .unwrap();
     fs::write(root.join("p/order.toml"), "account_order = [\"acc1\"]\n").unwrap();
     fs::write(
-        p.join("rote.toml"),
+        p.join("act.toml"),
         r#"
-kind = "rote"
+kind = "act"
 default_tier = "fast"
 [[tiers]]
 id = "fast"
@@ -249,7 +249,7 @@ fn request_json(fx: &Fixture, brief_sha: &str, extra: &str) -> PathBuf {
   "slice_id": "slc-0001",
   "item_id": "att-0001",
   "step": "build",
-  "kind": "rote",
+  "kind": "act",
   "tier": "fast",
   "wait": "now-any-tier",
   "zone": "public",
@@ -510,7 +510,7 @@ fn unknown_kind_is_no_offer_and_never_starts() {
     let req = request_json(&fx, &brief_sha, "");
     let body = fs::read_to_string(&req)
         .unwrap()
-        .replace("\"rote\"", "\"nosuchkind\"");
+        .replace("\"act\"", "\"nosuchkind\"");
     fs::write(&req, body).unwrap();
     let out = fx.dir.path().join("out");
     let output = run_job(&fx, &req, &out);
@@ -840,7 +840,7 @@ fn add_model(fx: &Fixture, id: &str) {
         "[[models]]\nid = \"{id}\"\nmaker = \"mk1\"\ncontext_tokens = 100000\naccess = [\"a1\"]\nquota_group = \"g1\"\n",
     ));
     fs::write(fx.v.join("vend.toml"), vendor).unwrap();
-    let kind = fx.p.join("kinds/rote.toml");
+    let kind = fx.p.join("kinds/act.toml");
     let mut text = fs::read_to_string(&kind).unwrap();
     text.push_str(&format!(
         "[[tiers.candidates]]\naccount = \"acc1\"\nmodel = \"{id}\"\n"
@@ -1031,7 +1031,7 @@ fn an_offer_that_cannot_run_is_named_with_what_speaks_against_it() {
     let (_, result, _) = order(&fx, "");
     let reason = result["reason"].as_str().unwrap();
     assert!(
-        reason.starts_with("no eligible offer for kind rote: ") && reason.contains("(acc1/m1: "),
+        reason.starts_with("no eligible offer for kind act: ") && reason.contains("(acc1/m1: "),
         "{reason}"
     );
 
@@ -1047,13 +1047,13 @@ fn an_offer_that_cannot_run_is_named_with_what_speaks_against_it() {
 
 /// The sheet of `m1` with these limits, and a candidate that names its access.
 fn add_limits(fx: &Fixture, limits: &str) {
-    let kind = fx.p.join("kinds/rote.toml");
+    let kind = fx.p.join("kinds/act.toml");
     let text = fs::read_to_string(&kind).unwrap();
     let text = text.replacen("model = \"m1\"\n", "model = \"m1\"\naccess = \"a1\"\n", 1);
     fs::write(kind, text).unwrap();
     fs::write(
         fx.p.join("kinds.toml"),
-        "[[kind]]\nid = \"rote\"\nlabel = \"Rote\"\nshape = \"generate\"\n\
+        "[[kind]]\nid = \"act\"\nlabel = \"Rote\"\nshape = \"generate\"\n\
          modalities_in = [\"text\"]\nmodalities_out = [\"image\"]\norigin = \"ours\"\n\
          why = \"For the tests.\"\n",
     )
@@ -1062,7 +1062,7 @@ fn add_limits(fx: &Fixture, limits: &str) {
     fs::write(
         fx.p.join("prompt/draws.toml"),
         format!(
-            "schema = 1\nreader = \"draws\"\nread = \"2026-12-30\"\nkinds = [\"rote\"]\n\
+            "schema = 1\nreader = \"draws\"\nread = \"2026-12-30\"\nkinds = [\"act\"]\n\
              answers = [{{ model = \"m1\", access = \"a1\" }}]\n[limits]\n{limits}\n"
         ),
     )
@@ -1235,7 +1235,7 @@ fn a_named_model_is_that_model_or_no_offer() {
     assert_eq!(result["execution"], "no_offer");
     assert_eq!(
         result["reason"],
-        "model \"m9\" is not offered for kind \"rote\", which has m1"
+        "model \"m9\" is not offered for kind \"act\", which has m1"
     );
     assert!(!fx.harness_log.exists());
 }
@@ -1407,7 +1407,7 @@ fn asked(body: &str, args: &[&str]) -> (Fixture, std::process::Output) {
     fs::create_dir(&passing).unwrap();
     let out = bare_job_command(&fx)
         .env("TMPDIR", &passing)
-        .args(["--kind", "rote", "--zone", "public", "--brief", "order.md"])
+        .args(["--kind", "act", "--zone", "public", "--brief", "order.md"])
         .args(args)
         .output()
         .unwrap();
@@ -1471,7 +1471,7 @@ fn a_brief_is_read_from_standard_input() {
     let brief = fs::File::create_new(fx.work_req.join("said")).unwrap();
     std::io::Write::write_all(&mut &brief, b"Say it.").unwrap();
     let out = bare_job_command(&fx)
-        .args(["--kind", "rote", "--zone", "public", "--brief", "-"])
+        .args(["--kind", "act", "--zone", "public", "--brief", "-"])
         .stdin(fs::File::open(fx.work_req.join("said")).unwrap())
         .output()
         .unwrap();
@@ -1514,7 +1514,7 @@ fn a_slip_in_an_order_is_named_and_starts_nothing() {
     let fx = file_fixture("");
     fs::write(fx.work_req.join("order.md"), "Write a line.\n").unwrap();
     let out = bare_job_command(&fx)
-        .args(["--kind", "rote", "--brief", "order.md"])
+        .args(["--kind", "act", "--brief", "order.md"])
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(2));
@@ -1577,7 +1577,7 @@ fn what_a_failed_harness_said_is_on_standard_error_only() {
     );
     let out = bare_job_command(&fx)
         .args([
-            "--kind", "rote", "--zone", "public", "--brief", "order.md", "--out", "o",
+            "--kind", "act", "--zone", "public", "--brief", "order.md", "--out", "o",
         ])
         .output()
         .unwrap();
@@ -1617,7 +1617,7 @@ fn open_both_ways(fx: &Fixture) {
     );
     edit(fx.a.join("acc1.toml"), &[("[\"a1\"]", "[\"ask\", \"a1\"]")]);
     edit(
-        fx.p.join("kinds/rote.toml"),
+        fx.p.join("kinds/act.toml"),
         &[("tools = true", "tools = false")],
     );
     let ask = r#"
@@ -1710,7 +1710,7 @@ fn what_only_tools_can_make_or_open_goes_through_the_harness() {
     fs::write(fx.work_req.join("order.md"), "What is in it?").unwrap();
     fs::write(fx.work_req.join("a.zip"), b"PK\x03\x04\0\0").unwrap();
     let out = bare_job_command(&fx)
-        .args(["--kind", "rote", "--zone", "public", "--brief", "order.md"])
+        .args(["--kind", "act", "--zone", "public", "--brief", "order.md"])
         .args(["--input", "a.zip=the archive"])
         .output()
         .unwrap();
@@ -1724,7 +1724,7 @@ fn work_that_is_checked_in_the_folder_goes_through_the_harness() {
     let fx = both_ways_fixture("", &serde_json::json!({"result": "done"}));
     fs::write(fx.work_req.join("order.md"), "Repair it.").unwrap();
     let out = places_command(&fx)
-        .args(["job", "climb", "--kind", "rote", "--zone", "public"])
+        .args(["job", "climb", "--kind", "act", "--zone", "public"])
         .args(["--brief", "order.md", "--gate", "true"])
         .args(cage_and_runs(&fx))
         .output()
@@ -1744,14 +1744,14 @@ fn a_picture_goes_only_to_a_model_that_sees_it() {
          inputs = [\"image\"]\naccess = [\"ask\", \"a1\"]\nquota_group = \"g1\"\n",
     );
     fs::write(vendor, text).unwrap();
-    let kind = fx.p.join("kinds/rote.toml");
+    let kind = fx.p.join("kinds/act.toml");
     let mut text = fs::read_to_string(&kind).unwrap();
     text.push_str("[[tiers.candidates]]\naccount = \"acc1\"\nmodel = \"m2\"\n");
     fs::write(kind, text).unwrap();
     fs::write(fx.work_req.join("order.md"), "What do you see?").unwrap();
     fs::write(fx.work_req.join("a.png"), png(4, 4)).unwrap();
     let out = bare_job_command(&fx)
-        .args(["--kind", "rote", "--zone", "public", "--brief", "order.md"])
+        .args(["--kind", "act", "--zone", "public", "--brief", "order.md"])
         .args(["--input", "a.png=the picture"])
         .output()
         .unwrap();
@@ -1783,7 +1783,7 @@ fi"#;
         "account_order = [\"acc1\", \"acc2\"]\n",
     )
     .unwrap();
-    let kind = fx.p.join("kinds/rote.toml");
+    let kind = fx.p.join("kinds/act.toml");
     let mut text = fs::read_to_string(&kind).unwrap();
     for account in ["acc1", "acc2"] {
         text.push_str(&format!(
@@ -1814,7 +1814,7 @@ fn more_than_a_model_can_read_at_once_is_not_sent_to_it() {
     let ask = |brief: &str| {
         fs::write(fx.work_req.join("order.md"), brief).unwrap();
         let out = bare_job_command(&fx)
-            .args(["--kind", "rote", "--zone", "public", "--brief", "order.md"])
+            .args(["--kind", "act", "--zone", "public", "--brief", "order.md"])
             .output()
             .unwrap();
         let said = String::from_utf8_lossy(&out.stderr).into_owned();

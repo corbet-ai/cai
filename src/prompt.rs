@@ -3,12 +3,21 @@
 //! reading any quota.
 
 use std::collections::{BTreeMap, HashSet};
+use std::path::Path;
 
 use anyhow::{Result, bail};
 use caip::prompt::{PromptLimits, PromptRule, PromptSheet, SecondsLimit};
 use serde::Serialize;
 
-use crate::m::Catalog;
+use crate::m::{Catalog, KindEntry};
+
+/// The prompt sheets of a folder, or else the ones built in.
+pub fn sheets(dir: Option<&Path>, kinds: &[KindEntry]) -> Result<BTreeMap<String, PromptSheet>> {
+    match dir {
+        Some(dir) => caip::load_sheets(dir, kinds),
+        None => caip::built_in_sheets(),
+    }
+}
 
 /// Top-level JSON document printed by `cai prompt rules`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

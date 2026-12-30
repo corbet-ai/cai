@@ -62,8 +62,8 @@ pub struct JobArgs {
     pub catalog: Catalog,
     pub ledger: Ledger,
     pub harnesses: Vec<caih::HarnessCard>,
-    /// Folder of the prompt sheets: what is known of the limits of a model.
-    pub prompt_sheets: PathBuf,
+    /// Folder of the prompt sheets, which say the limits of a model; without one the built-in.
+    pub prompt_sheets: Option<PathBuf>,
     pub launcher_dirs: BTreeMap<String, PathBuf>,
     pub repo_root: Option<PathBuf>,
     pub order_id: String,
@@ -575,7 +575,7 @@ pub fn run(args: JobArgs) -> Result<ExitCode> {
 
     // Unknown kind or tier gives no_offer.
     if !catalog.kinds.contains_key(&req.kind) {
-        return finish(&no_offer(&crate::run::no_such_kind(&catalog, &req.kind)));
+        return finish(&no_offer(&catalog.unserved(&req.kind)));
     }
     let kind = catalog.kinds.get_mut(&req.kind).expect("looked up above");
     if let Some(tier) = &req.tier
@@ -599,7 +599,7 @@ pub fn run(args: JobArgs) -> Result<ExitCode> {
             return finish(&no_offer("none of the wanted media types can be checked"));
         }
         // The limits only save a try, so work goes on without them.
-        let sheets = caip::prompt::load_sheets(&prompt_sheets, &catalog.kinds_vocab)
+        let sheets = crate::prompt::sheets(prompt_sheets.as_deref(), &catalog.kinds_vocab)
             .unwrap_or_else(|e| {
                 eprintln!("cai job: the limits of the models are not known: {e:#}");
                 BTreeMap::new()

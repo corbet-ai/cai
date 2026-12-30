@@ -101,6 +101,13 @@ headless_run = "unverified"
     )
 }
 
+/// The example accounts and profiles, with the vendors that are built in.
+fn examples() -> Catalog {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
+    let (accounts, profiles) = (dir.join("accounts"), dir.join("profiles"));
+    Catalog::declared(None, Some(&accounts), Some(&profiles)).unwrap()
+}
+
 fn two_offer_fixture(
     dir: &Path,
     first_output: &str,
@@ -196,9 +203,9 @@ unmetered = true
     .unwrap();
     fs::write(dir.join("p/order.toml"), "account_order = [\"acc1\"]\n").unwrap();
     fs::write(
-        p.join("rote.toml"),
+        p.join("act.toml"),
         r#"
-kind = "rote"
+kind = "act"
 default_tier = "fast"
 [[tiers]]
 id = "fast"
@@ -298,9 +305,9 @@ argv = ["{}"]
     )
     .unwrap();
     fs::write(
-        p.join("rote.toml"),
+        p.join("act.toml"),
         r#"
-kind = "rote"
+kind = "act"
 default_tier = "fast"
 [[tiers]]
 id = "fast"
@@ -342,7 +349,7 @@ model = "m1"
                 "public",
                 "--no-cage",
                 "--kind",
-                "rote",
+                "act",
                 "--brief",
                 brief.to_str().unwrap(),
                 "--gate",
@@ -427,7 +434,7 @@ fn opencode_provider_quota_marks_exhausted_and_skips_without_spending_attempt() 
                 "public",
                 "--no-cage",
                 "--kind",
-                "rote",
+                "act",
                 "--brief",
                 brief.to_str().unwrap(),
                 "--gate",
@@ -463,7 +470,7 @@ fn opencode_provider_quota_marks_exhausted_and_skips_without_spending_attempt() 
                 "public",
                 "--no-cage",
                 "--kind",
-                "rote",
+                "act",
                 "--brief",
                 brief.to_str().unwrap(),
                 "--gate",
@@ -540,7 +547,7 @@ fn launcher_immediate_refusal_marks_exhausted_and_recovers_after_expiry() {
             "public",
             "--no-cage",
             "--kind",
-            "rote",
+            "act",
             "--brief",
             brief.to_str().unwrap(),
             "--gate",
@@ -572,7 +579,7 @@ fn launcher_immediate_refusal_marks_exhausted_and_recovers_after_expiry() {
             "public",
             "--no-cage",
             "--kind",
-            "rote",
+            "act",
             "--brief",
             brief.to_str().unwrap(),
             "--gate",
@@ -615,7 +622,7 @@ fn launcher_immediate_refusal_marks_exhausted_and_recovers_after_expiry() {
             "public",
             "--no-cage",
             "--kind",
-            "rote",
+            "act",
             "--brief",
             brief.to_str().unwrap(),
             "--gate",
@@ -641,9 +648,8 @@ fn launcher_immediate_refusal_marks_exhausted_and_recovers_after_expiry() {
 }
 
 #[test]
-fn shipped_catalog_neon_floors_enforce_planning_thresholds_and_allow_other_kinds() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let cat = Catalog::load(&root.join("v"), &root.join("a"), &root.join("p")).unwrap();
+fn neon_floors_enforce_planning_thresholds_and_allow_other_kinds() {
+    let cat = examples();
     let dir = tempfile::tempdir().unwrap();
     let ledger = Ledger::new(dir.path().to_path_buf());
     let now = now_secs();
@@ -686,7 +692,7 @@ fn shipped_catalog_neon_floors_enforce_planning_thresholds_and_allow_other_kinds
             },
             PoolObservation {
                 account: "example-gateway".into(),
-                vendor: "google-gateway".into(),
+                vendor: "google-pilot".into(),
                 pool: "example-gateway/plan".into(),
                 unit: "percent".into(),
                 capacity: 100.0,
@@ -710,7 +716,7 @@ fn shipped_catalog_neon_floors_enforce_planning_thresholds_and_allow_other_kinds
         deadline: None,
         zone: Zone::Private,
         price_limit: PriceLimit::Any,
-        tools: false,
+        tools: true,
         min_context_tokens: None,
         inputs: Vec::new(),
         exclude_makers: vec!["anthropic".into()],
@@ -916,10 +922,9 @@ fn slot_ledger_enforces_offer_exhaustion_and_meter_floors_under_lock() {
 
 #[test]
 fn agy_card_covers_verified_models_and_tells_the_orchestrators_apart() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let cards = cai::h::embedded_cards().unwrap();
     let agy = cards.iter().find(|c| c.harness == "agy").unwrap();
-    let cat = Catalog::load(&root.join("v"), &root.join("a"), &root.join("p")).unwrap();
+    let cat = examples();
     let offers = cat.derive_offers();
     for model_id in [
         "gemini-4-neon-high",

@@ -988,7 +988,7 @@ brief_via = "stdin"
         );
         let mut kind = String::from(
             r#"
-kind = "rote"
+kind = "act"
 default_tier = "fast"
 [[tiers]]
 id = "fast"
@@ -1024,7 +1024,7 @@ unmetered = true
         )
         .unwrap();
         fs::write(root.join("p/order.toml"), "account_order = [\"paid1\"]\n").unwrap();
-        fs::write(p.join("rote.toml"), kind).unwrap();
+        fs::write(p.join("act.toml"), kind).unwrap();
         let caller_file = root.join("caller.secret");
         fs::write(&caller_file, format!("{TEST_CALLER_SECRET}\n")).unwrap();
         let p_dir = root.join("p");
@@ -1070,9 +1070,9 @@ unmetered = true
         )
         .unwrap();
         fs::write(
-            fx.p.join("kinds/rote.toml"),
+            fx.p.join("kinds/act.toml"),
             r#"
-kind = "rote"
+kind = "act"
 default_tier = "fast"
 [[tiers]]
 id = "fast"
@@ -1106,7 +1106,7 @@ model = "model-1"
   "slice_id": "slc-0001",
   "item_id": "itm-0001",
   "step": "build",
-  "kind": "rote",
+  "kind": "act",
   "tier": "fast",
   "wait": "now-any-tier",
   "zone": "public",
@@ -1653,7 +1653,7 @@ fn same_request_twice() {
         post_hits[1]["idempotency_key"]
     );
     assert_eq!(post_hits[0]["agent_says"], Value::Null);
-    assert_eq!(post_hits[0]["task_summary"], "build rote: itm-0001");
+    assert_eq!(post_hits[0]["task_summary"], "build act: itm-0001");
     assert_eq!(svc.snapshot(|s| s.new_questions.len()), 1);
     let step_id = post_hits[0]["step_id"].as_str().unwrap();
     assert!(step_id.starts_with("step_"), "{step_id}");
@@ -2438,7 +2438,7 @@ fn paid_attempts_recorded_in_runs_journal() {
         assert_eq!(lines[0].order_id, "ord-0001");
         assert_eq!(lines[0].slice_id, "slc-0001");
         assert_eq!(lines[0].request_id, "req-0001");
-        assert_eq!(lines[0].kind.as_deref(), Some("rote"));
+        assert_eq!(lines[0].kind.as_deref(), Some("act"));
         assert_eq!(lines[0].tier.as_deref(), Some("fast"));
         assert_eq!(lines[0].account.as_deref(), Some("paid1"));
         assert_eq!(lines[0].source, "paid1");
@@ -2590,9 +2590,9 @@ fn reordered_candidates_do_not_pay_twice() {
 
     // Reverse candidate order: m2 is now idx 0, m1 is idx 1.
     fs::write(
-        fx.p.join("kinds/rote.toml"),
+        fx.p.join("kinds/act.toml"),
         r#"
-kind = "rote"
+kind = "act"
 default_tier = "fast"
 [[tiers]]
 id = "fast"

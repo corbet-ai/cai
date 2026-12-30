@@ -28,11 +28,6 @@ model = "north-mini-code"
 status = "unmeasured"
 
 [[tiers.candidates]]
-account = "example-local"
-model = "local-default"
-status = "unmeasured"
-
-[[tiers.candidates]]
 account = "example-metered"
 model = "deepseek-v4.1-flash"
 status = "unmeasured"

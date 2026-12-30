@@ -85,9 +85,9 @@ unmetered = true
     .unwrap();
     fs::write(dir.join("p/order.toml"), "account_order = [\"acc1\"]\n").unwrap();
     fs::write(
-        p.join("rote.toml"),
+        p.join("act.toml"),
         r#"
-kind = "rote"
+kind = "act"
 default_tier = "fast"
 [[tiers]]
 id = "fast"
@@ -220,7 +220,7 @@ fn run_args(
             "public",
             "--no-cage",
             "--kind",
-            "rote",
+            "act",
             "--brief",
             brief.to_str().unwrap(),
             "--gate",
@@ -435,9 +435,9 @@ unmetered = true
     )
     .unwrap();
     fs::write(
-        p.join("kinds/rote.toml"),
+        p.join("kinds/act.toml"),
         r#"
-kind = "rote"
+kind = "act"
 default_tier = "fast"
 [[tiers]]
 id = "fast"

@@ -158,37 +158,6 @@ unmetered = true
         .expect("write order");
 
         fs::write(
-            p.join("kinds.toml"),
-            r#"
-[[kind]]
-id = "text-to-image"
-label = "Text-to-Image"
-shape = "generate"
-modalities_in = ["text"]
-modalities_out = ["image"]
-origin = "huggingface"
-
-[[kind]]
-id = "image-text-to-image"
-label = "Image-Text-to-Image"
-shape = "generate"
-modalities_in = ["image", "text"]
-modalities_out = ["image"]
-origin = "huggingface"
-
-[[kind]]
-id = "text-to-music"
-label = "Text-to-Music"
-shape = "generate"
-modalities_in = ["text"]
-modalities_out = ["audio"]
-origin = "ours"
-why = "Music from words has wishes of its own, such as length, tempo and lyrics, which text-to-speech has not."
-"#,
-        )
-        .expect("write kinds.toml");
-
-        fs::write(
             p.join("kinds/text-to-image.toml"),
             r#"
 kind = "text-to-image"

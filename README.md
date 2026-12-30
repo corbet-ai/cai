@@ -4,19 +4,33 @@ The root of `corbet-ai`: where cloud AI resources enter the stack.
 
 Tools above `cai` place an **order** (kind, tier, order type, zone, price limit) instead of naming a
 model. An executable **offer** (`model x vendor x account x access path x quota pools x price x
-zones`) is always derived at runtime from declared data under `v/`, `a/`, and `p/`.
+zones`) is always derived at runtime from what is declared.
 
-One Rust crate, one binary `cai`, and declared data under `v/`, `a/`, `p/`, and `cases/`. The
-library crates (`caib`, `caie`, `caih`, `caii`, `cai-m`, `caio`, `cais`, `caiu`, `caif`, `caic`)
-live in their own repositories and are pulled as pinned git dependencies:
+One Rust crate, one binary `cai`. The library crates (`caib`, `caie`, `caih`, `caii`, `cai-m`,
+`caio`, `caip`, `cais`, `caiu`, `caif`, `caic`) live in their own repositories and are pulled as
+pinned git dependencies.
 
-| Path | Kind | What lives here |
+## What is declared, and where
+
+What is the same for everybody comes with the program; an option names other files instead:
+
+| What | From | Option |
 |---|---|---|
-| bare (`.`) | crate (`cai`) | The program: orders (`cai job`), offers, quotas, results; `proof/run.sh` |
-| `v/` | data | Vendors (`v/<vendor>.toml`): models, makers, context limits, access paths (`g`, `h`, `j`, `r`), argv templates |
-| `a/` | data | Accounts and entitlements (`a/<account>.toml`): billing form (`free`, `subscription`, `metered`, `credits`), zones, quota pools, protected reserves, observers |
-| `p/` | data | Profiles (`p/order.toml`, `p/kinds/<kind>.toml`): declared account order, per-kind tier ladders, unmeasured settings |
-| `cases/` | data | Cases with known answers, for `cai test` |
+| Vendors: models, makers, ways to reach them | [`caiv`](https://git.corbet.ch/corbet-ai/caiv) | `--vendors DIR` |
+| Kinds of work | [`caip`](https://git.corbet.ch/corbet-ai/caip) | `kinds.toml` in the folder of the profiles adds further ones |
+| Prompt sheets: how a model wants to be asked | `caip` | `--prompt-sheets DIR`, or `prompt` in the folder of the profiles |
+| Harness cards: how a program is started | [`caih`](https://git.corbet.ch/corbet-ai/caih) | `--harnesses-dir DIR` |
+| Free allowances on the market | [`caif`](https://git.corbet.ch/corbet-ai/caif) | `--farm FILE` |
+| Test cases whose answer is known | `cases/` here | `--cases DIR` |
+
+Who has an account, and who is tried for which work, nobody can know but you. `cai` looks for both
+in `$XDG_CONFIG_HOME/cai` (usually `~/.config/cai`); `examples/` holds a set to start from:
+
+| Folder | Option | What it says |
+|---|---|---|
+| `accounts/<account>.toml` | `--accounts DIR` | The vendor, how it is paid (`free`, `subscription`, `metered`, `credits`), who may see what is sent there, its quotas, the reserve that is never touched, and how the rest of a quota is read |
+| `profiles/order.toml` | `--profiles DIR` | The order in which accounts are tried |
+| `profiles/kinds/<kind>.toml` | | Who is tried for a kind of work, tier by tier |
 
 ## Build and checks
 
@@ -55,10 +69,8 @@ cai admin harnesses [--check]
 cai admin import MODELS_DEV LITELLM TIME
 ```
 
-Where the declarations lie is said with `--vendors DIR` (`v`), `--accounts DIR` (`a`),
-`--profiles DIR` (`p`), `--prompt-sheets DIR` (`prompt` below the profiles) and `--cases DIR`
-(`cases`); an installed `cai` brings them along. The journals `runs.jsonl`, `results.jsonl` and
-`events.jsonl` lie in the state directory (`--state-dir`, usually `$XDG_STATE_HOME/cai`).
+The journals `runs.jsonl`, `results.jsonl` and `events.jsonl` lie in the state directory
+(`--state-dir`, usually `$XDG_STATE_HOME/cai`).
 
 ### The market
 
@@ -197,7 +209,7 @@ names. That is journaled as `start_failed`, which counts against no model.
 nothing that costs extra. While it runs it says on standard error which offers it passes over and
 why, and how each attempt starts and ends.
 
-Every worker starts from a harness card, offers are matched in declared order (as `p/order.toml`
+Every worker starts from a harness card, offers are matched in declared order (as `order.toml`
 declares it; a review-only account is never used for builds). Each offer declares parallel lanes as
 data; a busy offer is skipped, never queued behind (except order type `this-tier-wait`, which polls
 its named tier). The quota of an offer is read when its turn comes, not those of all accounts
@@ -268,7 +280,7 @@ which ways there are.
   `exit_code` or `length` for `unparsable`), window labels come solely from declared pool ids, and
   reset times are strictly parsed as RFC 3339 timestamps or dropped. No heuristic redaction is used.
 - **Account-declared reserves and fail-closed capacity:** `protected_reserve`, `max_age_secs`
-  (default 900s), and `unmetered` come solely from `a/`. Stale, missing, or failed observations mean
+  (default 900s), and `unmetered` come solely from the file of the account. Stale, missing, or failed observations mean
   unknown capacity and grant no slot or match except on pools declared `unmetered = true`.
 - **Single state lock, per-pool sequence order, and liveness-based reservations:** ONE exclusive
   lock (`state.lock`) guards both `observe-cache.json` and `slots.json`. `take` reads the newest
