@@ -19,18 +19,46 @@ use serde_json::{Value, json};
 
 use crate::job::{create_dir_0700, sha256_hex};
 
-/// The media types that can be told from a file's first bytes.
-const KNOWN_TYPES: [&str; 9] = [
-    "image/png",
-    "image/jpeg",
-    "image/webp",
-    "audio/mpeg",
-    "audio/wav",
-    "audio/flac",
-    "audio/ogg",
-    "video/mp4",
-    "video/webm",
+/// The media types a file that comes back can be checked for, each with the ending of its name.
+const TYPES: [(&str, &str); 17] = [
+    ("image/png", "png"),
+    ("image/jpeg", "jpg"),
+    ("image/webp", "webp"),
+    ("image/svg+xml", "svg"),
+    ("audio/mpeg", "mp3"),
+    ("audio/wav", "wav"),
+    ("audio/flac", "flac"),
+    ("audio/ogg", "ogg"),
+    ("video/mp4", "mp4"),
+    ("video/webm", "webm"),
+    ("application/pdf", "pdf"),
+    ("application/json", "json"),
+    ("text/html", "html"),
+    ("text/markdown", "md"),
+    ("text/csv", "csv"),
+    ("text/css", "css"),
+    ("text/plain", "txt"),
 ];
+
+/// Of these a file's own bytes say no more than that it is text.
+const PLAIN_TEXTS: [&str; 4] = ["text/markdown", "text/csv", "text/css", "text/plain"];
+
+/// The media types that can be asked for, as one line.
+pub(crate) fn known_types() -> String {
+    TYPES.map(|(name, _)| name).join(", ")
+}
+
+/// The media type of a file somebody hands in: what its bytes say, and where they only say that
+/// it is text, what the ending of its name says.
+pub(crate) fn media_type_of(path: &Path, bytes: &[u8]) -> &'static str {
+    let ending = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+    let named = TYPES
+        .iter()
+        .find(|(_, known)| ending.eq_ignore_ascii_case(known))
+        .map(|(name, _)| (*name).to_owned());
+    let named: Vec<String> = named.into_iter().collect();
+    media_type(bytes, &named).unwrap_or("application/octet-stream")
+}
 
 /// `want` of a request, already checked against its schema.
 #[derive(Debug, Clone, Deserialize)]
@@ -53,7 +81,7 @@ impl Want {
     pub(crate) fn can_be_checked(&self) -> bool {
         self.media_types
             .iter()
-            .any(|t| KNOWN_TYPES.contains(&t.as_str()))
+            .any(|t| TYPES.iter().any(|(known, _)| known == t))
     }
 
     /// The section added at the end of the brief.
@@ -103,7 +131,8 @@ impl Want {
         }
         let mut missed = match m.size {
             Some((w, h)) => self.size_misses(w, h),
-            None if m.media_type.starts_with("image/") => {
+            // A drawing has no pixels to count.
+            None if m.media_type.starts_with("image/") && m.media_type != "image/svg+xml" => {
                 vec!["the size of a picture cannot be read from its header".to_owned()]
             }
             None => Vec::new(),
@@ -204,7 +233,62 @@ fn le32(b: &[u8], at: usize) -> Option<u32> {
     Some(u32::from_le_bytes(take(b, at)?))
 }
 
-fn media_type(b: &[u8]) -> Option<&'static str> {
+/// What a file is. The bytes decide; only where they say no more than "text" does it pass as the
+/// kind of text that was `wanted`.
+fn media_type(b: &[u8], wanted: &[String]) -> Option<&'static str> {
+    binary_type(b).or_else(|| text_type(b, wanted))
+}
+
+fn text_type(b: &[u8], wanted: &[String]) -> Option<&'static str> {
+    let text = std::str::from_utf8(b).ok()?;
+    if text.contains('\0') || text.trim().is_empty() {
+        return None;
+    }
+    match first_tag(text).as_str() {
+        "svg" => return Some("image/svg+xml"),
+        "html" => return Some("text/html"),
+        _ => {}
+    }
+    let asked = |name: &str| wanted.iter().any(|w| w == name);
+    if asked("application/json") && serde_json::from_str::<serde::de::IgnoredAny>(text).is_ok() {
+        return Some("application/json");
+    }
+    let plain = PLAIN_TEXTS.into_iter().find(|name| asked(name));
+    plain.or(Some("text/plain"))
+}
+
+/// The name of the element a page or a drawing starts with, in lower case; `html` also where only
+/// the document type names it. Empty for a text that starts with anything else.
+fn first_tag(text: &str) -> String {
+    let mut rest = text.trim_start_matches('\u{feff}').trim_start();
+    loop {
+        // What may stand before the first element.
+        let end = if rest.starts_with("<!--") {
+            "-->"
+        } else if rest.starts_with("<?") {
+            "?>"
+        } else if rest.starts_with("<!") {
+            ">"
+        } else {
+            break;
+        };
+        let Some((head, after)) = rest.split_once(end) else {
+            return String::new();
+        };
+        if head.to_ascii_lowercase().starts_with("<!doctype html") {
+            return "html".to_owned();
+        }
+        rest = after.trim_start();
+    }
+    let Some(tag) = rest.strip_prefix('<') else {
+        return String::new();
+    };
+    let name = tag.split(|c: char| !c.is_ascii_alphanumeric()).next();
+    name.unwrap_or("").to_ascii_lowercase()
+}
+
+/// The types that are told from a file's first bytes.
+fn binary_type(b: &[u8]) -> Option<&'static str> {
     let at = |i: usize, s: &[u8]| b.get(i..i + s.len()) == Some(s);
     if at(0, b"\x89PNG\r\n\x1a\n") {
         Some("image/png")
@@ -230,6 +314,8 @@ fn media_type(b: &[u8]) -> Option<&'static str> {
         head.windows(4)
             .any(|w| w == b"webm")
             .then_some("video/webm")
+    } else if at(0, b"%PDF-") {
+        Some("application/pdf")
     } else if at(0, b"ID3") || is_mp3_frame(b) {
         Some("audio/mpeg")
     } else {
@@ -313,8 +399,8 @@ fn flac_seconds(b: &[u8]) -> Option<f64> {
     (rate > 0 && samples > 0).then_some(samples as f64 / rate as f64)
 }
 
-fn measure(b: &[u8]) -> Option<Measured> {
-    let media_type = media_type(b)?;
+fn measure(b: &[u8], wanted: &[String]) -> Option<Measured> {
+    let media_type = media_type(b, wanted)?;
     let size = match media_type {
         "image/png" if take::<4>(b, 12) == Some(*b"IHDR") => be32(b, 16).zip(be32(b, 20)),
         "image/jpeg" => jpeg_size(b),
@@ -407,7 +493,7 @@ fn collect(work: &Path, want: &Want) -> std::result::Result<Vec<Found>, String> 
         }
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes).map_err(|_| ODD)?;
-        let measured = measure(&bytes).ok_or(NO_TYPE)?;
+        let measured = measure(&bytes, &want.media_types).ok_or(NO_TYPE)?;
         let of_file = |why: String| match want.count {
             1 => why,
             _ => format!("file {}: {why}", at + 1),
@@ -437,25 +523,17 @@ pub(crate) fn accept_bytes(bytes: Vec<u8>, want: &Want) -> std::result::Result<A
             want.count
         ));
     }
-    let measured = measure(&bytes).ok_or(NO_TYPE)?;
+    let measured = measure(&bytes, &want.media_types).ok_or(NO_TYPE)?;
     let missed = want.misses(&measured);
     if !missed.is_empty() {
         return Err(missed.join("; "));
     }
-    let ext = match measured.media_type {
-        "image/png" => "png",
-        "image/jpeg" => "jpg",
-        "image/webp" => "webp",
-        "audio/mpeg" => "mp3",
-        "audio/wav" => "wav",
-        "audio/flac" => "flac",
-        "audio/ogg" => "ogg",
-        "video/mp4" => "mp4",
-        "video/webm" => "webm",
-        _ => "bin",
-    };
+    let ending = TYPES
+        .iter()
+        .find(|(known, _)| *known == measured.media_type)
+        .map_or("bin", |(_, ending)| ending);
     Ok(Accepted(vec![Found {
-        name: format!("output.{ext}"),
+        name: format!("output.{ending}"),
         bytes,
         measured,
     }]))
@@ -633,7 +711,7 @@ mod tests {
     use super::*;
 
     fn size(bytes: &[u8]) -> Option<(u32, u32)> {
-        measure(bytes).and_then(|m| m.size)
+        measure(bytes, &[]).and_then(|m| m.size)
     }
 
     fn webp(fourcc: &[u8], body: &[u8]) -> Vec<u8> {
@@ -674,17 +752,18 @@ mod tests {
             &[0; 200],
         ]
         .concat();
-        assert_eq!(measure(&wav).unwrap().seconds, Some(2.0));
-        assert_eq!(measure(&wav[..wav.len() - 100]).unwrap().seconds, Some(1.0));
+        assert_eq!(measure(&wav, &[]).unwrap().seconds, Some(2.0));
+        let cut = measure(&wav[..wav.len() - 100], &[]).unwrap();
+        assert_eq!(cut.seconds, Some(1.0));
         // 1000 samples a second, 2500 samples.
         let packed = ((1000u64 << 44) | 2500).to_be_bytes();
         let flac = [b"fLaC\0\0\0\x22".as_slice(), &[0; 10], &packed].concat();
-        assert_eq!(measure(&flac).unwrap().seconds, Some(2.5));
-        assert_eq!(measure(b"ID3\x04\0").unwrap().seconds, None);
+        assert_eq!(measure(&flac, &[]).unwrap().seconds, Some(2.5));
+        assert_eq!(measure(b"ID3\x04\0", &[]).unwrap().seconds, None);
     }
 
     #[test]
-    fn types_are_told_from_the_first_bytes_only() {
+    fn types_are_told_from_the_first_bytes() {
         for (bytes, want) in [
             (&b"OggS\0"[..], Some("audio/ogg")),
             (b"\xff\xfb\x90\0", Some("audio/mpeg")),
@@ -693,11 +772,52 @@ mod tests {
             (b"\0\0\0\x18ftypavif", None),
             (b"\x1a\x45\xdf\xa3\x42\x82\x88matroska", None),
             (b"\xff\xf1\x50\x80", None),
+            (b"%PDF-1.7", Some("application/pdf")),
             (b"a picture, honestly", None),
             (b"", None),
         ] {
-            assert_eq!(media_type(bytes), want, "{bytes:?}");
+            assert_eq!(binary_type(bytes), want, "{bytes:?}");
         }
+    }
+
+    #[test]
+    fn a_text_file_is_what_it_starts_with_or_else_what_was_asked_for() {
+        let told = |text: &str, wanted: &str| {
+            let wanted: Vec<String> = wanted.split(' ').map(str::to_owned).collect();
+            media_type(text.as_bytes(), &wanted)
+        };
+        let drawing = "<?xml version=\"1.0\"?>\n<!-- a > b -->\n<svg viewBox=\"0 0 4 3\"/>";
+        assert_eq!(told(drawing, "image/svg+xml"), Some("image/svg+xml"));
+        // Its own bytes win over the wish.
+        assert_eq!(told(drawing, "text/plain"), Some("image/svg+xml"));
+        assert_eq!(
+            told("\u{feff}<!DOCTYPE HTML>\n<title>x", "text/html"),
+            Some("text/html")
+        );
+        assert_eq!(told("<HTML lang=en>", "text/html"), Some("text/html"));
+        assert_eq!(
+            told("{\"a\": [1]}\n", "application/json"),
+            Some("application/json")
+        );
+        assert_eq!(told("{\"a\": [1}", "application/json"), Some("text/plain"));
+        assert_eq!(
+            told("# Title", "text/csv text/markdown"),
+            Some("text/markdown")
+        );
+        assert_eq!(told("# Title", "image/png"), Some("text/plain"));
+        assert_eq!(told("a\0b", "text/plain"), None);
+        assert_eq!(told(" \n", "text/plain"), None);
+        assert_eq!(told("<!-- never closed", "text/html"), Some("text/plain"));
+    }
+
+    #[test]
+    fn a_file_handed_in_is_named_by_its_bytes_and_then_by_its_ending() {
+        let of = |name: &str, bytes: &[u8]| media_type_of(Path::new(name), bytes);
+        assert_eq!(of("notes.MD", b"# Notes"), "text/markdown");
+        assert_eq!(of("notes", b"# Notes"), "text/plain");
+        assert_eq!(of("photo.png", b"\xff\xd8\xff\xe0"), "image/jpeg");
+        assert_eq!(of("data.json", b"{}"), "application/json");
+        assert_eq!(of("odd.bin", b"\x00\x01"), "application/octet-stream");
     }
 
     #[test]

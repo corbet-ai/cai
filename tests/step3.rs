@@ -1,5 +1,5 @@
 //! Step 3 regression tests:
-//! 1. Concurrent `cai run` settlements on a metered multi-lane pool never poison `observe-cache.json`.
+//! 1. Concurrent `cai job climb` settlements on a metered multi-lane pool never poison `observe-cache.json`.
 //! 2. Source quota refusals (`provider.quota` JSON event, launcher immediate refusal) mark the
 //!    offer exhausted until reset or declared `retry_after_secs`, skipping it without spending an
 //!    attempt, and recovering after expiry.
@@ -319,7 +319,7 @@ model = "m1"
         .args(["--accounts", a.to_str().unwrap()])
         .args(["--profiles", dir.path().join("p").to_str().unwrap()])
         .args(["--state-dir", state.to_str().unwrap()])
-        .args(["observe", "--json"])
+        .args(["quota", "--json"])
         .output()
         .unwrap();
     assert!(obs_init.status.success());
@@ -336,7 +336,8 @@ model = "m1"
             .args(["--harnesses-dir", cards.to_str().unwrap()])
             .args(["--state-dir", state.to_str().unwrap()])
             .args([
-                "run",
+                "job",
+                "climb",
                 "--zone",
                 "public",
                 "--no-cage",
@@ -420,7 +421,8 @@ fn opencode_provider_quota_marks_exhausted_and_skips_without_spending_attempt() 
             .args(["--harnesses-dir", cards.to_str().unwrap()])
             .args(["--state-dir", state.to_str().unwrap()])
             .args([
-                "run",
+                "job",
+                "climb",
                 "--zone",
                 "public",
                 "--no-cage",
@@ -455,7 +457,8 @@ fn opencode_provider_quota_marks_exhausted_and_skips_without_spending_attempt() 
             .args(["--harnesses-dir", cards.to_str().unwrap()])
             .args(["--state-dir", state.to_str().unwrap()])
             .args([
-                "run",
+                "job",
+                "climb",
                 "--zone",
                 "public",
                 "--no-cage",
@@ -531,7 +534,8 @@ fn launcher_immediate_refusal_marks_exhausted_and_recovers_after_expiry() {
         .args(["--harnesses-dir", cards.to_str().unwrap()])
         .args(["--state-dir", state.to_str().unwrap()])
         .args([
-            "run",
+            "job",
+            "climb",
             "--zone",
             "public",
             "--no-cage",
@@ -562,7 +566,8 @@ fn launcher_immediate_refusal_marks_exhausted_and_recovers_after_expiry() {
         .args(["--harnesses-dir", cards.to_str().unwrap()])
         .args(["--state-dir", state.to_str().unwrap()])
         .args([
-            "run",
+            "job",
+            "climb",
             "--zone",
             "public",
             "--no-cage",
@@ -604,7 +609,8 @@ fn launcher_immediate_refusal_marks_exhausted_and_recovers_after_expiry() {
         .args(["--harnesses-dir", cards.to_str().unwrap()])
         .args(["--state-dir", state.to_str().unwrap()])
         .args([
-            "run",
+            "job",
+            "climb",
             "--zone",
             "public",
             "--no-cage",

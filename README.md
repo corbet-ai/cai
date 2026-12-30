@@ -12,11 +12,11 @@ live in their own repositories and are pulled as pinned git dependencies:
 
 | Path | Kind | What lives here |
 |---|---|---|
-| bare (`.`) | crate (`cai`) | Root order CLI, `cai run` with post-attempt refresh and step-up, `cai job`, `proof/run.sh` |
+| bare (`.`) | crate (`cai`) | The program: orders (`cai job`), offers, quotas, results; `proof/run.sh` |
 | `v/` | data | Vendors (`v/<vendor>.toml`): models, makers, context limits, access paths (`g`, `h`, `j`, `r`), argv templates |
 | `a/` | data | Accounts and entitlements (`a/<account>.toml`): billing form (`free`, `subscription`, `metered`, `credits`), zones, quota pools, protected reserves, observers |
 | `p/` | data | Profiles (`p/order.toml`, `p/kinds/<kind>.toml`): declared account order, per-kind tier ladders, unmeasured settings |
-| `cases/` | data | Known-answer benchmark cases used by `cai cases` and `cai eval` |
+| `cases/` | data | Cases with known answers, for `cai test` |
 
 ## Build and checks
 
@@ -29,56 +29,69 @@ proof/run.sh
 
 ## Commands
 
-Global flags: `--vendors DIR` (`v`), `--accounts DIR` (`a`), `--profiles DIR` (`p`),
-`--prompt-sheets DIR` (default: `prompt` below `--profiles`), `--cases DIR` (`cases`),
-`--state-dir DIR` (defaults to `$XDG_STATE_HOME/cai`).
-Journal flags default to `runs.jsonl`, `results.jsonl`, and `events.jsonl` in the state directory.
+One form: `cai`, then the thing, then what you want to know or do. `--help` says everything
+about each of them.
 
 ```sh
-cai offers [--kind K] [--tier T] [--cage PROGRAM] [--json]
-cai observe [--max-age SECS] [--timeout SECS] [--json]
-cai slot take --pool P --units N --holder H [--pid PID] [--json]
-cai slot release (--id ID | --pool P --holder H) [--json]
-cai slot list [--pool P] [--json]
-cai order --kind K --zone public|private|confidential \
-          [--tier T] [--type now-any-tier|this-tier-wait|deadline-then-upgrade] [--deadline RFC3339] \
-          [--price-limit nothing-extra|free-only|included-only|any|max:N] \
-          [--tools] [--min-context N] [--exclude-maker M] --dry-run [--json]
-cai run --kind K --zone Z --brief FILE --gate 'CMD' (--cage PROGRAM | --no-cage) [--dir D] \
-          [--model M] [--tier T] [--price-limit nothing-extra|free-only] [--not-maker M] \
-          [--type now|wait|upgrade|now-any-tier|this-tier-wait|deadline-then-upgrade] \
-          [--wait-timeout SECS] [--order-id ID] [--slice-id ID] [--request-id ID] [--runs FILE]
-cai verdict <order-id> LAND|FIX --by <login@host> --slice-id ID --request-id ID \
-            [--base SHA --tip SHA --maker M --session-id SID] [--events FILE]
-cai outcome [--from FILE] [--events FILE]
-cai report [--runs FILE] [--results FILE] [--events FILE]
-cai cases
-cai eval --account A --model M (--cage PROGRAM | --no-cage) [--access ID] [--case ID] [--results FILE]
-cai job --request FILE --out DIR --cage PROGRAM [--runs FILE] [--wanted FILE]
-cai prompt rules [MODEL] [--kind K] [--json]
+cai kinds                                  # the kinds of work
+cai offers [--kind K]                      # who can do one, in the order they are tried
+cai offers free                            # free allowances on the market
+cai job --kind K --zone Z --brief FILE     # have a piece of work done
+cai job --request FILE --out DIR           # the same, for programs
+cai job plan --kind K --zone Z             # who would get it now; starts nothing
+cai job climb --kind K --zone Z --brief FILE --gate CMD    # offer after offer until CMD passes
+cai job schema [job-request|receipt|result|outcome]        # the form of the messages
+cai quota                                  # what is left of every plan
+cai quota take|release|list                # keep a part of one for work outside cai
+cai result add PATH...                     # record how pieces of work turned out
+cai result report                          # see it, per offer and per model
+cai test list
+cai test run --account A --model M         # try a model on cases whose answer is known
+cai prompt rules [MODEL] [--kind K]        # how a model wants to be asked
+cai admin harnesses [--check]
+cai admin import MODELS_DEV LITELLM TIME
 ```
 
-`cai job` takes one job-request file (a work-contract message), runs it through
-`--cage`, or the program `CAI_CAGE` names (every harness start is `PROGRAM <work folder>
-<harness argv...>`, working directory that folder), and writes one result file
-`DIR/result.json`. The first attempt works in `DIR/work`, each further one in a fresh
-`DIR/work2`, `DIR/work3`, ...: the brief (with a list of the inputs added) as `brief.md` and
-the inputs below `inputs/`, copied after their hashes check out, so no attempt sees what an
-earlier one left. The answer of a completed run lands in `DIR/answer.txt`. The journal
-(`runs.jsonl` in the state directory) records every attempt with the request's `order_id`,
-`slice_id`, and `request_id`, and never the answer. Free
-and plan offers come first; paid work needs a person's yes (below). Work in
-a repository, an unknown kind or an unknown tier get a `no_offer` result. No tier, or an empty
-one, is the default tier of the kind. `model` asks for
-that model or `no_offer`. The result names the model and the usage of the last attempt; the
-journal has them all. Exit 0 when completed, 1 when a result was written with
-anything else, 2 when nothing ran and there is no result.
+Where the declarations lie is said with `--vendors DIR` (`v`), `--accounts DIR` (`a`),
+`--profiles DIR` (`p`), `--prompt-sheets DIR` (`prompt` below the profiles) and `--cases DIR`
+(`cases`); an installed `cai` brings them along. The journals `runs.jsonl`, `results.jsonl` and
+`events.jsonl` lie in the state directory (`--state-dir`, usually `$XDG_STATE_HOME/cai`).
+
+### An order
+
+```sh
+cai job --kind text-generation --zone public --brief order.md
+cai job --kind text-to-image --zone public --brief hat.md --want image/png --aspect 3:4 --out hat
+```
+
+`--zone` says who may see the brief and the files that go with it; nobody guesses it. `--input
+FILE=ROLE` adds files for the model. `--model` asks for that model or nothing, `--tier` for a tier
+of the kind. Without `--out` the answer is printed and nothing stays but the lines in the journal;
+standard error then ends with the model and the id of the request, which is what a quality gate
+names when it judges the answer.
+
+A program that keeps ids and hashes of its own sends a job request of the work contract instead
+(`cai job schema`). Flags are made into the same request, so both forms pass the same checks. A
+request that breaks a rule is refused with one line per wrong field.
+
+Everything runs through `--cage`, or the program `CAI_CAGE` names. The first attempt works in
+`DIR/work`, each further one in a fresh `DIR/work2`, `DIR/work3`, ...: the brief (with a list of
+the inputs added) as `brief.md` and the inputs below `inputs/`, copied after their hashes check
+out, so no attempt sees what an earlier one left. The answer of a completed job lands in
+`DIR/answer.txt`, what is to be said about it in `DIR/result.json`. The journal records every
+attempt with the request's `order_id`, `slice_id` and `request_id`, and never the answer. Free and
+plan offers come first; paid work needs a person's yes (below). Work in a repository, an unknown
+kind or an unknown tier get a `no_offer` result. No tier, or an empty one, is the default tier of
+the kind. The result names the model and the usage of the last attempt; the journal has them all.
+Exit 0 when completed, 1 when a result was written with anything else, 2 when nothing ran and
+there is no result.
 
 A result that is not `completed` says why in `reason`: one line in our own words, the same that
 goes to standard error. Without an offer it names what speaks against each one, after failed
 attempts what each of them missed, with the measured value and the wanted one
 (`aspect: 864x1152, wanted 4:5; min_width: 864, wanted 1080`). Nothing a model or its harness
-wrote is repeated there.
+wrote is repeated there. Standard error has more for the person who reads it: after a failed
+attempt the last words of the harness (`it said: ...`), without what looks like a key.
 
 Paid work: a request with a `price_limit` for which no free or plan offer is left becomes a
 question to an approval service (`CAI_APPROVAL_URL`, this computer only; the caller's secret in
@@ -89,62 +102,84 @@ lower what the person allowed. A call with an unclear end is never repeated. Who
 after a yes ends the approval. `--wanted` describes the work for the price (kind of output, size,
 number of calls). Without `CAI_APPROVAL_URL` paid work is `no_offer`.
 
-A request with `want` orders files. The brief gets a short section saying what is wanted (and
-`seed`, when given; for text jobs `seed` is appended on its own) and
-that the finished files go into `files/`. Those files are the answer, with or without words.
-An attempt fails, and the next offer is tried, unless `files/` holds exactly `count` plain
-files (no links, no folders) whose first bytes show one of `media_types` (PNG, JPEG, WebP,
-MP3, WAV, FLAC, OGG, MP4, WebM). Checked besides: for pictures `aspect` (within 1%),
-`min_width`, `width` and `height` from the file's header; for WAV and FLAC `seconds` (within
-5%). `seed`, `tempo`, `sound`, `language`, `voice`, the size of film and the length of MP3, OGG,
-MP4 and WebM are asked for in words only and not checked. On a completed job, every wish that
-was not checked is named on standard error, one line each (`cai job: not checked: <name>`), as
-the result contract has no field for it. What a model can never make is not tried: where its
-prompt sheet lists the shapes it makes, and their sizes, an order for another shape or for other
-pixels passes that offer over, and is `no_offer` at once when none is left. A limit that is not
-known holds nobody back. Accepted files land in `DIR/files/` under plain
-names and are listed in `outputs` with what was measured. If none of `media_types` can be
-recognised, the answer is `no_offer`. `seed` is put into the brief, but no harness reports one
-yet, so no result claims it. The failure class `refused` is not produced yet: no harness answer
-is recognised as a content filter's.
+### Files instead of an answer
+
+A request with `want` (`--want`) orders files. The brief gets a short section saying what is
+wanted (and `seed`, when given; for text jobs `seed` is appended on its own) and that the finished
+files go into `files/`. Those files are the answer, with or without words. An attempt fails, and
+the next offer is tried, unless `files/` holds exactly `count` plain files (no links, no folders)
+that are of one of the `media_types`:
+
+| Told by | Types |
+|---|---|
+| their first bytes | PNG, JPEG, WebP, MP3, WAV, FLAC, OGG, MP4, WebM, PDF |
+| how the text begins | SVG, HTML |
+| reading it whole | JSON |
+| the wish, for any other text in UTF-8 | Markdown, CSV, CSS, plain text |
+
+Checked besides: for pictures `aspect` (within 1%), `min_width`, `width` and `height` from the
+file's header; for WAV and FLAC `seconds` (within 5%). `seed`, `tempo`, `sound`, `language`,
+`voice`, the size of a drawing or a film and the length of MP3, OGG, MP4 and WebM are asked for in
+words only and not checked. On a completed job, every wish that was not checked is named on
+standard error, one line each (`cai job: not checked: <name>`), as the result contract has no
+field for it. What a model can never make is not tried: where its prompt sheet lists the shapes it
+makes, and their sizes, an order for another shape or for other pixels passes that offer over, and
+is `no_offer` at once when none is left. A limit that is not known holds nobody back. Accepted
+files land in `DIR/files/` under plain names and are listed in `outputs` with what was measured.
+If none of `media_types` can be recognised, the answer is `no_offer`. `seed` is put into the brief,
+but no harness reports one yet, so no result claims it. The failure class `refused` is not produced
+yet: no harness answer is recognised as a content filter's.
 
 ### The cage
 
 A harness is a program with the rights of the account that starts it, and the model behind it may
 belong to anybody. The cage is a program that starts it with nothing but its folder and its own
 login: `PROGRAM <work folder> <harness argv...>`, as the `cage` of `caih` does. `cai job` always
-needs one. `cai run` and `cai eval` take it from `--cage` or `CAI_CAGE`, and start without one only
-when told `--no-cage`. The gate goes through it too (as `sh -c CMD`): it runs what the model wrote.
+needs one. `cai job climb` and `cai test run` take it from `--cage` or `CAI_CAGE`, and start without
+one only when told `--no-cage`. The gate goes through it too (as `sh -c CMD`): it runs what the model wrote.
 A harness that takes the brief as a file finds a copy in its folder while it runs, fresh for each
 attempt and gone before the gate looks; no file of the caller's is written over for it.
 
 An offer that cannot be started on this machine is passed over before it gets a slot or a reading
 of its quota: its harness has no card for the model, its launcher is not installed, or the cage has
 no settings for it (`PROGRAM --list` names those it knows; a cage that does not answer speaks
-against nobody). `cai offers` shows the reason under "why not", and `cai run` and `cai job` say it on
-standard error. Where a cage starts nothing after all, it writes why into the file `CAGE_REFUSAL`
+against nobody). `cai offers` shows the reason under "why not", and an order says it on standard
+error. Where a cage starts nothing after all, it writes why into the file `CAGE_REFUSAL`
 names. That is journaled as `start_failed`, which counts against no model.
 
-### Orders with a gate
+### Climbing: work in a folder, judged by a command
 
-`cai run` starts nothing that costs extra. While it runs it says on standard error which offers it
-passes over and why, and how each attempt starts and ends.
+`cai job climb` gives one order to offer after offer until a command of yours passes. It starts
+nothing that costs extra. While it runs it says on standard error which offers it passes over and
+why, and how each attempt starts and ends.
 
-`cai run` starts every worker from a harness card, matching offers in declared order
-(as `p/order.toml` declares it; a review-only account is never used for builds).
-Each offer declares parallel lanes as data; a busy offer is skipped, never queued behind (except
-order type `wait`, which polls its named tier). The quota of an offer is read when its turn comes,
-not those of all accounts beforehand. Every attempt reserves its slot(s) and lane through
-the slot ledger before the harness starts and settles them when it ends; gate failure, harness
-death, or timeout steps up to the next candidate. One JSON line per attempt lands in the journal
-(`--runs`/`--journal`, default `runs.jsonl` in the state directory): order id, slice id (default:
-the order id), request id (default: a new `r-<seconds>-<pid>` per run), kind, tier, offer,
-harness, maker, start, seconds, exit, gate result, tokens and cost when the harness reports them
-(`null` when it does not, never invented), and the winning attempt marked. `cai run` prints order,
-slice, and request on its first output line so they can be passed to `cai verdict` and
-`cai outcome`. `cai verdict` appends `LAND`/`FIX` events (bound verdicts count toward
-`rounds/order` on the starting offer); `cai outcome` records the factory's final outcome
-(`landed_commit` is what makes `cai report` count a piece as landed).
+Every worker starts from a harness card, offers are matched in declared order (as `p/order.toml`
+declares it; a review-only account is never used for builds). Each offer declares parallel lanes as
+data; a busy offer is skipped, never queued behind (except order type `this-tier-wait`, which polls
+its named tier). The quota of an offer is read when its turn comes, not those of all accounts
+beforehand. Every attempt reserves its slot(s) and lane through the slot ledger before the harness
+starts and settles them when it ends; gate failure, harness death, or timeout steps up to the next
+candidate. One JSON line per attempt lands in the journal (`--runs`, default `runs.jsonl` in the
+state directory): order id, slice id (default: the order id), request id (default: a new
+`r-<seconds>-<pid>` per run), kind, tier, offer, harness, maker, start, seconds, exit, gate result,
+tokens and cost when the harness reports them (`null` when it does not, never invented), and the
+winning attempt marked. The first line of the output names order, slice and request.
+
+## Results
+
+`cai result add PATH...` records how pieces of work turned out: what quality gates say (one JSON
+object per piece, the form is that of `caie`), events of the media family, and the factory's
+reports of how an attempt ended (`landed_commit` is what makes a piece count as landed). They may
+stand mixed in files, in folders of `.json` files or on standard input. What cannot be read is
+named, the rest is recorded, and the exit status is 1. Handing the same in twice does no harm.
+
+A review of an order comes in flags: `cai result add --order-id O --slice-id S --request-id R
+--verdict LAND|FIX --by <login@host>`, with `--base --tip --maker --session-id` where it is bound to
+a commit range (bound verdicts count toward `rounds/order` on the starting offer).
+
+`cai result report` answers two questions: what each offer did for the orders it got, and which
+model makes which kind of piece well, by the word of the gates. The two are joined by the
+`request_id` alone. Nothing is ranked here: these are the counts that statistics need.
 
 ## Prompt rules
 
@@ -161,8 +196,8 @@ the two differ where a driver hands the text on. `offered` says whether an offer
 
 ## Observation
 
-No timer runs inside `cai`. `cai observe --json` reads on demand (and `cai run` refreshes the used
-pool after attempt 1 before selecting a retry), caching readings with their age in
+No timer runs inside `cai`. `cai quota --json` reads on demand (and an order refreshes the used pool
+after attempt 1 before selecting a retry), caching readings with their age in
 `<state_dir>/observe-cache.json`. The JSON schema is defined by `caio` and is the
 single interface for desktop bars, web dashboards, and the separate optimiser.
 
@@ -179,7 +214,7 @@ Google plan's two separate quota pools (`Gemini Models` and `Claude and GPT mode
   assumed could hand private text to a free service that keeps what it is sent.
 - **Minimal environment and clean `PATH`:** subprocesses start with `env_clear()`, a small allowlist
   of non-secret variables, and a `PATH` with every empty or relative component stripped.
-- **No free text in records, cache, or stdout:** errors are structured enums (`kind` plus optional
+- **No free text in records, cache, results, or stdout:** errors are structured enums (`kind` plus optional
   `exit_code` or `length` for `unparsable`), window labels come solely from declared pool ids, and
   reset times are strictly parsed as RFC 3339 timestamps or dropped. No heuristic redaction is used.
 - **Account-declared reserves and fail-closed capacity:** `protected_reserve`, `max_age_secs`

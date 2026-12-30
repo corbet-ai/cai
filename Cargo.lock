@@ -155,7 +155,7 @@ checksum = "175812e0be2bccb6abe50bb8d566126198344f707e304f45c648fd8f2cc0365e"
 
 [[package]]
 name = "cai"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "cai-m",
@@ -211,8 +211,8 @@ dependencies = [
 
 [[package]]
 name = "caic"
-version = "0.1.0"
-source = "git+https://git.corbet.ch/corbet-ai/caic.git?rev=6c4e00a141e13e17ceecf92401cf304a05c772a3#6c4e00a141e13e17ceecf92401cf304a05c772a3"
+version = "0.2.0"
+source = "git+https://git.corbet.ch/corbet-ai/caic.git?rev=37a16f394d328f12bc0463e710488350e874e3a3#37a16f394d328f12bc0463e710488350e874e3a3"
 dependencies = [
  "anyhow",
  "caiz",
@@ -225,8 +225,8 @@ dependencies = [
 
 [[package]]
 name = "caie"
-version = "0.1.0"
-source = "git+https://git.corbet.ch/corbet-ai/caie.git?rev=606f2c1b23ffa2c016846f166379ae0221c23f35#606f2c1b23ffa2c016846f166379ae0221c23f35"
+version = "0.3.0"
+source = "git+https://git.corbet.ch/corbet-ai/caie.git?rev=6af6be561992a745b1e8344b3d5c8f1a57b21e1f#6af6be561992a745b1e8344b3d5c8f1a57b21e1f"
 dependencies = [
  "anyhow",
  "serde",
@@ -313,8 +313,8 @@ dependencies = [
 
 [[package]]
 name = "caiu"
-version = "0.1.0"
-source = "git+https://git.corbet.ch/corbet-ai/caiu.git?rev=707e5ca73e33bdbc92b4b38d383d01f50b507a81#707e5ca73e33bdbc92b4b38d383d01f50b507a81"
+version = "0.2.1"
+source = "git+https://git.corbet.ch/corbet-ai/caiu.git?rev=edb0c81157b95934f51eef802637a243c56253fd#edb0c81157b95934f51eef802637a243c56253fd"
 dependencies = [
  "anyhow",
  "caie",

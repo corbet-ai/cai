@@ -92,7 +92,7 @@ impl Drop for ChildCleanup {
     }
 }
 
-/// `cai run` starts workers from cards only: one that runs the access' own command.
+/// `cai job climb` starts workers from cards only: one that runs the access' own command.
 fn write_card(dir: &Path, harness_argv_toml: &str) {
     let mut argv: Vec<String> = serde_json::from_str(harness_argv_toml).unwrap();
     let launcher = argv[0].clone();
@@ -276,7 +276,7 @@ fn b1_cli_release_settles_unknown_hides_id_and_forbids_live_holder_release() {
             p.to_str().unwrap(),
             "--state-dir",
             state.to_str().unwrap(),
-            "slot",
+            "quota",
             "take",
             "--pool",
             "acc1/g1",
@@ -303,7 +303,7 @@ fn b1_cli_release_settles_unknown_hides_id_and_forbids_live_holder_release() {
         .args([
             "--state-dir",
             state.to_str().unwrap(),
-            "slot",
+            "quota",
             "list",
             "--json",
         ])
@@ -316,7 +316,7 @@ fn b1_cli_release_settles_unknown_hides_id_and_forbids_live_holder_release() {
         "slot list --json leaked reservation id {id1}: {list_json_str}"
     );
     let list_table = Command::new(CAI_BIN)
-        .args(["--state-dir", state.to_str().unwrap(), "slot", "list"])
+        .args(["--state-dir", state.to_str().unwrap(), "quota", "list"])
         .output()
         .unwrap();
     assert!(list_table.status.success());
@@ -331,7 +331,7 @@ fn b1_cli_release_settles_unknown_hides_id_and_forbids_live_holder_release() {
         .args([
             "--state-dir",
             state.to_str().unwrap(),
-            "slot",
+            "quota",
             "release",
             "--pool",
             "acc1/g1",
@@ -351,7 +351,7 @@ fn b1_cli_release_settles_unknown_hides_id_and_forbids_live_holder_release() {
             .args([
                 "--state-dir",
                 state.to_str().unwrap(),
-                "slot",
+                "quota",
                 "list",
                 "--json",
             ])
@@ -368,7 +368,7 @@ fn b1_cli_release_settles_unknown_hides_id_and_forbids_live_holder_release() {
         .args([
             "--state-dir",
             state.to_str().unwrap(),
-            "slot",
+            "quota",
             "release",
             "--id",
             &id1,
@@ -405,7 +405,7 @@ fn b1_cli_release_settles_unknown_hides_id_and_forbids_live_holder_release() {
             p.to_str().unwrap(),
             "--state-dir",
             state.to_str().unwrap(),
-            "slot",
+            "quota",
             "take",
             "--pool",
             "acc1/g1",
@@ -455,7 +455,8 @@ fn b2_sigterm_and_sigint_forward_to_harness_group_wait_and_settle_unknown() {
                 state.to_str().unwrap(),
                 "--harnesses-dir",
                 dir.path().join("cards").to_str().unwrap(),
-                "run",
+                "job",
+                "climb",
                 "--zone",
                 "public",
                 "--no-cage",
@@ -576,7 +577,8 @@ fn b2_sigkill_kills_harness_via_pdeathsig_and_keeps_reservation_while_group_live
             state.to_str().unwrap(),
             "--harnesses-dir",
             dir.path().join("cards").to_str().unwrap(),
-            "run",
+            "job",
+            "climb",
             "--zone",
             "public",
             "--no-cage",
@@ -649,7 +651,7 @@ fn b2_sigkill_kills_harness_via_pdeathsig_and_keeps_reservation_while_group_live
                 p.to_str().unwrap(),
                 "--state-dir",
                 state.to_str().unwrap(),
-                "observe",
+                "quota",
                 "--json",
             ])
             .output()
@@ -660,7 +662,7 @@ fn b2_sigkill_kills_harness_via_pdeathsig_and_keeps_reservation_while_group_live
             .args([
                 "--state-dir",
                 state.to_str().unwrap(),
-                "slot",
+                "quota",
                 "list",
                 "--json",
             ])
@@ -684,7 +686,7 @@ fn b2_sigkill_kills_harness_via_pdeathsig_and_keeps_reservation_while_group_live
                 p.to_str().unwrap(),
                 "--state-dir",
                 state.to_str().unwrap(),
-                "slot",
+                "quota",
                 "take",
                 "--pool",
                 "acc1/g1",
@@ -714,7 +716,7 @@ fn b2_sigkill_kills_harness_via_pdeathsig_and_keeps_reservation_while_group_live
             .args([
                 "--state-dir",
                 state.to_str().unwrap(),
-                "slot",
+                "quota",
                 "list",
                 "--json",
             ])
@@ -770,7 +772,8 @@ fn b2_eval_sigterm_forwards_to_harness_group_and_settles_unknown() {
             state.to_str().unwrap(),
             "--harnesses-dir",
             dir.path().join("cards").to_str().unwrap(),
-            "eval",
+            "test",
+            "run",
             "--no-cage",
             "--account",
             "acc1",
@@ -814,7 +817,7 @@ fn b2_eval_sigterm_forwards_to_harness_group_and_settles_unknown() {
     send_signal("-TERM", cai_pid);
     let status = guard
         .wait_exit(PATIENCE)
-        .expect("cai eval did not exit in time on SIGTERM");
+        .expect("cai test run did not exit in time on SIGTERM");
     assert!(!status.success());
     assert!(!is_pgid_live(harness_pid));
     assert!(!is_pid_live(grandchild_pid));
@@ -859,7 +862,8 @@ fn b2_run_timeout_kill_still_kills_harness_group() {
             state.to_str().unwrap(),
             "--harnesses-dir",
             dir.path().join("cards").to_str().unwrap(),
-            "run",
+            "job",
+            "climb",
             "--zone",
             "public",
             "--no-cage",
@@ -890,7 +894,7 @@ fn b2_run_timeout_kill_still_kills_harness_group() {
 
     let status = guard
         .wait_exit(PATIENCE)
-        .expect("cai run did not exit after timeout");
+        .expect("cai job climb did not exit after timeout");
     assert!(!status.success());
     assert!(start.elapsed() < PATIENCE, "timeout kill took too long");
     assert!(!is_pgid_live(harness_pid));

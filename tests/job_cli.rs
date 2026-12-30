@@ -270,9 +270,17 @@ fn run_job(fx: &Fixture, request: &Path, out: &Path) -> std::process::Output {
 }
 
 fn job_command(fx: &Fixture, request: &Path, out: &Path) -> Command {
+    let mut command = bare_job_command(fx);
+    command.arg("--request").arg(request).arg("--out").arg(out);
+    command
+}
+
+/// `cai job` without an order: the declarations, the cage and the journal of `fx`.
+fn bare_job_command(fx: &Fixture) -> Command {
     let state = fx.dir.path().join("state");
     let mut command = Command::new(CAI_BIN);
     command
+        .current_dir(&fx.work_req)
         .env("CAI_PATH", &fx.bin)
         .args(["--vendors", fx.v.to_str().unwrap()])
         .args(["--accounts", fx.a.to_str().unwrap()])
@@ -281,10 +289,6 @@ fn job_command(fx: &Fixture, request: &Path, out: &Path) -> Command {
         .args(["--state-dir", state.to_str().unwrap()])
         .args([
             "job",
-            "--request",
-            request.to_str().unwrap(),
-            "--out",
-            out.to_str().unwrap(),
             "--cage",
             fx.cage.to_str().unwrap(),
             "--runs",
@@ -902,8 +906,12 @@ fn a_file_that_misses_a_wish_fails_the_attempt() {
             put(named, &good[..20]),
         ),
         (
-            "a file has no media type that is recognised",
+            "media_types: text/plain, wanted image/png",
             put(named, b"a picture, honestly"),
+        ),
+        (
+            "a file has no media type that is recognised",
+            put(named, b"\x01\x02\0\x03"),
         ),
         ("count: 0 in the folder files/, wanted 1", String::new()),
         (
@@ -1339,4 +1347,208 @@ fn seed_in_brief_and_unchecked_wishes_reported_on_stderr() {
     );
     assert_eq!(code, 0, "{stderr}");
     assert!(unchecked_lines(&stderr).is_empty(), "{stderr}");
+}
+
+/// A harness that runs `body` and then answers in words.
+fn talking_harness(fx: &Fixture, body: &str) {
+    let answer = r#"printf '%s' '{"result":"hello answer"}'"#;
+    let script = format!("#!/usr/bin/env bash\ncat > /dev/null\n{body}\n{answer}\n");
+    write_exe(&fx.bin.join("stubbin"), &script);
+}
+
+/// The order in flags, for a harness that runs `body` before it answers in words.
+fn asked(body: &str, args: &[&str]) -> (Fixture, std::process::Output) {
+    let fx = file_fixture("");
+    talking_harness(&fx, body);
+    fs::write(fx.work_req.join("order.md"), "Write a line.\n").unwrap();
+    fs::write(fx.work_req.join("ref.txt"), "a reference").unwrap();
+    // Everything the job puts aside goes here, so what it leaves behind can be seen.
+    let passing = fx.dir.path().join("tmp");
+    fs::create_dir(&passing).unwrap();
+    let out = bare_job_command(&fx)
+        .env("TMPDIR", &passing)
+        .args(["--kind", "rote", "--zone", "public", "--brief", "order.md"])
+        .args(args)
+        .output()
+        .unwrap();
+    assert_eq!(fs::read_dir(&passing).unwrap().count(), 0);
+    (fx, out)
+}
+
+#[test]
+fn an_order_in_flags_prints_the_answer_and_keeps_only_the_journal() {
+    let dir = tempfile::tempdir().unwrap();
+    let seen = dir.path().join("seen");
+    let body = format!("cat brief.md inputs/ref.txt > {}", seen.display());
+    let (fx, out) = asked(&body, &["--input", "ref.txt=the tone to keep"]);
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{said}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "hello answer\n");
+    assert_eq!(
+        fs::read_to_string(&seen).unwrap(),
+        "Write a line.\n\n\nInputs:\n- inputs/ref.txt (the tone to keep)\na reference"
+    );
+    // The ids are made here; the request is said, for whoever judges the answer names it.
+    let journal = fs::read_to_string(fx.dir.path().join("runs.jsonl")).unwrap();
+    let row: serde_json::Value = serde_json::from_str(journal.lines().last().unwrap()).unwrap();
+    let request = row["request_id"].as_str().unwrap();
+    assert_eq!(
+        request.strip_prefix("r-"),
+        row["order_id"].as_str().unwrap().strip_prefix("o-")
+    );
+    assert!(
+        said.contains(&format!("cai job: answered by m1 (request {request})\n")),
+        "{said}"
+    );
+}
+
+#[test]
+fn an_order_in_flags_leaves_a_folder_where_one_is_named() {
+    let page = put("files/page.html", b"<!doctype html><title>x</title>");
+    let (fx, out) = asked(
+        &page,
+        &["--want", "text/html,image/svg+xml", "--out", "page"],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(out.stdout, b"");
+    let result = read_result(&fx.work_req.join("page"));
+    assert_eq!(result["outputs"][0]["path"], "files/page.html");
+    assert_eq!(result["outputs"][0]["media_type"], "text/html");
+}
+
+/// The brief may come from another program.
+#[test]
+fn a_brief_is_read_from_standard_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let seen = dir.path().join("seen");
+    let fx = file_fixture("");
+    talking_harness(&fx, &format!("cat brief.md > {}", seen.display()));
+    let brief = fs::File::create_new(fx.work_req.join("said")).unwrap();
+    std::io::Write::write_all(&mut &brief, b"Say it.").unwrap();
+    let out = bare_job_command(&fx)
+        .args(["--kind", "rote", "--zone", "public", "--brief", "-"])
+        .stdin(fs::File::open(fx.work_req.join("said")).unwrap())
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(fs::read_to_string(&seen).unwrap(), "Say it.");
+}
+
+#[test]
+fn a_slip_in_an_order_is_named_and_starts_nothing() {
+    // In flags: by the argument, or by the field of the request they make.
+    for (args, why) in [
+        (
+            &["--aspect", "1:1"][..],
+            "--count, --aspect and --min-width describe files",
+        ),
+        (
+            &["--want", "image/png", "--aspect", "wide", "--out", "o"],
+            "the order is not valid:\n  want.aspect: \"wide\"",
+        ),
+        (&["--input", "gone.txt"], "cannot read gone.txt"),
+        (&["--want", "image/png"], "--out <DIR>"),
+        (
+            &["--request", "r.json", "--out", "o"],
+            "cannot be used with",
+        ),
+    ] {
+        let (fx, out) = asked("", args);
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{said}");
+        assert!(said.contains(why), "{said}");
+        assert!(!fx.work_req.join("o").exists());
+        assert!(!fx.cage_log.exists());
+    }
+    // Nobody guesses who may see it.
+    let fx = file_fixture("");
+    fs::write(fx.work_req.join("order.md"), "Write a line.\n").unwrap();
+    let out = bare_job_command(&fx)
+        .args(["--kind", "rote", "--brief", "order.md"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--zone <ZONE>"));
+
+    // In a file: every wrong field at once.
+    let req = request_json(&fx, &sha256_hex(b"do the work\n"), "");
+    let text = fs::read_to_string(&req).unwrap();
+    let text = text
+        .replace("\"public\"", "\"open\"")
+        .replace("\"step\"", "\"steps\"");
+    fs::write(&req, text).unwrap();
+    let out = run_job(&fx, &req, &fx.work_req.join("o"));
+    assert_eq!(out.status.code(), Some(2));
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        said.contains(
+            "\n  zone: \"open\" is not one of \"public\", \"private\" or \"confidential\""
+        ),
+        "{said}"
+    );
+    assert!(said.contains("\"step\" is a required property"), "{said}");
+    assert!(said.contains("'steps' was unexpected"), "{said}");
+    assert!(!fx.cage_log.exists());
+}
+
+#[test]
+fn the_form_of_a_request_can_be_read_without_our_repositories() {
+    for (args, title) in [
+        (&["job", "schema"][..], "Job request (cida to cai)"),
+        (&["job", "schema", "result"], ""),
+    ] {
+        let out = Command::new(CAI_BIN)
+            .env_remove("CAI_CAGE")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let schema: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert!(schema["title"].as_str().unwrap().contains(title));
+    }
+}
+
+/// "exit 2" helps nobody. Whoever ordered sees what the harness said; the result and the journal
+/// stay in our own words.
+#[test]
+fn what_a_failed_harness_said_is_on_standard_error_only() {
+    let fx = file_fixture("");
+    fs::write(fx.work_req.join("order.md"), "Write a line.\n").unwrap();
+    let key = "k9".repeat(20);
+    write_exe(
+        &fx.bin.join("stubbin"),
+        &format!(
+            "#!/usr/bin/env bash\ncat > /dev/null\necho 'no such model m1 for {key}' >&2\nexit 2\n"
+        ),
+    );
+    let out = bare_job_command(&fx)
+        .args([
+            "--kind", "rote", "--zone", "public", "--brief", "order.md", "--out", "o",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        said.contains("attempt 1: it said: no such model m1 for [...]\n"),
+        "{said}"
+    );
+    assert!(!said.contains(&key), "{said}");
+    let kept = fs::read_to_string(fx.work_req.join("o/result.json")).unwrap()
+        + &fs::read_to_string(fx.dir.path().join("runs.jsonl")).unwrap();
+    assert!(!kept.contains("no such model"), "{kept}");
 }

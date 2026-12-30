@@ -389,7 +389,8 @@ fn defect1_sigterm_and_sigint_mid_gate_stop_gate_release_slot_and_journal() {
             .args(["--harnesses-dir", cards.to_str().unwrap()])
             .args(["--state-dir", state.to_str().unwrap()])
             .args([
-                "run",
+                "job",
+                "climb",
                 "--zone",
                 "public",
                 "--no-cage",
@@ -509,7 +510,8 @@ fn defect1_harness_sigterm_journals_killed_by_signal() {
         .args(["--harnesses-dir", cards.to_str().unwrap()])
         .args(["--state-dir", state.to_str().unwrap()])
         .args([
-            "run",
+            "job",
+            "climb",
             "--zone",
             "public",
             "--no-cage",
@@ -559,7 +561,7 @@ fn defect1_harness_sigterm_journals_killed_by_signal() {
 fn defect2_sigkill_mid_run_after_start_failed_is_counted_once_in_report() {
     // Candidate 1 has a launcher that cannot be executed -> start_failed (attempt 1, rewound).
     // Candidate 2 starts and sleeps -> SIGKILL cai mid-run -> leaves inflight:true (attempt 1).
-    // `cai report` MUST count candidate 2's attempt ONCE (not drop it due to candidate 1's start_failed).
+    // `cai result report` MUST count candidate 2's attempt ONCE (not drop it due to candidate 1's start_failed).
     let dir = tempfile::tempdir().unwrap();
     let v = dir.path().join("v");
     let a = dir.path().join("a");
@@ -684,7 +686,8 @@ model = "m2"
         .args(["--harnesses-dir", cards.to_str().unwrap()])
         .args(["--state-dir", state.to_str().unwrap()])
         .args([
-            "run",
+            "job",
+            "climb",
             "--zone",
             "public",
             "--no-cage",
@@ -721,6 +724,7 @@ model = "m2"
     // Check report: acc1/m2/a2 MUST appear with 1 attempt, acc1/m1/a1 must NOT appear.
     let report = Command::new(CAI_BIN)
         .args([
+            "result",
             "report",
             "--runs",
             runs.to_str().unwrap(),
@@ -865,7 +869,8 @@ model = "m2"
         .args(["--harnesses-dir", cards.to_str().unwrap()])
         .args(["--state-dir", state.to_str().unwrap()])
         .args([
-            "run",
+            "job",
+            "climb",
             "--zone",
             "public",
             "--no-cage",
@@ -914,6 +919,7 @@ model = "m2"
 
     let report = Command::new(CAI_BIN)
         .args([
+            "result",
             "report",
             "--runs",
             runs.to_str().unwrap(),
@@ -1089,7 +1095,8 @@ model = "sonnet"
         .args(["--harnesses-dir", cards.to_str().unwrap()])
         .args(["--state-dir", state.to_str().unwrap()])
         .args([
-            "run",
+            "job",
+            "climb",
             "--zone",
             "public",
             "--no-cage",
@@ -1155,7 +1162,8 @@ model = "sonnet"
         .args(["--harnesses-dir", cards.to_str().unwrap()])
         .args(["--state-dir", state.to_str().unwrap()])
         .args([
-            "run",
+            "job",
+            "climb",
             "--zone",
             "public",
             "--no-cage",
@@ -1305,7 +1313,8 @@ model = "deepseek-ai/DeepSeek-V4.1-Flash-1017"
         .args(["--profiles", dir.path().join("p").to_str().unwrap()])
         .args(["--state-dir", state.to_str().unwrap()])
         .args([
-            "run",
+            "job",
+            "climb",
             "--zone",
             "public",
             "--no-cage",
@@ -1463,7 +1472,8 @@ model = "sonnet"
         .args(["--harnesses-dir", cards.to_str().unwrap()])
         .args(["--state-dir", state.to_str().unwrap()])
         .args([
-            "run",
+            "job",
+            "climb",
             "--zone",
             "public",
             "--no-cage",

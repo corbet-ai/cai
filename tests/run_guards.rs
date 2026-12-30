@@ -1,4 +1,4 @@
-//! Guards of `cai run` and `cai eval`: what must be refused, and that the right case still works.
+//! Guards of `cai job climb` and `cai test run`: what must be refused, and that the right case still works.
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -226,7 +226,8 @@ impl Fx {
 
     fn order_with_gate(&self, gate: &str, extra: &[&str]) -> Output {
         let mut args = vec![
-            "run",
+            "job",
+            "climb",
             "--kind",
             "rote",
             "--brief",
@@ -318,7 +319,7 @@ fn an_offer_that_cannot_start_here_is_passed_over_and_said() {
         assert_eq!(rows.len(), 1, "{rows:?}");
         assert_eq!(rows[0]["offer"], "acc/m2/a2");
         assert_eq!(rows[0]["attempt"], 1);
-        let line = format!("cai run: passed over: acc/m1: {why}\n");
+        let line = format!("cai job climb: passed over: acc/m1: {why}\n");
         assert_eq!(said(&out).matches(&line).count(), 1, "{}", said(&out));
     }
 }
@@ -340,7 +341,7 @@ fn a_refusal_of_the_cage_is_no_attempt_and_costs_no_reading() {
     // One reading to choose by and one after the run; none for the start that never was.
     let calls = fs::read_to_string(fx.path("calls")).unwrap();
     assert_eq!(calls.lines().count(), 2);
-    let slots = String::from_utf8(fx.cai(&["slot", "list"]).stdout).unwrap();
+    let slots = String::from_utf8(fx.cai(&["quota", "list"]).stdout).unwrap();
     assert!(slots.contains("no active slots"), "{slots}");
 }
 
@@ -480,7 +481,8 @@ fn an_offer_without_a_card_never_runs_the_vendor_argv() {
             "cards",
             "--state-dir",
             "state",
-            "run",
+            "job",
+            "climb",
             "--zone",
             "public",
             "--no-cage",
@@ -582,7 +584,7 @@ fn a_signal_during_settlement_ends_the_order_after_it() {
     assert_eq!(code(&out), 130);
     assert_eq!(fx.journal().len(), 1);
     assert!(!fx.harness_ran(), "no further attempt after a signal");
-    let slots = String::from_utf8(fx.cai(&["slot", "list"]).stdout).unwrap();
+    let slots = String::from_utf8(fx.cai(&["quota", "list"]).stdout).unwrap();
     assert!(slots.contains("no active slots"), "{slots}");
 }
 
@@ -599,7 +601,7 @@ fn case(fx: &Fx, id: &str, private: bool) {
 }
 
 fn eval(fx: &Fx) -> Output {
-    let mut args = vec!["eval", "--no-cage", "--account", "acc"];
+    let mut args = vec!["test", "run", "--no-cage", "--account", "acc"];
     args.extend(["--model", "m1", "--results", "results.jsonl"]);
     fx.cai(&args)
 }
@@ -632,7 +634,7 @@ fn a_case_runs_in_the_cage_with_its_brief_in_the_folder() {
     let toml = toml.replace("command = \"true\"", "command = \"grep -qx p seenm1\"");
     fs::write(fx.path("cases/open/case.toml"), toml).unwrap();
     let eval_in = |cage: &str| {
-        let mut args = vec!["eval", "--cage", cage, "--account", "acc"];
+        let mut args = vec!["test", "run", "--cage", cage, "--account", "acc"];
         args.extend(["--model", "m1", "--results", "results.jsonl"]);
         fx.cai(&args)
     };
@@ -698,7 +700,8 @@ fn a_signal_during_eval_gate_kills_the_gate_and_stops() {
             "state",
             "--cases",
             "cases",
-            "eval",
+            "test",
+            "run",
             "--no-cage",
             "--account",
             "acc",
@@ -728,7 +731,7 @@ fn a_signal_during_eval_gate_kills_the_gate_and_stops() {
     while child.try_wait().unwrap().is_none() {
         if kill_start.elapsed() > Duration::from_secs(5) {
             child.kill().unwrap();
-            panic!("cai eval blocked instead of stopping on SIGINT during gate");
+            panic!("cai test run blocked instead of stopping on SIGINT during gate");
         }
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -739,7 +742,7 @@ fn a_signal_during_eval_gate_kills_the_gate_and_stops() {
         "gate process {gate_pid} still alive after SIGINT"
     );
     assert!(!fx.path("results.jsonl").exists());
-    let slots = String::from_utf8(fx.cai(&["slot", "list"]).stdout).unwrap();
+    let slots = String::from_utf8(fx.cai(&["quota", "list"]).stdout).unwrap();
     assert!(slots.contains("no active slots"), "{slots}");
 }
 
@@ -848,8 +851,11 @@ fn run_verdict_and_outcome_join_in_report() {
     let landed = "3".repeat(40);
     for (v, sid) in [("FIX", "s-1"), ("LAND", "s-2")] {
         let vo = fx.cai(&[
-            "verdict",
+            "result",
+            "add",
+            "--order-id",
             "o-join-1",
+            "--verdict",
             v,
             "--by",
             "rev@git.example.org",
@@ -878,16 +884,11 @@ fn run_verdict_and_outcome_join_in_report() {
         ),
     )
     .unwrap();
-    let oo = fx.cai(&[
-        "outcome",
-        "--from",
-        "outcome.json",
-        "--events",
-        "events.jsonl",
-    ]);
+    let oo = fx.cai(&["result", "add", "outcome.json", "--events", "events.jsonl"]);
     assert_eq!(code(&oo), 0, "{}", String::from_utf8_lossy(&oo.stderr));
 
     let rep = fx.cai(&[
+        "result",
         "report",
         "--runs",
         "runs.jsonl",
@@ -937,8 +938,11 @@ fn verdict_for_another_request_is_not_counted() {
         ("o-unrelated", "s-9", "r-9", "sess-9"),
     ] {
         let vo = fx.cai(&[
-            "verdict",
+            "result",
+            "add",
+            "--order-id",
             oid,
+            "--verdict",
             "LAND",
             "--by",
             "rev@git.example.org",
@@ -967,8 +971,8 @@ fn verdict_for_another_request_is_not_counted() {
         )
         .unwrap();
         let oo = fx.cai(&[
-            "outcome",
-            "--from",
+            "result",
+            "add",
             &format!("outcome-{rid}.json"),
             "--events",
             "events.jsonl",
@@ -976,6 +980,7 @@ fn verdict_for_another_request_is_not_counted() {
         assert_eq!(code(&oo), 0, "{}", String::from_utf8_lossy(&oo.stderr));
     }
     let rep = fx.cai(&[
+        "result",
         "report",
         "--runs",
         "runs.jsonl",
@@ -1025,14 +1030,15 @@ fn verdict_for_another_request_is_not_counted() {
     )
     .unwrap();
     let oo = fx2.cai(&[
-        "outcome",
-        "--from",
+        "result",
+        "add",
         "outcome-rb.json",
         "--events",
         "events.jsonl",
     ]);
     assert_eq!(code(&oo), 0, "{}", String::from_utf8_lossy(&oo.stderr));
     let rep2 = fx2.cai(&[
+        "result",
         "report",
         "--runs",
         "runs.jsonl",
@@ -1057,4 +1063,92 @@ fn verdict_for_another_request_is_not_counted() {
         .collect();
     assert_eq!(m1[m1.len() - 2], "0", "{report2}");
     assert_eq!(m2[m2.len() - 2], "1", "{report2}");
+}
+
+/// A quality gate names the request it was sent, and that is all it takes to see which model made
+/// what well.
+#[test]
+fn what_a_gate_says_is_joined_to_the_model_that_did_the_work() {
+    let fx = Fx::new(1);
+    let out = fx.run(&["--request-id", "r-page"]);
+    assert_eq!(code(&out), 0, "{}", said(&out));
+    let line = |request: &str, digest: &str, result: &str| {
+        let mut line = serde_json::json!({
+            "event": "judged", "version": 1,
+            "gate": {"name": "web/pagegate", "commit": "a".repeat(40)},
+            "judge": "code",
+            "piece": {"place": "web/pagegate", "type": "page/landing",
+                "digest": format!("sha256:{}", digest.repeat(64))},
+            "result": result,
+            "request_id": request,
+        });
+        if result == "failed" {
+            line["reasons"] = serde_json::json!([{"code": "contrast", "cause": "model"}]);
+        }
+        line
+    };
+    let outbox = fx.path("outbox");
+    fs::create_dir(&outbox).unwrap();
+    fs::write(
+        outbox.join("1.json"),
+        line("r-page", "1", "failed").to_string(),
+    )
+    .unwrap();
+    fs::write(
+        outbox.join("2.json"),
+        line("r-other", "2", "passed").to_string(),
+    )
+    .unwrap();
+    fs::write(outbox.join("3.json"), "{\"event\": \"judged\"}").unwrap();
+    let add = fx.cai(&["result", "add", "outbox"]);
+    // What cannot be read is named, and the rest is recorded.
+    assert_eq!(code(&add), 1);
+    assert_eq!(add.stdout, b"2 recorded, 0 already recorded\n");
+    assert!(
+        said(&add).contains("cai: outbox: not recorded: "),
+        "{}",
+        said(&add)
+    );
+
+    let report = fx.cai(&["result", "report", "--runs", "runs.jsonl", "--json"]);
+    assert_eq!(code(&report), 0, "{}", said(&report));
+    let report: serde_json::Value = serde_json::from_slice(&report.stdout).unwrap();
+    assert_eq!(report["offers"][0]["offer"], "acc/m1/a1");
+    let judged = report["judged"].as_array().unwrap();
+    let of = |model: serde_json::Value| judged.iter().find(|row| row["model"] == model).unwrap();
+    assert_eq!(of("m1".into())["failed"], 1);
+    assert_eq!(of("m1".into())["reasons"][0]["code"], "contrast");
+    assert_eq!(of(serde_json::Value::Null)["passed"], 1);
+    assert_eq!(report["judged_unknown_requests"], 1);
+
+    let table = fx.cai(&["result", "report", "--runs", "runs.jsonl"]);
+    let table = String::from_utf8(table.stdout).unwrap();
+    assert!(table.contains("\nWhat the quality gates say:\n"), "{table}");
+    assert!(
+        table.contains("1 of these lines name a request that is in no journal"),
+        "{table}"
+    );
+}
+
+/// The cage is set for every command where `cai` is installed. It must not count as an argument
+/// that keeps a further word away.
+#[test]
+fn a_cage_in_the_environment_is_in_nobodys_way() {
+    let fx = Fx::new(1);
+    let words: [&[&str]; 4] = [
+        &["offers", "free", "--json"],
+        &["job", "schema"],
+        &["quota", "list"],
+        &["job", "plan", "--kind", "rote", "--zone", "public"],
+    ];
+    for args in words {
+        let out = Command::new(env!("CARGO_BIN_EXE_cai"))
+            .current_dir(fx.path("."))
+            .env("CAI_CAGE", "/nowhere/cage")
+            .args(["--harnesses-dir", "cards", "--state-dir", "state"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(code(&out), 0, "{args:?}: {}", said(&out));
+    }
 }

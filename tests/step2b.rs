@@ -1,4 +1,4 @@
-//! Step-2b regressions: real concurrent `cai run` processes never exceed an offer's
+//! Step-2b regressions: real concurrent `cai job climb` processes never exceed an offer's
 //! lanes; card-driven reviewer orders never launch the wrong maker's model; a missing
 //! launcher is journaled `start_failed` and never counted; `wait` waits for a lane.
 
@@ -214,7 +214,8 @@ fn run_args(
         .args(["--harnesses-dir", cards.to_str().unwrap()])
         .args(["--state-dir", state.to_str().unwrap()])
         .args([
-            "run",
+            "job",
+            "climb",
             "--zone",
             "public",
             "--no-cage",
@@ -239,7 +240,7 @@ fn run_args(
 
 #[test]
 fn fifty_concurrent_default_runs_never_exceed_offer_lanes() {
-    // Lead ruling 2: lanes belong to the offer; 50 concurrent `cai run` processes with
+    // Lead ruling 2: lanes belong to the offer; 50 concurrent `cai job climb` processes with
     // DEFAULT arguments (holder `cai-run`) must never exceed the offer's lanes. The stub
     // harness holds its lane for ~1.2s so overlap is real; every process records into the
     // same journal via its intent/completed lines. We count, from slots.json snapshots
@@ -497,6 +498,7 @@ model = "m2"
     // Report excludes start_failed (zero attempts for candidate 1) and counts candidate 2.
     let report = Command::new(CAI_BIN)
         .args([
+            "result",
             "report",
             "--runs",
             runs.to_str().unwrap(),
@@ -523,6 +525,7 @@ fn harnesses_check_reports_missing_launchers_nonzero() {
     let out = Command::new(CAI_BIN)
         .args(["--harnesses-dir", cards.to_str().unwrap()])
         .args([
+            "admin",
             "harnesses",
             "--check",
             "--launcher-config",

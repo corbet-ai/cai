@@ -12,7 +12,7 @@ fn cai_farm_lists_and_filters_by_kind() {
     let out_all = Command::new(env!("CARGO_BIN_EXE_cai"))
         .arg("--farm")
         .arg(&path)
-        .args(["farm"])
+        .args(["offers", "free"])
         .output()
         .expect("run cai farm");
     assert!(
@@ -27,7 +27,7 @@ fn cai_farm_lists_and_filters_by_kind() {
     let out_embed = Command::new(env!("CARGO_BIN_EXE_cai"))
         .arg("--farm")
         .arg(&path)
-        .args(["farm", "--kind", "embedding", "--json"])
+        .args(["offers", "free", "--kind", "embedding", "--json"])
         .output()
         .expect("run cai farm --kind embedding --json");
     assert!(

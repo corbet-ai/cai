@@ -2,7 +2,7 @@
 //!
 //! The declarations say which offers exist. Whether one of them can be started *here* depends on
 //! the machine: is there a card with a launch for the model, is its launcher installed, does the
-//! cage know the harness. `cai job`, `cai run` and `cai eval` ask this before an offer is chosen,
+//! cage know the harness. `cai job`, `cai job climb` and `cai test run` ask this before an offer is chosen,
 //! so one that cannot start is passed over with its reason, and `cai offers` shows the same
 //! answer. Found out only at the start, every such offer first took a slot and a reading of its
 //! quota, and a cage that refused it left a failed attempt that counted against the model.

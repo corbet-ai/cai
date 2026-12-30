@@ -1,10 +1,10 @@
-//! `cai run`, declared `slot take`, and `cai eval` admission & settlement orchestration.
+//! `cai job climb`, declared `slot take`, and `cai test run` admission & settlement orchestration.
 //!
 //! Invariants:
 //! - Structured errors (`ErrorInfo`) only: never write free text from a harness, observer, or
 //!   model into JSONL logs or stdout.
 //! - Honors the matcher's `Decision` strictly (`Wait` and `NoEligible` never launch another tier).
-//! - Single admission gate for EVERY harness launch (`cai run` AND `cai eval`): ask whether the
+//! - Single admission gate for EVERY harness launch (`cai job climb` AND `cai test run`): ask whether the
 //!   offer can be started here ([`crate::start`]), observe its pools, match, then atomically
 //!   reserve EVERY pool on the offer under `state.lock` (where `cai-s` reads the newest balance
 //!   directly from `observe-cache.json`, checks age, subtracts active reservations, and checks
@@ -229,7 +229,7 @@ pub(crate) fn append_run_record(runs_path: &Path, rec: &RunRecord) -> Result<()>
     append(runs_path, rec)
 }
 
-/// Settings for `cai run`.
+/// Settings for `cai job climb`.
 #[derive(Debug, Clone)]
 pub struct RunOptions {
     pub order: Order,
@@ -247,7 +247,7 @@ pub struct RunOptions {
     pub slice_id: String,
     /// Attempt id within the slice (must be non-empty, no outer whitespace).
     pub request_id: String,
-    /// Harness cards (embedded `caih` cards unless `--harnesses-dir` overrides); `cai run` starts workers only from these.
+    /// Harness cards (embedded `caih` cards unless `--harnesses-dir` overrides); `cai job climb` starts workers only from these.
     pub harnesses: Vec<HarnessCard>,
     /// Poll budget for `wait` orders in seconds (0 = wait until the deadline/earliest reset).
     pub wait_max_secs: u64,
@@ -261,7 +261,7 @@ pub struct RunOptions {
     /// shell gate command is not run; a non-empty trimmed answer passes.
     /// The passing answer text is kept for the caller (see [`AttemptOutcome`]).
     pub answer_gate: bool,
-    /// Who speaks on stderr while the order runs (`cai run`, `cai job`): what is passed over and
+    /// Who speaks on stderr while the order runs (`cai job climb`, `cai job`): what is passed over and
     /// why, and each start. An attempt may take an hour. `None` says nothing.
     pub progress: Option<&'static str>,
 }
@@ -274,7 +274,7 @@ impl RunOptions {
     }
 }
 
-/// Outcome of a declared-pool `cai slot take` operation.
+/// Outcome of a declared-pool `cai quota take` operation.
 pub use cais::DeclaredTakeOutcome;
 
 /// Reserve `units` on a declared pool using ONLY its declared metadata from `a/`. Everything
@@ -354,7 +354,7 @@ impl Drop for SlotGuard<'_> {
     }
 }
 
-/// Returned when `cai run` or `cai eval` was interrupted by `SIGINT` or `SIGTERM` after
+/// Returned when `cai job climb` or `cai test run` was interrupted by `SIGINT` or `SIGTERM` after
 /// forwarding the signal to the harness's process group, waiting for it, and settling pools unknown.
 #[derive(Debug, Clone, Copy)]
 pub struct InterruptedError {
@@ -680,7 +680,7 @@ enum AcquireOutcome<'a> {
     Refused(String),
 }
 
-/// Fail-closed atomic multi-pool reservation shared by `cai run` and `cai eval`. Passes ONLY
+/// Fail-closed atomic multi-pool reservation shared by `cai job climb` and `cai test run`. Passes ONLY
 /// declared pool metadata into `cai-s`; newest balances and observation age are read strictly
 /// inside `state.lock`.
 #[allow(clippy::too_many_arguments)]
@@ -857,11 +857,52 @@ struct AttemptCtx<'a> {
 struct AttemptExtra {
     /// Why it failed, where the kind of error in the record does not say it.
     why: Option<String>,
+    /// The last words of a harness that failed, for standard error only ([`last_words`]).
+    said: Option<String>,
     answer: Option<String>,
     session_id: Option<String>,
     reported_model: Option<String>,
     retry_after_secs: Option<u64>,
     reset_at_epoch: Option<u64>,
+}
+
+/// How many characters in a row, with a digit among them, are taken for a key.
+const KEY_CHARS: usize = 32;
+
+/// The end of what a harness wrote before it failed. What went wrong is often said there and
+/// nowhere else ("exit 2" helps nobody), so whoever ordered sees it on standard error. It goes
+/// into no journal and no result.
+///
+/// The harness holds a key, and an error may repeat it: whatever is as long as a key and looks
+/// like one is left out.
+fn last_words(text: &str) -> Option<String> {
+    let of_key = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
+    let plain = |line: &str| {
+        let mut out = String::new();
+        for piece in line.split_inclusive(|c| !of_key(c)) {
+            let word = piece.trim_end_matches(|c| !of_key(c));
+            if word.len() >= KEY_CHARS && word.bytes().any(|b| b.is_ascii_digit()) {
+                out.push_str("[...]");
+                out.push_str(&piece[word.len()..]);
+            } else {
+                out.push_str(piece);
+            }
+        }
+        let shown = out.chars().filter(|c| !c.is_control()).take(200);
+        shown.collect::<String>()
+    };
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let last = &lines[lines.len().saturating_sub(3)..];
+    (!last.is_empty()).then(|| {
+        last.iter()
+            .map(|l| plain(l))
+            .collect::<Vec<_>>()
+            .join(" | ")
+    })
 }
 
 enum AttemptResult<'a> {
@@ -1403,7 +1444,7 @@ fn run_attempt<'a>(
     }
 
     // In-flight intent line (fsynced BEFORE spawn): a crash or SIGKILL mid-run leaves this
-    // record instead of nothing. `cai report` collapses intent lines (`inflight: true`,
+    // record instead of nothing. `cai result report` collapses intent lines (`inflight: true`,
     // no gate/exit yet) with the completed line of the same attempt.
     let intent = make_record(false, 0.0, &empty_outcome, &empty_parsed, None, None, None);
     let mut intent = intent;
@@ -1593,6 +1634,9 @@ fn run_attempt<'a>(
             guard,
             exhausted,
             Some(AttemptExtra {
+                said: [&out.stderr, &parsed.response, &out.stdout]
+                    .into_iter()
+                    .find_map(|text| last_words(text)),
                 session_id: parsed.session_id.clone(),
                 reported_model: parsed.model.clone(),
                 retry_after_secs: retry_s,
@@ -1654,6 +1698,7 @@ fn run_attempt<'a>(
             None,
             Some(AttemptExtra {
                 why: (!pass).then(|| "the answer was empty".to_owned()),
+                said: if pass { None } else { last_words(&out.stderr) },
                 answer,
                 session_id: parsed.session_id.clone(),
                 reported_model: parsed.model.clone(),
@@ -1874,6 +1919,9 @@ fn execute_with_backend<B: RunBackend>(
                         }
                         let passed = rec.pass;
                         opts.say(&format!("attempt {attempt}: {}", ended(&rec)));
+                        if let Some(said) = &extra.said {
+                            opts.say(&format!("attempt {attempt}: it said: {said}"));
+                        }
                         // First of all: it ran, and the caller has to know, whatever fails below.
                         if let Some(list) = outcomes.as_deref_mut() {
                             list.push(AttemptOutcome {
@@ -2137,7 +2185,7 @@ pub fn execute_with_outcomes(
     )
 }
 
-/// Settings for `cai eval` using the same admission, reservation, and settlement path as `cai run`.
+/// Settings for `cai test run` using the same admission, reservation, and settlement path as `cai job climb`.
 #[derive(Debug, Clone)]
 pub struct EvalOptions {
     pub account: String,
@@ -2271,7 +2319,7 @@ fn eval_cases_with_backend<B: RunBackend>(
             }
         };
 
-        // Same rule as in `cai run`: held from the slot until its settlement.
+        // Same rule as in `cai job climb`: held from the slot until its settlement.
         let _sig_guard = proc::SignalGuard::install()?;
         let guard = match acquire_offer_slots(
             catalog,
@@ -2374,7 +2422,7 @@ fn eval_cases_with_backend<B: RunBackend>(
     Ok(EvalOutcome { records, refused })
 }
 
-/// Run benchmark `cases` through the exact same admission and settlement path as `cai run`
+/// Run benchmark `cases` through the exact same admission and settlement path as `cai job climb`
 /// with caller-supplied observation callbacks (deterministic testing).
 pub fn eval_cases_with_observer<F1, F2>(
     catalog: &Catalog,
@@ -2392,7 +2440,7 @@ where
     eval_cases_with_backend(catalog, ledger, cases, opts, &mut backend)
 }
 
-/// Live `cai eval` execution using shared `state.lock` observation, admission, and settlement.
+/// Live `cai test run` execution using shared `state.lock` observation, admission, and settlement.
 pub fn eval_cases(
     catalog: &Catalog,
     ledger: &Ledger,
@@ -2614,6 +2662,24 @@ model = "m3"
             answer_gate: false,
             progress: None,
         }
+    }
+
+    #[test]
+    fn last_words_keep_the_reason_and_drop_what_looks_like_a_key() {
+        assert_eq!(last_words(" \n\n"), None);
+        assert_eq!(
+            last_words("a\nb\n\nc: 402 {\"message\":\"no credit\"}\nd\n").as_deref(),
+            Some("b | c: 402 {\"message\":\"no credit\"} | d")
+        );
+        let key = format!("ms-{}", "0a1b2c3d-".repeat(4));
+        let said = last_words(&format!(
+            "wrong key {key}, model nemotron-3-ultra-550b-a55b\x07"
+        ));
+        assert_eq!(
+            said.as_deref(),
+            Some("wrong key [...], model nemotron-3-ultra-550b-a55b")
+        );
+        assert_eq!(last_words(&"long ".repeat(100)).unwrap().len(), 200);
     }
 
     #[test]
@@ -3651,7 +3717,7 @@ model = "m1"
     #[test]
     fn failed_refresh_and_failed_unknown_write_keeps_reservation_and_errors_in_run_and_eval() {
         // Finding 7 & H2 regression: when observe-cache.json cannot be written during settlement
-        // (whether refresh returned Err OR Ok), BOTH `cai run` and `cai eval` must return Err
+        // (whether refresh returned Err OR Ok), BOTH `cai job climb` and `cai test run` must return Err
         // (non-zero exit) AND keep the reservation in slots.json instead of releasing it!
         let dir = tempfile::tempdir().unwrap();
         let brief = dir.path().join("brief.txt");
@@ -3663,7 +3729,7 @@ model = "m1"
             r#"["true"]"#,
         );
 
-        // 1. `cai run`: refresh fails AND marking unknown fails (observe-cache.json becomes a dir).
+        // 1. `cai job climb`: refresh fails AND marking unknown fails (observe-cache.json becomes a dir).
         let state1 = dir.path().join("state1");
         let ledger1 = Ledger::new(state1.clone());
         let mut opts1 = base_opts(
@@ -3693,7 +3759,7 @@ model = "m1"
             "reservation must STAY in slots.json when neither balance nor unknown can be written"
         );
 
-        // 2. `cai run`: refresh returns Ok, but writing the refreshed balance fails!
+        // 2. `cai job climb`: refresh returns Ok, but writing the refreshed balance fails!
         let state2 = dir.path().join("state2");
         let ledger2 = Ledger::new(state2.clone());
         let mut opts2 = base_opts(dir.path(), brief, dir.path().join("runs2.jsonl"), "true");
@@ -3718,7 +3784,7 @@ model = "m1"
             "reservation must STAY when publishing refreshed balance fails"
         );
 
-        // 3. `cai eval`: refresh fails AND marking unknown fails -> returns Err & keeps slot!
+        // 3. `cai test run`: refresh fails AND marking unknown fails -> returns Err & keeps slot!
         let state3 = dir.path().join("state3");
         let ledger3 = Ledger::new(state3.clone());
         let case = Case::parse(
@@ -3915,7 +3981,7 @@ model = "m1"
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
         // Two attempts: each leaves an in-flight intent line before spawn plus its
-        // completed line. `cai report` collapses intents with completions (tested in cai-u);
+        // completed line. `cai result report` collapses intents with completions (tested in cai-u);
         // here assert intents exist and completions carry the gate result.
         assert_eq!(rows.len(), 4, "{rows:?}");
         assert_eq!(rows[0]["inflight"], true);

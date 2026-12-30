@@ -37,7 +37,7 @@ fn cai_harnesses_lists_binary_model_flag_and_quota_reading() {
     let cards = embedded_cards().unwrap();
 
     let out = Command::new(env!("CARGO_BIN_EXE_cai"))
-        .args(["harnesses"])
+        .args(["admin", "harnesses"])
         .output()
         .expect("run cai harnesses");
     assert!(
@@ -63,7 +63,7 @@ fn cai_harnesses_lists_binary_model_flag_and_quota_reading() {
     }
 
     let out_json = Command::new(env!("CARGO_BIN_EXE_cai"))
-        .args(["harnesses", "--json"])
+        .args(["admin", "harnesses", "--json"])
         .output()
         .expect("run cai harnesses --json");
     assert!(out_json.status.success());

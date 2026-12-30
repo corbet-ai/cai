@@ -12,6 +12,7 @@ pub use cais as s;
 pub use caiu as u;
 
 pub mod approval;
+pub mod ask;
 pub mod job;
 mod job_files;
 pub mod prompt;

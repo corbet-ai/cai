@@ -1,54 +1,118 @@
 use std::collections::BTreeMap;
-use std::io::{self, BufWriter, Write};
+use std::io::{self, BufWriter, IsTerminal as _, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use anyhow::{Context, Result, bail};
+use clap::builder::PossibleValuesParser;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
+use cai::ask::Ask;
 use cai::b::case;
 use cai::caif;
+use cai::job::JobOrder;
 use cai::m::{self, Catalog, Order, OrderType, PriceLimit, Zone};
 use cai::o;
 use cai::run::{self, DeclaredTakeOutcome, EvalOptions, RunOptions};
 use cai::s::{self, Ledger};
 use cai::start::{self, Starter};
 use cai::table;
-use cai::u::report;
+use cai::u::{judged, report};
 
-/// Where cloud AI resources enter: orders, derived offers, observation, slots, and runs.
+const EXAMPLES: &str = "\
+Examples:
+  cai kinds                            the kinds of work there are
+  cai offers --kind text-generation    who can do one of them, in the order they are tried
+  cai job --kind text-generation --zone public --brief order.md
+                                       have it done; the answer is printed
+  cai quota                            what is left of every plan
+  cai result report                    how good the work of each offer was";
+
+const JOB_USAGE: &str = "\
+cai job --kind KIND --zone ZONE --brief FILE [OPTIONS]
+       cai job --request FILE --out DIR [OPTIONS]
+       cai job <COMMAND>";
+
+const JOB_HELP: &str = "\
+Order a piece of work. The first offer that can do it gets it, free ones first; if it fails, the
+next one is tried.
+
+In flags, for a single piece. The answer is printed, or kept in a new folder with --out:
+  cai job --kind text-generation --zone public --brief order.md
+  cai job --kind text-to-image --zone public --brief hat.md --want image/png --aspect 3:4 --out hat
+
+As a file, for a program that keeps ids and hashes of its own (`cai job schema` prints its form):
+  cai job --request request.json --out result
+
+The folder holds result.json (who did it, or why nobody did) and answer.txt or files/.
+Exit status: 0 done, 1 not done (the reason is said on standard error), 2 the order was refused.";
+
+/// Where cloud AI enters: who can do which work, orders for it, what is left of every plan, and
+/// how good the results were
 #[derive(Parser)]
-#[command(name = "cai", version)]
+#[command(name = "cai", version, after_help = EXAMPLES)]
 struct Cli {
-    /// Directory of vendor declarations (`v/`).
-    #[arg(long, global = true, default_value = "v")]
-    vendors: PathBuf,
-    /// Directory of account declarations (`a/`).
-    #[arg(long, global = true, default_value = "a")]
-    accounts: PathBuf,
-    /// Directory of profile declarations (`p/`).
-    #[arg(long, global = true, default_value = "p")]
-    profiles: PathBuf,
-    /// Directory of prompt sheets (default: `prompt` below `--profiles`).
-    #[arg(long, global = true, value_name = "DIR")]
-    prompt_sheets: Option<PathBuf>,
-    /// Directory of benchmark cases (`cases/`).
-    #[arg(long, global = true, default_value = "cases")]
-    cases: PathBuf,
-    /// Path to a free-allowance catalog (default: the catalog embedded in `caif`).
-    #[arg(long, global = true)]
-    farm: Option<PathBuf>,
-    /// Directory of harness reference cards. Without it, the cards embedded in `caih` are used.
-    #[arg(long, global = true)]
-    harnesses_dir: Option<PathBuf>,
-    /// State directory for slot reservations and observation cache (default: $XDG_STATE_HOME/cai).
-    #[arg(long, global = true)]
-    state_dir: Option<PathBuf>,
-    /// Local launcher configuration (NAME -> directory); searched before PATH.
-    #[arg(long = "launcher-config", global = true)]
-    launcher_config: Option<PathBuf>,
+    #[command(flatten)]
+    places: Places,
     #[command(subcommand)]
     command: Cmd,
+}
+
+/// Where the declarations and the state lie. An installed `cai` brings them along.
+#[derive(Args)]
+#[command(next_help_heading = "Where things lie")]
+struct Places {
+    /// Vendor declarations
+    #[arg(
+        long,
+        global = true,
+        hide_short_help = true,
+        value_name = "DIR",
+        default_value = "v"
+    )]
+    vendors: PathBuf,
+    /// Account declarations
+    #[arg(
+        long,
+        global = true,
+        hide_short_help = true,
+        value_name = "DIR",
+        default_value = "a"
+    )]
+    accounts: PathBuf,
+    /// Kinds of work and who is tried for them
+    #[arg(
+        long,
+        global = true,
+        hide_short_help = true,
+        value_name = "DIR",
+        default_value = "p"
+    )]
+    profiles: PathBuf,
+    /// Prompt sheets [default: `prompt` below --profiles]
+    #[arg(long, global = true, hide_short_help = true, value_name = "DIR")]
+    prompt_sheets: Option<PathBuf>,
+    /// Test cases with known answers
+    #[arg(
+        long,
+        global = true,
+        hide_short_help = true,
+        value_name = "DIR",
+        default_value = "cases"
+    )]
+    cases: PathBuf,
+    /// Catalogue of free allowances [default: the one built in]
+    #[arg(long, global = true, hide_short_help = true, value_name = "FILE")]
+    farm: Option<PathBuf>,
+    /// Harness cards [default: those built in]
+    #[arg(long, global = true, hide_short_help = true, value_name = "DIR")]
+    harnesses_dir: Option<PathBuf>,
+    /// Journals, slots and readings of quotas [default: $XDG_STATE_HOME/cai]
+    #[arg(long, global = true, hide_short_help = true, value_name = "DIR")]
+    state_dir: Option<PathBuf>,
+    /// Launcher names and their folders, searched before PATH
+    #[arg(long, global = true, hide_short_help = true, value_name = "FILE")]
+    launcher_config: Option<PathBuf>,
 }
 
 /// Who may see what is sent.
@@ -65,8 +129,7 @@ enum CliZone {
 /// How the harness of an order is held.
 #[derive(Args)]
 struct CageArgs {
-    /// Program every harness is started through: `PROGRAM <working directory> <harness>
-    /// <arguments>`; the gate goes through it too
+    /// Program every harness and the gate are started through: `PROGRAM <folder> <command...>`
     #[arg(long, value_name = "PROGRAM", env = "CAI_CAGE")]
     cage: Option<PathBuf>,
     /// Start harnesses without a cage, with every right of this account
@@ -113,6 +176,7 @@ enum PromptCmd {
         /// Only for this kind of work; without a model: only what can be ordered now
         #[arg(long)]
         kind: Option<String>,
+        /// JSON, for programs
         #[arg(long)]
         json: bool,
     },
@@ -120,185 +184,327 @@ enum PromptCmd {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Print derived executable offers (never stored on disk), and whether each can be started
-    /// on this machine.
+    /// The kinds of work that can be ordered
+    Kinds {
+        /// Only kinds of this shape: generate, understand, embed, predict or act
+        #[arg(long)]
+        shape: Option<String>,
+        /// JSON, for programs
+        #[arg(long)]
+        json: bool,
+    },
+    /// Who can do the work, in the order they are tried, and what keeps an offer from starting here
+    #[command(args_conflicts_with_subcommands = true)]
     Offers {
+        #[command(subcommand)]
+        what: Option<OffersCmd>,
+        /// Only for this kind of work
         #[arg(long)]
         kind: Option<String>,
+        /// Only on this tier of the kind
         #[arg(long)]
         tier: Option<String>,
         /// The cage orders are started through: an offer it has no settings for cannot start
         #[arg(long, value_name = "PROGRAM", env = "CAI_CAGE")]
         cage: Option<PathBuf>,
+        /// JSON, for programs
         #[arg(long)]
         json: bool,
     },
-    /// Read remaining quota across all declared account pools.
-    Observe {
-        /// Reuse cached readings younger than this many seconds (0 forces live read).
-        #[arg(long, default_value_t = 0)]
-        max_age: u64,
-        /// Per-command timeout override in seconds.
-        #[arg(long)]
-        timeout: Option<u64>,
-        /// Emit the stable v1 JSON schema (defined by `caio`).
-        #[arg(long)]
-        json: bool,
-    },
-    /// Manage atomic slot reservations over declared quota pools.
-    Slot {
+    /// Order a piece of work
+    #[command(long_about = JOB_HELP, override_usage = JOB_USAGE)]
+    Job(Box<JobCmd>),
+    /// What is left of every plan and free allowance
+    #[command(args_conflicts_with_subcommands = true)]
+    Quota {
         #[command(subcommand)]
-        action: SlotCmd,
-    },
-    /// Evaluate the root order contract (dry-run shows matching offers and planned slot).
-    Order(OrderArgs),
-    /// Take one job-request file, run it (through --cage), write one result file.
-    Job {
-        #[arg(long)]
-        request: PathBuf,
-        #[arg(long)]
-        out: PathBuf,
-        /// Program every harness is started through: `PROGRAM <working directory> <harness> <arguments>`.
-        #[arg(long, env = "CAI_CAGE")]
-        cage: PathBuf,
-        /// Journal of all attempts [default: runs.jsonl in the state directory]
-        #[arg(long, alias = "journal")]
-        runs: Option<PathBuf>,
-        /// Optional JSON file describing `wanted`, `max_calls`, and `max_rounds` for paid approvals.
-        #[arg(long)]
-        wanted: Option<PathBuf>,
-    },
-    /// Give an order to the first offer that serves it, judge the result with a gate, and go on
-    /// to the next offer until one passes. Nothing is started that costs extra.
-    Run(Box<RunArgs>),
-    /// Per kind, tier and offer: attempts, first-pass rate, median seconds, cost per passed
-    /// gate and per LANDED order, review rounds per order.
-    Report {
-        /// Journal of all attempts [default: runs.jsonl in the state directory].
-        #[arg(long, alias = "journal")]
-        runs: Option<PathBuf>,
-        /// Eval results journal [default: results.jsonl in the state directory].
-        #[arg(long)]
-        results: Option<PathBuf>,
-        /// Events journal [default: events.jsonl in the state directory].
-        #[arg(long)]
-        events: Option<PathBuf>,
-    },
-    /// Append a reviewer verdict (LAND|FIX) for an order; `cai report` joins it.
-    Verdict {
-        /// Order id (from `cai run` output / journal).
-        order_id: String,
-        /// LAND or FIX.
-        verdict: String,
-        /// Reviewer identity recorded on the event (`<login>@<forge host>` in lower case).
-        #[arg(long)]
-        by: String,
-        /// Piece of the order that was reviewed (required by `caie` when an order id is set).
-        #[arg(long)]
-        slice_id: Option<String>,
-        /// Request of the attempt reviewed (required by `caie` when an order id is set).
-        #[arg(long)]
-        request_id: Option<String>,
-        /// Full id of the commit the reviewed change starts from; --base, --tip, --maker and
-        /// --session-id come together and with --request-id.
-        #[arg(long)]
-        base: Option<String>,
-        /// Full id of the reviewed commit.
-        #[arg(long)]
-        tip: Option<String>,
-        /// Maker of the model that reviewed.
-        #[arg(long)]
-        maker: Option<String>,
-        /// Session that reviewed.
-        #[arg(long)]
-        session_id: Option<String>,
-        /// Events journal [default: events.jsonl in the state directory].
-        #[arg(long)]
-        events: Option<PathBuf>,
-    },
-    /// Record the factory's final outcome of an attempt from its JSON report.
-    Outcome {
-        /// The report file; standard input when absent or "-".
-        #[arg(long, value_name = "FILE")]
-        from: Option<PathBuf>,
-        /// Events journal [default: events.jsonl in the state directory].
-        #[arg(long)]
-        events: Option<PathBuf>,
-    },
-    /// List known-answer benchmark cases (`cases/`).
-    Cases,
-    /// Run benchmark cases against an account and model; append to `results.jsonl` in the state directory.
-    Eval {
-        #[arg(long)]
-        account: String,
-        #[arg(long)]
-        model: String,
-        #[arg(long)]
-        access: Option<String>,
-        #[arg(long)]
-        case: Option<String>,
-        #[arg(long, default_value_t = 1.0)]
-        units: f64,
-        #[arg(long, default_value = "cai-eval")]
-        holder: String,
-        #[arg(long)]
-        timeout: Option<u64>,
-        #[arg(long)]
-        quota_timeout: Option<u64>,
-        /// Use a quota reading up to this many seconds old
-        #[arg(long, default_value_t = 60)]
+        what: Option<QuotaCmd>,
+        /// Use a reading up to this many seconds old [default: read anew]
+        #[arg(
+            long,
+            value_name = "SECS",
+            default_value_t = 0,
+            hide_default_value = true
+        )]
         max_age: u64,
-        #[command(flatten)]
-        cage: CageArgs,
-        /// Eval results journal [default: results.jsonl in the state directory].
-        #[arg(long)]
-        results: Option<PathBuf>,
-    },
-    /// Import and merge models.dev and litellm catalogues as JSON lines.
-    Import {
-        /// Path to models.dev JSON catalogue.
-        models_dev: PathBuf,
-        /// Path to litellm JSON catalogue.
-        litellm: PathBuf,
-        /// Timestamp recorded verbatim on every output row.
-        fetched_at: String,
-    },
-    /// List free AI model allowances from the `caif` catalog.
-    Farm {
-        /// Filter to entries supporting this kind tag.
-        #[arg(long)]
-        kind: Option<String>,
+        /// Longest time one reading may take, in seconds
+        #[arg(long, value_name = "SECS")]
+        timeout: Option<u64>,
+        /// The form other programs read (its schema is that of `caio`)
         #[arg(long)]
         json: bool,
     },
-    /// List harness reference cards (embedded in `caih` unless `--harnesses-dir` is given) with binary, model flag, and quota reading.
-    /// With `--check`, report every card whose launcher cannot be found (local launcher
-    /// config, then PATH) and exit non-zero when any is missing.
-    Harnesses {
-        #[arg(long)]
-        json: bool,
-        #[arg(long)]
-        check: bool,
+    /// How good the work was: record it, and see it per offer and model
+    Result {
+        #[command(subcommand)]
+        what: ResultCmd,
     },
-    /// List adopted model-work kinds from `p/kinds.toml`.
-    Kinds {
-        /// Filter to kinds of this shape (generate|understand|embed|predict|act).
-        #[arg(long)]
-        shape: Option<String>,
-        #[arg(long)]
-        json: bool,
+    /// Try a model on cases whose answer is known
+    Test {
+        #[command(subcommand)]
+        what: TestCmd,
     },
     /// How a model wants to be asked
     Prompt {
         #[command(subcommand)]
         cmd: PromptCmd,
     },
+    /// Upkeep of cai itself
+    Admin {
+        #[command(subcommand)]
+        what: AdminCmd,
+    },
 }
 
 #[derive(Subcommand)]
-enum SlotCmd {
-    /// Atomically reserve units on a declared pool (refused if unknown capacity or crossing
-    /// protected_reserve declared in `a/`). Held until released or the holder process exits.
+enum OffersCmd {
+    /// Free allowances on the market, whether we hold an account or not
+    Free {
+        /// Only those for this kind of work
+        #[arg(long)]
+        kind: Option<String>,
+        /// JSON, for programs
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Args)]
+#[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]
+struct JobCmd {
+    #[command(subcommand)]
+    action: Option<JobAction>,
+    /// New folder for the result
+    #[arg(long, value_name = "DIR")]
+    out: Option<PathBuf>,
+    /// Program every harness is started through: `PROGRAM <folder> <harness> <arguments>`
+    #[arg(long, value_name = "PROGRAM", env = "CAI_CAGE", required = true)]
+    cage: Option<PathBuf>,
+    /// Journal of all attempts [default: runs.jsonl in the state directory]
+    #[arg(long, alias = "journal", value_name = "FILE")]
+    runs: Option<PathBuf>,
+    #[command(flatten)]
+    ask: AskArgs,
+    #[command(flatten)]
+    file: FileArgs,
+}
+
+#[derive(Args)]
+#[command(next_help_heading = "The order as a file")]
+struct FileArgs {
+    /// A job request of the work contract
+    #[arg(long, value_name = "FILE", requires = "out")]
+    request: Option<PathBuf>,
+    /// For paid work: a JSON file with `wanted`, `max_calls` and `max_rounds`, shown to the person
+    /// who is asked
+    #[arg(long, value_name = "FILE", requires = "request")]
+    wanted: Option<PathBuf>,
+}
+
+#[derive(Args)]
+#[group(multiple = true, conflicts_with = "request")]
+#[command(next_help_heading = "The order in flags")]
+struct AskArgs {
+    /// Kind of work, one of `cai kinds`
+    #[arg(long, required_unless_present = "request")]
+    kind: Option<String>,
+    /// Who may see the brief and the files that go with it
+    #[arg(long, value_enum, required_unless_present = "request")]
+    zone: Option<CliZone>,
+    /// File that says what is to be done; "-" is standard input
+    #[arg(long, value_name = "FILE", required_unless_present = "request")]
+    brief: Option<PathBuf>,
+    /// A file the model gets with it, and what for: --input 'photo.png=the face to keep'.
+    /// Repeatable
+    #[arg(long = "input", value_name = "FILE[=ROLE]")]
+    inputs: Vec<String>,
+    /// How good it has to be, one of the tiers in `cai offers` [default: that of the kind]
+    #[arg(long)]
+    tier: Option<String>,
+    /// This model or nothing
+    #[arg(long)]
+    model: Option<String>,
+    /// No model of this maker. Repeatable
+    #[arg(long = "exclude-maker", value_name = "MAKER")]
+    exclude_makers: Vec<String>,
+    /// Start value, for a model that takes one
+    #[arg(long, value_name = "NUMBER")]
+    seed: Option<u64>,
+    /// Files are to come back instead of text: their media type, such as image/png. Of several,
+    /// separated by commas, any will do
+    #[arg(long, value_name = "TYPE", value_delimiter = ',', requires = "out")]
+    want: Vec<String>,
+    /// How many files [default: 1]
+    #[arg(long, value_name = "NUMBER")]
+    count: Option<u64>,
+    /// Shape of a picture, width:height, such as 16:9
+    #[arg(long, value_name = "W:H")]
+    aspect: Option<String>,
+    /// Fewest pixels a picture has to be wide
+    #[arg(long, value_name = "PIXELS")]
+    min_width: Option<u64>,
+}
+
+#[derive(Subcommand)]
+enum JobAction {
+    /// Who would get an order now, and what is left there. Starts nothing
+    Plan(Box<PlanArgs>),
+    /// Work in a folder until a command of yours passes: offer after offer, none that costs extra
+    Climb(Box<ClimbArgs>),
+    /// The form of a request file, or of another message, as JSON Schema
+    Schema {
+        #[arg(
+            value_parser = PossibleValuesParser::new(
+                caic::work_contract::SCHEMAS.map(|(name, _)| name)
+            ),
+            default_value = "job-request"
+        )]
+        message: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum ResultCmd {
+    /// Record how a piece of work turned out
+    ///
+    /// PATH holds JSON objects: what a quality gate says about a piece, events of the media family,
+    /// or reports of how an attempt ended, also mixed. Each names the `request_id` of its order, so
+    /// it can be joined to the model that did the work. What is recorded already writes nothing.
+    Add(Box<AddArgs>),
+    /// How each offer did, and what the quality gates say about each model
+    Report {
+        /// JSON, for programs
+        #[arg(long)]
+        json: bool,
+        /// Journal of all attempts [default: runs.jsonl in the state directory]
+        #[arg(long, alias = "journal", value_name = "FILE")]
+        runs: Option<PathBuf>,
+        /// Journal of `cai test run` [default: results.jsonl in the state directory]
+        #[arg(long, value_name = "FILE")]
+        results: Option<PathBuf>,
+        /// Journal of `cai result add` [default: events.jsonl in the state directory]
+        #[arg(long, value_name = "FILE")]
+        events: Option<PathBuf>,
+    },
+}
+
+#[derive(Args)]
+struct AddArgs {
+    /// Files, or folders of .json files; "-" is standard input
+    #[arg(value_name = "PATH", conflicts_with = "Review")]
+    paths: Vec<PathBuf>,
+    /// The journal [default: events.jsonl in the state directory]
+    #[arg(long, value_name = "FILE")]
+    events: Option<PathBuf>,
+    #[command(flatten)]
+    review: Review,
+}
+
+/// What a person or a program says who looked at a change.
+#[derive(Args)]
+#[command(next_help_heading = "A review of an order, instead of files")]
+struct Review {
+    /// What the reviewer says: LAND or FIX
+    #[arg(long, value_name = "LAND|FIX", requires_all = ["order_id", "by"])]
+    verdict: Option<String>,
+    /// Order that was reviewed
+    #[arg(long, requires = "verdict")]
+    order_id: Option<String>,
+    /// Who reviewed it, as <login>@<forge host> in lower case
+    #[arg(long, requires = "verdict")]
+    by: Option<String>,
+    /// Piece of the order that was reviewed
+    #[arg(long, requires = "verdict")]
+    slice_id: Option<String>,
+    /// Attempt that was reviewed
+    #[arg(long, requires = "verdict")]
+    request_id: Option<String>,
+    /// Full id of the commit the change starts from; --base, --tip, --maker and --session-id come
+    /// together
+    #[arg(long, requires = "verdict")]
+    base: Option<String>,
+    /// Full id of the reviewed commit
+    #[arg(long, requires = "verdict")]
+    tip: Option<String>,
+    /// Maker of the model that reviewed
+    #[arg(long, requires = "verdict")]
+    maker: Option<String>,
+    /// Session that reviewed
+    #[arg(long, requires = "verdict")]
+    session_id: Option<String>,
+}
+
+#[derive(Subcommand)]
+enum TestCmd {
+    /// The cases there are
+    List,
+    /// Give cases to one model and write down how it did (results.jsonl in the state directory)
+    Run(Box<TestArgs>),
+}
+
+#[derive(Args)]
+struct TestArgs {
+    /// Account the model is offered by, as in `cai offers`
+    #[arg(long)]
+    account: String,
+    #[arg(long)]
+    model: String,
+    /// Way to the model, where the account has several
+    #[arg(long)]
+    access: Option<String>,
+    /// Only this case
+    #[arg(long)]
+    case: Option<String>,
+    #[command(flatten)]
+    cage: CageArgs,
+    /// How much of a plan one case takes, in the unit of the plan
+    #[arg(long, value_name = "NUMBER", default_value_t = 1.0)]
+    units: f64,
+    /// Name its part of the plan is held under
+    #[arg(long, default_value = "cai-test")]
+    holder: String,
+    /// Longest time of one case, in seconds [default: that of the case]
+    #[arg(long, value_name = "SECS")]
+    timeout: Option<u64>,
+    /// Longest time of one reading of a quota, in seconds
+    #[arg(long, value_name = "SECS")]
+    quota_timeout: Option<u64>,
+    /// Use a quota reading up to this many seconds old
+    #[arg(long, value_name = "SECS", default_value_t = 60)]
+    max_age: u64,
+    /// The journal [default: results.jsonl in the state directory]
+    #[arg(long, value_name = "FILE")]
+    results: Option<PathBuf>,
+}
+
+#[derive(Subcommand)]
+enum AdminCmd {
+    /// The harness cards: program, model flag and where the quota is read
+    Harnesses {
+        /// JSON, for programs
+        #[arg(long)]
+        json: bool,
+        /// Name every card whose launcher is not installed here, and end with 1 if there is one
+        #[arg(long)]
+        check: bool,
+    },
+    /// Merge the catalogues of models.dev and litellm into JSON lines
+    Import {
+        /// JSON catalogue of models.dev
+        models_dev: PathBuf,
+        /// JSON catalogue of litellm
+        litellm: PathBuf,
+        /// When they were fetched, written on every line as it stands
+        fetched_at: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum QuotaCmd {
+    /// Keep a part of a plan for work outside cai, until it is released or its holder ends
+    ///
+    /// Refused when nobody knows what is left, or when it would touch the reserve the account
+    /// declares.
     Take {
         #[arg(long)]
         pool: String,
@@ -306,14 +512,14 @@ enum SlotCmd {
         units: f64,
         #[arg(long)]
         holder: String,
-        /// OS PID owning this reservation (defaults to the parent process).
+        /// Process the part belongs to [default: the one that called cai]
         #[arg(long)]
         pid: Option<u32>,
+        /// JSON, for programs
         #[arg(long)]
         json: bool,
     },
-    /// Release a slot reservation by its own id (settling the pool unknown first), or reap dead
-    /// reservations by (pool, holder) when their holder process is gone.
+    /// Give a part back: by its id, or all that ended processes of a holder left behind
     Release {
         #[arg(long)]
         id: Option<String>,
@@ -321,127 +527,144 @@ enum SlotCmd {
         pool: Option<String>,
         #[arg(long)]
         holder: Option<String>,
+        /// JSON, for programs
         #[arg(long)]
         json: bool,
     },
-    /// List live slot reservations (reaping dead holders first).
+    /// The parts taken now
     List {
         #[arg(long)]
         pool: Option<String>,
+        /// JSON, for programs
         #[arg(long)]
         json: bool,
     },
 }
 
+/// What an order asks of an offer.
 #[derive(Args)]
-struct RunArgs {
+struct Wish {
+    /// Kind of work, one of `cai kinds`
     #[arg(long)]
     kind: String,
+    /// How good it has to be, one of the tiers in `cai offers` [default: that of the kind]
     #[arg(long)]
     tier: Option<String>,
-    /// This model or nothing
-    #[arg(long)]
-    model: Option<String>,
-    #[arg(long = "type", value_enum, default_value_t = CliOrderType::NowAnyTier)]
-    order_type: CliOrderType,
-    #[arg(long)]
-    deadline: Option<String>,
     /// Who may see the brief and the folder
     #[arg(long, value_enum)]
     zone: CliZone,
-    /// nothing-extra (free offers and what a plan includes) or free-only
-    #[arg(long, default_value = "nothing-extra")]
+    /// When the tier is busy: go on to any other, wait for it, or wait until the deadline and then
+    /// go up
+    #[arg(long = "type", value_name = "TYPE", value_enum, default_value_t = CliOrderType::NowAnyTier)]
+    order_type: CliOrderType,
+    /// How long an order may wait, as in 2030-01-31T18:00:00Z
+    #[arg(long, value_name = "TIME")]
+    deadline: Option<String>,
+    /// nothing-extra (free offers and what a plan includes) or free-only; to look at prices also
+    /// included-only, max:N and any
+    #[arg(long, value_name = "LIMIT", default_value = "nothing-extra")]
     price_limit: String,
-    /// File holding the brief text (delivered on stdin or via path, never in argv). For a harness
-    /// in a cage that takes a path, a copy lies in the folder while it runs.
+    /// Only models that can use tools
     #[arg(long)]
+    tools: bool,
+    /// Fewest tokens a model has to be able to read at once
+    #[arg(long, value_name = "TOKENS")]
+    min_context: Option<u64>,
+    /// No model of this maker. Repeatable
+    #[arg(long = "exclude-maker", value_name = "MAKER")]
+    exclude_makers: Vec<String>,
+    /// A review of what a model of this maker did: only models of others
+    #[arg(long, value_name = "MAKER")]
+    not_maker: Option<String>,
+    /// How much of a plan it takes, in the unit of the plan
+    #[arg(long, value_name = "NUMBER", default_value_t = 1.0)]
+    units: f64,
+    /// Name its part of the plan is held under
+    #[arg(long, default_value = "cai")]
+    holder: String,
+    /// Use a quota reading up to this many seconds old
+    #[arg(long, value_name = "SECS", default_value_t = 60)]
+    max_age: u64,
+}
+
+impl Wish {
+    fn order(self) -> Result<Order> {
+        Ok(Order {
+            kind: self.kind,
+            tier: self.tier,
+            order_type: self.order_type.into(),
+            deadline: self.deadline,
+            zone: self.zone.into(),
+            price_limit: PriceLimit::parse(&self.price_limit)?,
+            tools: self.tools,
+            min_context_tokens: self.min_context,
+            exclude_makers: self.exclude_makers,
+            not_maker: self.not_maker,
+            runnable_only: true,
+            units: self.units,
+            holder: self.holder,
+        })
+    }
+}
+
+#[derive(Args)]
+struct PlanArgs {
+    #[command(flatten)]
+    wish: Wish,
+    /// Also offers that nothing starts
+    #[arg(long)]
+    include_unrunnable: bool,
+    /// Longest time one reading of a quota may take, in seconds
+    #[arg(long, value_name = "SECS")]
+    timeout: Option<u64>,
+    /// JSON, for programs
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args)]
+struct ClimbArgs {
+    /// File that says what is to be done. The harness gets it on its input or by name, never among
+    /// its arguments; in a cage a copy lies in the folder while it runs
+    #[arg(long, value_name = "FILE")]
     brief: PathBuf,
-    /// Shell gate command, run in the folder; exit 0 is a pass.
-    #[arg(long)]
+    /// Shell command, run in the folder after each attempt: status 0 says that the work is good
+    #[arg(long, value_name = "COMMAND")]
     gate: String,
     /// The folder the harness works in
     #[arg(long, default_value = ".")]
     dir: PathBuf,
+    /// This model or nothing
+    #[arg(long)]
+    model: Option<String>,
+    #[command(flatten)]
+    wish: Wish,
     #[command(flatten)]
     cage: CageArgs,
-    #[arg(long)]
-    tools: bool,
-    #[arg(long)]
-    min_context: Option<u64>,
-    #[arg(long = "exclude-maker")]
-    exclude_makers: Vec<String>,
-    /// Reviewer order: only offers whose maker differs from this maker.
-    #[arg(long = "not-maker")]
-    not_maker: Option<String>,
-    /// Poll budget in seconds for wait orders (0 = until the deadline, if any).
-    #[arg(long = "wait-timeout", default_value_t = 0)]
+    /// How long an order that waits asks again, in seconds; 0 is until its deadline
+    #[arg(long, value_name = "SECS", default_value_t = 0)]
     wait_timeout: u64,
-    /// Explicit order id (generated when omitted).
-    #[arg(long = "order-id")]
-    order_id: Option<String>,
-    /// Piece of the order that lands [default: the order id].
-    #[arg(long = "slice-id")]
-    slice_id: Option<String>,
-    /// Request id of this attempt [default: a new r-<seconds>-<pid> per run].
-    #[arg(long = "request-id")]
-    request_id: Option<String>,
-    #[arg(long, default_value_t = 1.0)]
-    units: f64,
-    #[arg(long, default_value = "cai-run")]
-    holder: String,
-    #[arg(long)]
+    /// Longest time of one attempt, in seconds [default: that of the harness]
+    #[arg(long, value_name = "SECS")]
     timeout: Option<u64>,
-    #[arg(long, default_value_t = 600)]
+    /// Longest time of the gate, in seconds
+    #[arg(long, value_name = "SECS", default_value_t = 600)]
     gate_timeout: u64,
-    #[arg(long)]
+    /// Longest time of one reading of a quota, in seconds
+    #[arg(long, value_name = "SECS")]
     quota_timeout: Option<u64>,
-    /// Use a quota reading up to this many seconds old
-    #[arg(long, default_value_t = 60)]
-    max_age: u64,
-    /// Journal of all attempts [default: runs.jsonl in the state directory].
-    #[arg(long, alias = "journal")]
+    /// Id of the order [default: a new one]
+    #[arg(long)]
+    order_id: Option<String>,
+    /// Id of the piece of the order that is made here [default: that of the order]
+    #[arg(long)]
+    slice_id: Option<String>,
+    /// Id of this try at the piece [default: a new one]
+    #[arg(long)]
+    request_id: Option<String>,
+    /// Journal of all attempts [default: runs.jsonl in the state directory]
+    #[arg(long, alias = "journal", value_name = "FILE")]
     runs: Option<PathBuf>,
-}
-
-#[derive(Args)]
-struct OrderArgs {
-    #[arg(long)]
-    kind: String,
-    #[arg(long)]
-    tier: Option<String>,
-    #[arg(long = "type", value_enum, default_value_t = CliOrderType::NowAnyTier)]
-    order_type: CliOrderType,
-    #[arg(long)]
-    deadline: Option<String>,
-    /// Who may see what the order would send
-    #[arg(long, value_enum)]
-    zone: CliZone,
-    /// free-only, nothing-extra, included-only, max:N or any
-    #[arg(long, default_value = "nothing-extra")]
-    price_limit: String,
-    #[arg(long)]
-    tools: bool,
-    #[arg(long)]
-    min_context: Option<u64>,
-    #[arg(long = "exclude-maker")]
-    exclude_makers: Vec<String>,
-    #[arg(long = "not-maker")]
-    not_maker: Option<String>,
-    #[arg(long)]
-    include_unrunnable: bool,
-    #[arg(long, default_value_t = 1.0)]
-    units: f64,
-    #[arg(long, default_value = "dry-run")]
-    holder: String,
-    #[arg(long, default_value_t = 60)]
-    max_age: u64,
-    #[arg(long)]
-    timeout: Option<u64>,
-    /// Show eligible offers and the slot that would be taken without taking it.
-    #[arg(long)]
-    dry_run: bool,
-    #[arg(long)]
-    json: bool,
 }
 
 fn yes_no(b: bool) -> &'static str {
@@ -457,22 +680,63 @@ fn fmt_num(v: f64) -> String {
     }
 }
 
-/// The harness cards: those of `--harnesses-dir`, or else the ones built in.
-fn cards(dir: Option<&Path>) -> Result<Vec<cai::h::HarnessCard>> {
-    match dir {
-        Some(dir) => cai::h::load_cards(dir),
-        None => cai::h::embedded_cards(),
-    }
+fn or_dash(text: Option<String>) -> String {
+    text.unwrap_or_else(|| "-".into())
 }
 
-/// The folders launchers are looked for in before PATH.
-fn launcher_dirs(config: Option<&Path>) -> Result<BTreeMap<String, PathBuf>> {
-    let own = config
-        .map(Path::to_path_buf)
-        .or_else(cai::h::default_launcher_config);
-    match own {
-        Some(path) => cai::h::load_launcher_dirs(&path),
-        None => Ok(BTreeMap::new()),
+fn print_json(value: &impl serde::Serialize) -> Result<ExitCode> {
+    println!("{}", serde_json::to_string_pretty(value)?);
+    Ok(ExitCode::SUCCESS)
+}
+
+fn print_table(header: &[&str], rows: &[Vec<String>]) -> Result<ExitCode> {
+    print!("{}", table::render(header, rows));
+    Ok(ExitCode::SUCCESS)
+}
+
+impl Places {
+    fn catalog(&self) -> Result<Catalog> {
+        Catalog::load(&self.vendors, &self.accounts, &self.profiles)
+    }
+
+    /// The harness cards: those of `--harnesses-dir`, or else the ones built in.
+    fn cards(&self) -> Result<Vec<cai::h::HarnessCard>> {
+        match &self.harnesses_dir {
+            Some(dir) => cai::h::load_cards(dir),
+            None => cai::h::embedded_cards(),
+        }
+    }
+
+    /// The folders launchers are looked for in before PATH.
+    fn launcher_dirs(&self) -> Result<BTreeMap<String, PathBuf>> {
+        let own = self.launcher_config.clone();
+        match own.or_else(cai::h::default_launcher_config) {
+            Some(path) => cai::h::load_launcher_dirs(&path),
+            None => Ok(BTreeMap::new()),
+        }
+    }
+
+    fn prompt_sheets(&self) -> PathBuf {
+        let own = self.prompt_sheets.clone();
+        own.unwrap_or_else(|| self.profiles.join("prompt"))
+    }
+
+    fn state_dir(&self) -> PathBuf {
+        s::default_state_dir(self.state_dir.as_deref())
+    }
+
+    fn ledger(&self) -> Ledger {
+        Ledger::new(self.state_dir())
+    }
+
+    /// A journal: the file that was named, or the one of that name in the state directory.
+    fn journal(&self, named: Option<PathBuf>, usual: &str) -> PathBuf {
+        named.unwrap_or_else(|| self.state_dir().join(usual))
+    }
+
+    /// The folder the vendor declarations lie in, where readers of quotas look for their tools.
+    fn repo_root(&self) -> Option<&Path> {
+        self.vendors.parent().filter(|p| !p.as_os_str().is_empty())
     }
 }
 
@@ -486,816 +750,780 @@ struct ShownOffer {
     why_not: Option<String>,
 }
 
-fn run_cli(cli: Cli) -> Result<ExitCode> {
-    let state_dir = s::default_state_dir(cli.state_dir.as_deref());
-    let repo_root = cli.vendors.parent().filter(|p| !p.as_os_str().is_empty());
+fn show_kinds(places: &Places, shape: Option<&str>, json: bool) -> Result<ExitCode> {
+    let vocab = m::load_kinds_vocab(&places.profiles.join("kinds.toml"))?;
+    let kinds = m::filter_kinds_by_shape(&vocab, shape)?;
+    if json {
+        return print_json(&kinds);
+    }
+    let listed = |of: &[String]| match of {
+        [] => "-".to_owned(),
+        some => some.join(","),
+    };
+    let rows: Vec<Vec<String>> = kinds
+        .iter()
+        .map(|k| {
+            vec![
+                k.id.clone(),
+                k.shape.clone(),
+                k.origin.clone(),
+                listed(&k.modalities_in),
+                k.modalities_out.join(","),
+                k.label.clone(),
+            ]
+        })
+        .collect();
+    print_table(&["id", "shape", "origin", "in", "out", "label"], &rows)
+}
 
+fn show_offers(
+    places: &Places,
+    kind: Option<&str>,
+    tier: Option<&str>,
+    cage: Option<&Path>,
+    json: bool,
+) -> Result<ExitCode> {
+    let catalog = places.catalog()?;
+    let harnesses = places.cards()?;
+    let dirs = places.launcher_dirs()?;
+    let starter = Starter::new(&harnesses, &dirs, cage);
+    let offers: Vec<ShownOffer> = catalog
+        .offers_for_profile(kind, tier)?
+        .into_iter()
+        .map(|mut offer| {
+            let why_not = if offer.runnable {
+                starter.here(&offer, &[]).err()
+            } else {
+                Some("its account does not enable it, or nothing starts it".into())
+            };
+            offer.runnable = why_not.is_none();
+            ShownOffer { offer, why_not }
+        })
+        .collect();
+    if json {
+        return print_json(&offers);
+    }
+    let rows: Vec<Vec<String>> = offers
+        .into_iter()
+        .map(|ShownOffer { offer: of, why_not }| {
+            let zones: Vec<&str> = of.zones.iter().map(|z| z.as_str()).collect();
+            vec![
+                or_dash(of.kind),
+                or_dash(of.tier),
+                of.account,
+                of.vendor,
+                of.model,
+                of.access_path.to_string(),
+                of.maker,
+                of.price_label,
+                zones.join(","),
+                if of.quota_pools.is_empty() {
+                    "-".into()
+                } else {
+                    of.quota_pools.join(",")
+                },
+                yes_no(of.runnable).into(),
+                of.status.unwrap_or_else(|| "unmeasured".into()),
+                why_not.unwrap_or_default(),
+            ]
+        })
+        .collect();
+    print_table(
+        &[
+            "kind", "tier", "account", "vendor", "model", "path", "maker", "price", "zones",
+            "pools", "runnable", "status", "why not",
+        ],
+        &rows,
+    )
+}
+
+fn show_free(places: &Places, kind: Option<&str>, json: bool) -> Result<ExitCode> {
+    let entries = match &places.farm {
+        Some(path) => caif::load(path)?,
+        None => caif::load_embedded()?,
+    };
+    let free = caif::filter_by_kind(&entries, kind);
+    if json {
+        return print_json(&free);
+    }
+    let rows: Vec<Vec<String>> = free
+        .iter()
+        .map(|a| {
+            vec![
+                a.vendor.clone(),
+                a.kinds.join(","),
+                a.renewal.clone(),
+                a.claim.clone(),
+                a.trains_on_prompts.clone(),
+                a.what.clone(),
+                a.limits.clone(),
+            ]
+        })
+        .collect();
+    print_table(
+        &[
+            "vendor", "kinds", "renewal", "claim", "trains", "what", "limits",
+        ],
+        &rows,
+    )
+}
+
+fn job(places: &Places, job: JobCmd) -> Result<ExitCode> {
+    match job.action {
+        Some(JobAction::Plan(args)) => return plan(places, *args),
+        Some(JobAction::Climb(args)) => return climb(places, *args),
+        Some(JobAction::Schema { message }) => {
+            let known = caic::work_contract::SCHEMAS.iter();
+            let schema = known.filter(|(name, _)| *name == message).map(|(_, s)| s);
+            schema.for_each(|text| print!("{text}"));
+            return Ok(ExitCode::SUCCESS);
+        }
+        None => {}
+    }
+    let order = match (job.file.request, job.ask) {
+        (Some(file), _) => JobOrder::File(file),
+        (None, ask) => {
+            let missing = "is missing, as the arguments should have said";
+            JobOrder::Asked(Box::new(Ask {
+                kind: ask.kind.context(missing)?,
+                zone: ask.zone.context(missing)?.into(),
+                brief: ask.brief.context(missing)?,
+                inputs: ask.inputs,
+                tier: ask.tier,
+                model: ask.model,
+                exclude_makers: ask.exclude_makers,
+                seed: ask.seed,
+                want: ask.want,
+                count: ask.count,
+                aspect: ask.aspect,
+                min_width: ask.min_width,
+            }))
+        }
+    };
+    cai::job::run(cai::job::JobArgs {
+        order,
+        out: job.out,
+        cage: job.cage.context("--cage or CAI_CAGE is missing")?,
+        runs: places.journal(job.runs, "runs.jsonl"),
+        wanted: job.file.wanted,
+        catalog: places.catalog()?,
+        ledger: places.ledger(),
+        harnesses: places.cards()?,
+        prompt_sheets: places.prompt_sheets(),
+        launcher_dirs: places.launcher_dirs()?,
+        repo_root: places.repo_root().map(PathBuf::from),
+        order_id: format!("o-{}-{}", s::now_secs(), std::process::id()),
+    })
+}
+
+fn plan(places: &Places, args: PlanArgs) -> Result<ExitCode> {
+    let catalog = places.catalog()?;
+    let max_age = args.wish.max_age;
+    let order = Order {
+        runnable_only: !args.include_unrunnable,
+        ..args.wish.order()?
+    };
+    let targets = catalog.pool_targets();
+    let ledger = places.ledger();
+    let snap = ledger.observe_all(&targets, max_age, args.timeout, places.repo_root())?;
+    let plan = m::match_order(&catalog, &order, &snap.pools, &ledger, s::now_secs())?;
+    if args.json {
+        return print_json(&plan);
+    }
+    println!(
+        "order: kind={} tier={} type={} zone={} price={}",
+        plan.order.kind,
+        plan.resolved_tier,
+        plan.order.order_type,
+        plan.order.zone,
+        plan.order.price_limit
+    );
+    println!("decision: {}", serde_json::to_string(&plan.decision)?);
+    for slot in &plan.planned_slots {
+        println!(
+            "planned slot: pool={} units={} available={} reserved={} reserve={} spendable={} allowed={}",
+            slot.pool,
+            fmt_num(slot.units),
+            fmt_num(slot.available),
+            fmt_num(slot.reserved),
+            fmt_num(slot.protected_reserve),
+            fmt_num(slot.spendable),
+            yes_no(slot.allowed),
+        );
+    }
+    let rows: Vec<Vec<String>> = plan
+        .eligible_offers
+        .iter()
+        .map(|of| {
+            vec![
+                or_dash(of.tier.clone()),
+                of.account.clone(),
+                of.model.clone(),
+                of.access_path.to_string(),
+                of.price_label.clone(),
+                of.quota_pools.join(","),
+            ]
+        })
+        .collect();
+    if rows.is_empty() {
+        println!("eligible offers: none");
+    } else {
+        println!("eligible offers (declared order):");
+        let header = ["tier", "account", "model", "path", "price", "pools"];
+        print!("{}", table::render(&header, &rows));
+    }
+    let unknown: Vec<_> = plan
+        .skipped
+        .iter()
+        .filter(|s| s.reason.contains("capacity unknown"))
+        .collect();
+    if !unknown.is_empty() {
+        println!("blocked (unknown capacity):");
+        for s in unknown {
+            println!("  {}/{}/{}  {}", s.tier, s.account, s.model, s.reason);
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn climb(places: &Places, args: ClimbArgs) -> Result<ExitCode> {
+    let mut catalog = places.catalog()?;
+    let ledger = places.ledger();
+    let now = s::now_secs();
+    let pid = std::process::id();
+    let order_id = args.order_id.unwrap_or_else(|| format!("o-{now}-{pid}"));
+    let slice_id = args.slice_id.unwrap_or_else(|| order_id.clone());
+    let request_id = args.request_id.unwrap_or_else(|| format!("r-{now}-{pid}"));
+    let max_age_secs = args.wish.max_age;
+    let order = args.wish.order()?;
+    if !matches!(
+        order.price_limit,
+        PriceLimit::NothingExtra | PriceLimit::FreeOnly
+    ) {
+        bail!(
+            "`cai job climb` starts nothing that costs extra (nothing-extra or free-only): paid \
+             work goes through `cai job --request`, which asks for approval first"
+        );
+    }
+    if let Some(model) = &args.model {
+        let Some(profile) = catalog.kinds.get_mut(&order.kind) else {
+            bail!(run::no_such_kind(&catalog, &order.kind));
+        };
+        run::only_model(profile, model).map_err(anyhow::Error::msg)?;
+    }
+    let cage = start::cage_choice(args.cage.cage, args.cage.no_cage)?;
+    // The cage takes an absolute path that no link leads to.
+    let dir = match cage {
+        Some(_) => args
+            .dir
+            .canonicalize()
+            .with_context(|| format!("cannot open {}", args.dir.display()))?,
+        None => args.dir,
+    };
+    let opts = RunOptions {
+        order_id: order_id.clone(),
+        slice_id: slice_id.clone(),
+        request_id: request_id.clone(),
+        harnesses: places.cards()?,
+        wait_max_secs: args.wait_timeout,
+        launcher_dirs: places.launcher_dirs()?,
+        order,
+        brief_path: args.brief,
+        gate: args.gate,
+        dir,
+        timeout_override: args.timeout,
+        gate_timeout: args.gate_timeout,
+        runs_path: places.journal(args.runs, "runs.jsonl"),
+        quota_timeout: args.quota_timeout,
+        max_age_secs,
+        cage,
+        answer_gate: false,
+        progress: Some("cai job climb"),
+    };
+    let records = run::execute(&catalog, &ledger, &opts, places.repo_root())?;
+    println!("order {order_id}  slice {slice_id}  request {request_id}");
+    for r in &records {
+        println!("attempt {}  {}  {}", r.attempt, r.offer, run::ended(r));
+    }
+    Ok(match records.last() {
+        Some(last) if last.pass => ExitCode::SUCCESS,
+        _ => ExitCode::from(1),
+    })
+}
+
+fn show_quota(places: &Places, max_age: u64, timeout: Option<u64>, json: bool) -> Result<ExitCode> {
+    let targets = places.catalog()?.pool_targets();
+    let snap = places
+        .ledger()
+        .observe_all(&targets, max_age, timeout, places.repo_root())?;
+    if json {
+        return print_json(&snap);
+    }
+    let left = |p: &o::PoolObservation| match (p.left, p.status) {
+        (Some(v), _) if p.unit == "percent" => format!("{}%", fmt_num(v)),
+        (Some(v), _) => format!("{} {}", fmt_num(v), p.unit),
+        (None, o::ObservationStatus::Error) => {
+            let detail = p.error.map(|e| e.to_string());
+            format!("error: {}", detail.unwrap_or_else(|| "failed".into()))
+        }
+        (None, o::ObservationStatus::ActivityOnly) => "activity only".into(),
+        (None, o::ObservationStatus::NoMeter) => "no meter".into(),
+        (None, o::ObservationStatus::Ok) => "-".into(),
+    };
+    let rows: Vec<Vec<String>> = snap
+        .pools
+        .iter()
+        .map(|p| {
+            vec![
+                p.account.clone(),
+                p.pool.clone(),
+                left(p),
+                or_dash(p.resets_at.clone()),
+                format!("{}s", p.age_secs),
+                p.source.clone(),
+            ]
+        })
+        .collect();
+    print_table(
+        &["account", "pool", "left", "resets", "age", "source"],
+        &rows,
+    )
+}
+
+/// A part of a plan kept for work outside `cai`.
+fn hold_quota(places: &Places, what: QuotaCmd) -> Result<ExitCode> {
+    let ledger = places.ledger();
+    match what {
+        QuotaCmd::Take {
+            pool,
+            units,
+            holder,
+            pid,
+            json,
+        } => {
+            let process = match pid {
+                Some(p) => s::HolderProcess::for_pid(p)?,
+                None => s::HolderProcess::parent()?,
+            };
+            let catalog = places.catalog()?;
+            match run::take_declared_slot(&catalog, &ledger, &pool, units, &holder, process)? {
+                DeclaredTakeOutcome::Granted(res) if json => print_json(&res),
+                DeclaredTakeOutcome::Granted(res) => {
+                    println!(
+                        "granted {} on {} ({} units, holder {}, pid {})",
+                        res.id, res.pool, res.units, res.holder, res.pid
+                    );
+                    Ok(ExitCode::SUCCESS)
+                }
+                DeclaredTakeOutcome::Refused(reason) => {
+                    if json {
+                        let refused = serde_json::json!({"granted": false, "reason": reason});
+                        println!("{refused}");
+                    } else {
+                        eprintln!("cai: {reason}");
+                    }
+                    Ok(ExitCode::from(1))
+                }
+            }
+        }
+        QuotaCmd::Release {
+            id,
+            pool,
+            holder,
+            json,
+        } => {
+            match (id, pool, holder) {
+                (Some(id), ..) => {
+                    let removed = ledger.release_by_id(&id)?;
+                    if json {
+                        println!("{}", serde_json::json!({"id": id, "released": removed}));
+                    } else {
+                        println!("{}", if removed { "released" } else { "not found" });
+                    }
+                }
+                (None, Some(pool), Some(holder)) => {
+                    let ids = ledger.release_by_holder(&pool, &holder)?;
+                    if json {
+                        let released =
+                            serde_json::json!({"pool": pool, "holder": holder, "released": ids});
+                        println!("{released}");
+                    } else {
+                        println!("released {} slot(s)", ids.len());
+                    }
+                }
+                _ => bail!("provide either --id ID or both --pool P and --holder H"),
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        QuotaCmd::List { pool, json } => {
+            let list = ledger.list(pool.as_deref())?;
+            if json {
+                #[derive(serde::Serialize)]
+                struct ListedSlot<'a> {
+                    pool: &'a str,
+                    units: f64,
+                    holder: &'a str,
+                    pid: u32,
+                    #[serde(skip_serializing_if = "Option::is_none")]
+                    harness_pgid: Option<u32>,
+                    acquired_at: u64,
+                }
+                let view: Vec<ListedSlot<'_>> = list
+                    .iter()
+                    .map(|r| ListedSlot {
+                        pool: &r.pool,
+                        units: r.units,
+                        holder: &r.holder,
+                        pid: r.pid,
+                        harness_pgid: r.harness_pgid,
+                        acquired_at: r.acquired_at,
+                    })
+                    .collect();
+                return print_json(&view);
+            }
+            if list.is_empty() {
+                println!("no active slots");
+                return Ok(ExitCode::SUCCESS);
+            }
+            let rows: Vec<Vec<String>> = list
+                .iter()
+                .map(|r| {
+                    vec![
+                        r.pool.clone(),
+                        fmt_num(r.units),
+                        r.holder.clone(),
+                        r.pid.to_string(),
+                    ]
+                })
+                .collect();
+            print_table(&["pool", "units", "holder", "pid"], &rows)
+        }
+    }
+}
+
+fn add_result(places: &Places, args: AddArgs) -> Result<ExitCode> {
+    let events = places.journal(args.events, "events.jsonl");
+    let now = s::now_secs();
+    let review = args.review;
+    if let (Some(verdict), Some(order_id), Some(by)) = (review.verdict, review.order_id, review.by)
+    {
+        let mut event = cai::e::VerdictEvent::new(&verdict, &by, now)?;
+        event.order_id = Some(order_id.clone());
+        event.slice_id = review.slice_id;
+        event.request_id = review.request_id;
+        event.base = review.base;
+        event.tip = review.tip;
+        event.maker = review.maker;
+        event.session_id = review.session_id;
+        let _ = cai::e::append_verdict(&events, &event)?;
+        println!("verdict {verdict} for order {order_id} by {by}");
+        return Ok(ExitCode::SUCCESS);
+    }
+    let mut paths = args.paths;
+    if paths.is_empty() {
+        if io::stdin().is_terminal() {
+            bail!("name a file or a folder with results, or send them on standard input");
+        }
+        paths.push("-".into());
+    }
+    let (mut recorded, mut already, mut refused) = (0, 0, 0);
+    for path in &paths {
+        let taken = cai::e::take(&events, Some(path), now)?;
+        recorded += taken.recorded;
+        already += taken.already;
+        refused += taken.refused.len();
+        for why in &taken.refused {
+            eprintln!("cai: {}: not recorded: {why}", path.display());
+        }
+    }
+    println!("{recorded} recorded, {already} already recorded");
+    Ok(ExitCode::from(u8::from(refused > 0)))
+}
+
+fn show_report(runs: &Path, results: &Path, events: &Path, json: bool) -> Result<ExitCode> {
+    let offers = report::summarize_joined(runs, results, events)?;
+    let pieces = judged::judged(runs, results, &[events])?;
+    // Both read the same journals, so a broken line is named once.
+    for broken in &offers.broken_lines {
+        eprintln!(
+            "cai: {}:{}: ignored broken line ({})",
+            broken.path.display(),
+            broken.line,
+            broken.reason
+        );
+    }
+    if json {
+        return print_json(&serde_json::json!({
+            "offers": offers.rows,
+            "judged": pieces.rows,
+            "judged_unknown_requests": pieces.unknown_requests,
+        }));
+    }
+    if offers.rows.is_empty() && pieces.rows.is_empty() {
+        println!("no runs recorded");
+        return Ok(ExitCode::SUCCESS);
+    }
+    let cost = |v: Option<f64>| or_dash(v.map(|c| format!("{c:.4}")));
+    let rows: Vec<Vec<String>> = offers
+        .rows
+        .iter()
+        .map(|r| {
+            let first_pass = match r.first_pass_rate {
+                Some(pct) => format!("{pct:.0}% ({}/{})", r.first_passes, r.first_attempts),
+                None if r.attempts == 0 && r.runs_in_flight > 0 => "N/A (in flight)".into(),
+                None if r.attempts == 0 => "N/A (never ended)".into(),
+                None => "N/A (retry only)".into(),
+            };
+            vec![
+                r.kind.clone(),
+                r.tier.clone(),
+                r.offer.clone(),
+                r.attempts.to_string(),
+                first_pass,
+                or_dash(r.median_seconds.map(|s| format!("{s:.1}s"))),
+                cost(r.cost_per_passed_gate),
+                cost(r.cost_per_landed_when_started_here),
+                r.landed_orders.to_string(),
+                format!("{:.1}", r.review_rounds_per_order),
+            ]
+        })
+        .collect();
+    if !rows.is_empty() {
+        let header = [
+            "kind",
+            "tier",
+            "offer",
+            "attempts",
+            "first-pass",
+            "median s",
+            "list $/pass",
+            "list $/landed",
+            "landed",
+            "rounds/order",
+        ];
+        print!("{}", table::render(&header, &rows));
+        println!(
+            "list $: what the tokens cost in the maker's price list, as the harness says. Free \
+             offers and plans cost nothing extra."
+        );
+    }
+    if !pieces.rows.is_empty() {
+        println!("\nWhat the quality gates say:");
+        print!("{}", judged::render(&pieces.rows));
+    }
+    if pieces.unknown_requests > 0 {
+        println!(
+            "{} of these lines name a request that is in no journal here.",
+            pieces.unknown_requests
+        );
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn list_cases(places: &Places) -> Result<ExitCode> {
+    let rows: Vec<Vec<String>> = case::load_all(&places.cases)?
+        .into_iter()
+        .map(|c| {
+            let gate = match &c.gate {
+                case::Gate::Command { .. } => "command",
+                case::Gate::Findings { .. } => "findings",
+                case::Gate::Answers { .. } => "answers",
+            };
+            vec![
+                c.id,
+                c.bucket,
+                yes_no(c.private).to_string(),
+                gate.to_string(),
+                c.title,
+            ]
+        })
+        .collect();
+    print_table(&["case", "kind", "private", "gate", "title"], &rows)
+}
+
+fn run_cases(places: &Places, args: TestArgs) -> Result<ExitCode> {
+    let cases = match args.case {
+        Some(id) => vec![case::load(&places.cases, &id)?],
+        None => case::load_all(&places.cases)?,
+    };
+    if cases.is_empty() {
+        bail!("no cases under {}", places.cases.display());
+    }
+    let opts = EvalOptions {
+        account: args.account,
+        model: args.model,
+        access: args.access,
+        timeout_override: args.timeout,
+        results_path: places.journal(args.results, "results.jsonl"),
+        units: args.units,
+        holder: args.holder,
+        quota_timeout: args.quota_timeout,
+        max_age_secs: args.max_age,
+        harnesses: places.cards()?,
+        launcher_dirs: places.launcher_dirs()?,
+        cage: start::cage_choice(args.cage.cage, args.cage.no_cage)?,
+    };
+    let done = run::eval_cases(
+        &places.catalog()?,
+        &places.ledger(),
+        &cases,
+        &opts,
+        places.repo_root(),
+    )?;
+    for rec in &done.records {
+        println!(
+            "{}  {}  {:.1}s  {}{}",
+            rec.case,
+            if rec.pass { "PASS" } else { "FAIL" },
+            rec.seconds,
+            rec.detail,
+            rec.error.map(|e| format!("  [{e}]")).unwrap_or_default()
+        );
+    }
+    for (case, reason) in &done.refused {
+        eprintln!("{case}  not run: {reason}");
+    }
+    // A case that gave no result is no success, whatever the others did.
+    Ok(if done.records.iter().any(|rec| !rec.pass) {
+        ExitCode::from(1)
+    } else if !done.refused.is_empty() {
+        ExitCode::from(2)
+    } else {
+        ExitCode::SUCCESS
+    })
+}
+
+fn show_rules(places: &Places, what: PromptCmd) -> Result<ExitCode> {
+    let PromptCmd::Rules { model, kind, json } = what;
+    let catalog = places.catalog()?;
+    let sheets = cai::p::prompt::load_sheets(&places.prompt_sheets(), &catalog.kinds_vocab)?;
+    let doc = cai::prompt::query(&catalog, &sheets, kind.as_deref(), model.as_deref())?;
+    if json {
+        return print_json(&doc);
+    }
+    print!("{}", cai::prompt::render(&doc));
+    Ok(ExitCode::SUCCESS)
+}
+
+fn show_harnesses(places: &Places, json: bool, check: bool) -> Result<ExitCode> {
+    let cards = places.cards()?;
+    if check {
+        let missing = cai::h::missing_launchers(&cards, &places.launcher_dirs()?, None);
+        if json {
+            let rows: Vec<_> = missing
+                .iter()
+                .map(|(harness, launcher)| {
+                    serde_json::json!({"harness": harness, "launcher": launcher})
+                })
+                .collect();
+            println!("{}", serde_json::to_string_pretty(&rows)?);
+        } else if missing.is_empty() {
+            println!("all {} harness launchers found", cards.len());
+        } else {
+            for (harness, launcher) in &missing {
+                eprintln!("missing launcher for harness {harness}: {launcher}");
+            }
+        }
+        return Ok(ExitCode::from(u8::from(!missing.is_empty())));
+    }
+    if json {
+        return print_json(&cards);
+    }
+    let rows: Vec<Vec<String>> = cards
+        .iter()
+        .map(|c| {
+            vec![
+                c.harness.clone(),
+                c.binary.clone(),
+                c.model_flag.clone(),
+                c.quota_reading.clone(),
+            ]
+        })
+        .collect();
+    print_table(&["harness", "binary", "model_flag", "quota_reading"], &rows)
+}
+
+fn import(models_dev: &Path, litellm: &Path, fetched_at: &str) -> Result<ExitCode> {
+    let read = |path: &Path| {
+        std::fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))
+    };
+    let report = cai::i::import_with_report(&read(models_dev)?, &read(litellm)?, fetched_at)?;
+    let mut out = BufWriter::new(io::stdout().lock());
+    for row in &report.rows {
+        serde_json::to_writer(&mut out, row).context("serialize imported model row")?;
+        out.write_all(b"\n").context("write imported model row")?;
+    }
+    out.flush().context("flush imported model rows")?;
+    Ok(ExitCode::SUCCESS)
+}
+
+fn run_cli(cli: Cli) -> Result<ExitCode> {
+    let places = &cli.places;
     match cli.command {
+        Cmd::Kinds { shape, json } => show_kinds(places, shape.as_deref(), json),
         Cmd::Offers {
+            what: Some(OffersCmd::Free { kind, json }),
+            ..
+        } => show_free(places, kind.as_deref(), json),
+        Cmd::Offers {
+            what: None,
             kind,
             tier,
             cage,
             json,
-        } => {
-            let cat = Catalog::load(&cli.vendors, &cli.accounts, &cli.profiles)?;
-            let harnesses = cards(cli.harnesses_dir.as_deref())?;
-            let dirs = launcher_dirs(cli.launcher_config.as_deref())?;
-            let starter = Starter::new(&harnesses, &dirs, cage.as_deref());
-            let offers: Vec<ShownOffer> = cat
-                .offers_for_profile(kind.as_deref(), tier.as_deref())?
-                .into_iter()
-                .map(|mut offer| {
-                    let why_not = if offer.runnable {
-                        starter.here(&offer, &[]).err()
-                    } else {
-                        Some("its account does not enable it, or nothing starts it".into())
-                    };
-                    offer.runnable = why_not.is_none();
-                    ShownOffer { offer, why_not }
-                })
-                .collect();
-            if json {
-                println!("{}", serde_json::to_string_pretty(&offers)?);
-                return Ok(ExitCode::SUCCESS);
-            }
-            let rows: Vec<Vec<String>> = offers
-                .iter()
-                .map(|ShownOffer { offer: of, why_not }| {
-                    vec![
-                        of.kind.clone().unwrap_or_else(|| "-".into()),
-                        of.tier.clone().unwrap_or_else(|| "-".into()),
-                        of.account.clone(),
-                        of.vendor.clone(),
-                        of.model.clone(),
-                        of.access_path.to_string(),
-                        of.maker.clone(),
-                        of.price_label.clone(),
-                        of.zones
-                            .iter()
-                            .map(|z| z.as_str())
-                            .collect::<Vec<_>>()
-                            .join(","),
-                        if of.quota_pools.is_empty() {
-                            "-".into()
-                        } else {
-                            of.quota_pools.join(",")
-                        },
-                        yes_no(of.runnable).into(),
-                        of.status.clone().unwrap_or_else(|| "unmeasured".into()),
-                        why_not.clone().unwrap_or_default(),
-                    ]
-                })
-                .collect();
-            print!(
-                "{}",
-                table::render(
-                    &[
-                        "kind", "tier", "account", "vendor", "model", "path", "maker", "price",
-                        "zones", "pools", "runnable", "status", "why not",
-                    ],
-                    &rows
-                )
-            );
-        }
-        Cmd::Observe {
+        } => show_offers(
+            places,
+            kind.as_deref(),
+            tier.as_deref(),
+            cage.as_deref(),
+            json,
+        ),
+        Cmd::Job(args) => job(places, *args),
+        Cmd::Quota {
+            what: Some(what), ..
+        } => hold_quota(places, what),
+        Cmd::Quota {
+            what: None,
             max_age,
             timeout,
             json,
-        } => {
-            let cat = Catalog::load(&cli.vendors, &cli.accounts, &cli.profiles)?;
-            let targets = cat.pool_targets();
-            let ledger = Ledger::new(state_dir);
-            let snap = ledger.observe_all(&targets, max_age, timeout, repo_root)?;
-            if json {
-                println!("{}", serde_json::to_string_pretty(&snap)?);
-                return Ok(ExitCode::SUCCESS);
-            }
-            let rows: Vec<Vec<String>> = snap
-                .pools
-                .iter()
-                .map(|p| {
-                    let left = p
-                        .left
-                        .map(|v| {
-                            if p.unit == "percent" {
-                                format!("{}%", fmt_num(v))
-                            } else {
-                                format!("{} {}", fmt_num(v), p.unit)
-                            }
-                        })
-                        .unwrap_or_else(|| match p.status {
-                            o::ObservationStatus::Error => {
-                                let detail = p
-                                    .error
-                                    .map(|e| e.to_string())
-                                    .unwrap_or_else(|| "failed".into());
-                                format!("error: {detail}")
-                            }
-                            o::ObservationStatus::ActivityOnly => "activity only".into(),
-                            o::ObservationStatus::NoMeter => "no meter".into(),
-                            o::ObservationStatus::Ok => "-".into(),
-                        });
-                    vec![
-                        p.account.clone(),
-                        p.pool.clone(),
-                        left,
-                        p.resets_at.clone().unwrap_or_else(|| "-".into()),
-                        format!("{}s", p.age_secs),
-                        p.source.clone(),
-                    ]
-                })
-                .collect();
-            print!(
-                "{}",
-                table::render(
-                    &["account", "pool", "left", "resets", "age", "source"],
-                    &rows
-                )
-            );
-        }
-        Cmd::Slot { action } => {
-            let ledger = Ledger::new(state_dir);
-            match action {
-                SlotCmd::Take {
-                    pool,
-                    units,
-                    holder,
-                    pid,
+        } => show_quota(places, max_age, timeout, json),
+        Cmd::Result {
+            what: ResultCmd::Add(args),
+        } => add_result(places, *args),
+        Cmd::Result {
+            what:
+                ResultCmd::Report {
                     json,
-                } => {
-                    let cat = Catalog::load(&cli.vendors, &cli.accounts, &cli.profiles)?;
-                    let process = match pid {
-                        Some(p) => s::HolderProcess::for_pid(p)?,
-                        None => s::HolderProcess::parent()?,
-                    };
-                    match run::take_declared_slot(&cat, &ledger, &pool, units, &holder, process)? {
-                        DeclaredTakeOutcome::Granted(res) => {
-                            if json {
-                                println!("{}", serde_json::to_string_pretty(&res)?);
-                            } else {
-                                println!(
-                                    "granted {} on {} ({} units, holder {}, pid {})",
-                                    res.id, res.pool, res.units, res.holder, res.pid
-                                );
-                            }
-                        }
-                        DeclaredTakeOutcome::Refused(reason) => {
-                            if json {
-                                println!(
-                                    "{}",
-                                    serde_json::json!({"granted": false, "reason": reason})
-                                );
-                            } else {
-                                eprintln!("cai: {reason}");
-                            }
-                            return Ok(ExitCode::from(1));
-                        }
-                    }
-                }
-                SlotCmd::Release {
-                    id,
-                    pool,
-                    holder,
-                    json,
-                } => {
-                    if let Some(slot_id) = id {
-                        let removed = ledger.release_by_id(&slot_id)?;
-                        if json {
-                            println!(
-                                "{}",
-                                serde_json::json!({"id": slot_id, "released": removed})
-                            );
-                        } else {
-                            println!("{}", if removed { "released" } else { "not found" });
-                        }
-                    } else if let (Some(p), Some(h)) = (pool, holder) {
-                        let ids = ledger.release_by_holder(&p, &h)?;
-                        if json {
-                            println!(
-                                "{}",
-                                serde_json::json!({"pool": p, "holder": h, "released": ids})
-                            );
-                        } else {
-                            println!("released {} slot(s)", ids.len());
-                        }
-                    } else {
-                        bail!("provide either --id ID or both --pool P and --holder H");
-                    }
-                }
-                SlotCmd::List { pool, json } => {
-                    let list = ledger.list(pool.as_deref())?;
-                    if json {
-                        #[derive(serde::Serialize)]
-                        struct ListedSlot<'a> {
-                            pool: &'a str,
-                            units: f64,
-                            holder: &'a str,
-                            pid: u32,
-                            #[serde(skip_serializing_if = "Option::is_none")]
-                            harness_pgid: Option<u32>,
-                            acquired_at: u64,
-                        }
-                        let view: Vec<ListedSlot<'_>> = list
-                            .iter()
-                            .map(|r| ListedSlot {
-                                pool: &r.pool,
-                                units: r.units,
-                                holder: &r.holder,
-                                pid: r.pid,
-                                harness_pgid: r.harness_pgid,
-                                acquired_at: r.acquired_at,
-                            })
-                            .collect();
-                        println!("{}", serde_json::to_string_pretty(&view)?);
-                        return Ok(ExitCode::SUCCESS);
-                    }
-                    if list.is_empty() {
-                        println!("no active slots");
-                        return Ok(ExitCode::SUCCESS);
-                    }
-                    let rows: Vec<Vec<String>> = list
-                        .iter()
-                        .map(|r| {
-                            vec![
-                                r.pool.clone(),
-                                fmt_num(r.units),
-                                r.holder.clone(),
-                                r.pid.to_string(),
-                            ]
-                        })
-                        .collect();
-                    print!(
-                        "{}",
-                        table::render(&["pool", "units", "holder", "pid"], &rows)
-                    );
-                }
-            }
-        }
-        Cmd::Job {
-            request,
-            out,
-            cage,
-            runs,
-            wanted,
-        } => {
-            let cat = Catalog::load(&cli.vendors, &cli.accounts, &cli.profiles)?;
-            let runs = runs.unwrap_or_else(|| state_dir.join("runs.jsonl"));
-            let ledger = Ledger::new(state_dir);
-            let harnesses = cards(cli.harnesses_dir.as_deref())?;
-            let launcher_dirs = launcher_dirs(cli.launcher_config.as_deref())?;
-            let order_id = format!("o-{}-{}", s::now_secs(), std::process::id());
-            let args = cai::job::JobArgs {
-                request,
-                out,
-                cage,
-                runs,
-                wanted,
-                catalog: cat,
-                ledger,
-                harnesses,
-                prompt_sheets: cli
-                    .prompt_sheets
-                    .unwrap_or_else(|| cli.profiles.join("prompt")),
-                launcher_dirs,
-                repo_root: repo_root.map(PathBuf::from),
-                order_id,
-            };
-            return cai::job::run(args);
-        }
-        Cmd::Order(args) => {
-            if !args.dry_run {
-                bail!("pass --dry-run to inspect matches, or use `cai run` to execute");
-            }
-            let cat = Catalog::load(&cli.vendors, &cli.accounts, &cli.profiles)?;
-            let order = Order {
-                kind: args.kind,
-                tier: args.tier,
-                order_type: args.order_type.into(),
-                deadline: args.deadline,
-                zone: args.zone.into(),
-                price_limit: PriceLimit::parse(&args.price_limit)?,
-                tools: args.tools,
-                min_context_tokens: args.min_context,
-                exclude_makers: args.exclude_makers,
-                not_maker: args.not_maker,
-                runnable_only: !args.include_unrunnable,
-                units: args.units,
-                holder: args.holder,
-            };
-            let targets = cat.pool_targets();
-            let ledger = Ledger::new(state_dir);
-            let snap = ledger.observe_all(&targets, args.max_age, args.timeout, repo_root)?;
-            let plan = m::match_order(&cat, &order, &snap.pools, &ledger, s::now_secs())?;
-            if args.json {
-                println!("{}", serde_json::to_string_pretty(&plan)?);
-                return Ok(ExitCode::SUCCESS);
-            }
-            println!(
-                "order: kind={} tier={} type={} zone={} price={}",
-                plan.order.kind,
-                plan.resolved_tier,
-                plan.order.order_type,
-                plan.order.zone,
-                plan.order.price_limit
-            );
-            println!("decision: {}", serde_json::to_string(&plan.decision)?);
-            for slot in &plan.planned_slots {
-                println!(
-                    "planned slot: pool={} units={} available={} reserved={} reserve={} spendable={} allowed={}",
-                    slot.pool,
-                    fmt_num(slot.units),
-                    fmt_num(slot.available),
-                    fmt_num(slot.reserved),
-                    fmt_num(slot.protected_reserve),
-                    fmt_num(slot.spendable),
-                    yes_no(slot.allowed),
-                );
-            }
-            let rows: Vec<Vec<String>> = plan
-                .eligible_offers
-                .iter()
-                .map(|of| {
-                    vec![
-                        of.tier.clone().unwrap_or_else(|| "-".into()),
-                        of.account.clone(),
-                        of.model.clone(),
-                        of.access_path.to_string(),
-                        of.price_label.clone(),
-                        of.quota_pools.join(","),
-                    ]
-                })
-                .collect();
-            if rows.is_empty() {
-                println!("eligible offers: none");
-            } else {
-                println!("eligible offers (declared order):");
-                print!(
-                    "{}",
-                    table::render(
-                        &["tier", "account", "model", "path", "price", "pools"],
-                        &rows
-                    )
-                );
-            }
-            let unknown_skipped: Vec<_> = plan
-                .skipped
-                .iter()
-                .filter(|s| s.reason.contains("capacity unknown"))
-                .collect();
-            if !unknown_skipped.is_empty() {
-                println!("blocked (unknown capacity):");
-                for s in unknown_skipped {
-                    println!("  {}/{}/{}  {}", s.tier, s.account, s.model, s.reason);
-                }
-            }
-        }
-        Cmd::Run(args) => {
-            let RunArgs {
-                kind,
-                tier,
-                model,
-                order_type,
-                deadline,
-                zone,
-                price_limit,
-                brief,
-                gate,
-                dir,
-                cage,
-                tools,
-                min_context,
-                exclude_makers,
-                not_maker,
-                wait_timeout,
-                order_id,
-                slice_id,
-                request_id,
-                units,
-                holder,
-                timeout,
-                gate_timeout,
-                quota_timeout,
-                max_age,
-                runs,
-            } = *args;
-            let mut cat = Catalog::load(&cli.vendors, &cli.accounts, &cli.profiles)?;
-            let runs = runs.unwrap_or_else(|| state_dir.join("runs.jsonl"));
-            let ledger = Ledger::new(state_dir);
-            let harnesses = cards(cli.harnesses_dir.as_deref())?;
-            let now = s::now_secs();
-            let pid = std::process::id();
-            let order_id = order_id.unwrap_or_else(|| format!("o-{now}-{pid}"));
-            let slice_id = slice_id.unwrap_or_else(|| order_id.clone());
-            let request_id = request_id.unwrap_or_else(|| format!("r-{now}-{pid}"));
-            let launcher_dirs = launcher_dirs(cli.launcher_config.as_deref())?;
-            let price_limit = PriceLimit::parse(&price_limit)?;
-            if !matches!(price_limit, PriceLimit::NothingExtra | PriceLimit::FreeOnly) {
-                bail!(
-                    "`cai run` starts nothing that costs extra (nothing-extra or free-only): paid \
-                     work goes through `cai job`, which asks for approval first"
-                );
-            }
-            if let Some(model) = &model {
-                let Some(profile) = cat.kinds.get_mut(&kind) else {
-                    bail!(run::no_such_kind(&cat, &kind));
-                };
-                run::only_model(profile, model).map_err(anyhow::Error::msg)?;
-            }
-            let cage = start::cage_choice(cage.cage, cage.no_cage)?;
-            // The cage takes an absolute path that no link leads to.
-            let dir = match cage {
-                Some(_) => dir
-                    .canonicalize()
-                    .with_context(|| format!("cannot open {}", dir.display()))?,
-                None => dir,
-            };
-            let opts = RunOptions {
-                order_id: order_id.clone(),
-                slice_id: slice_id.clone(),
-                request_id: request_id.clone(),
-                harnesses,
-                wait_max_secs: wait_timeout,
-                launcher_dirs,
-                order: Order {
-                    kind,
-                    tier,
-                    order_type: order_type.into(),
-                    deadline,
-                    zone: zone.into(),
-                    price_limit,
-                    tools,
-                    min_context_tokens: min_context,
-                    exclude_makers,
-                    not_maker,
-                    runnable_only: true,
-                    units,
-                    holder,
+                    runs,
+                    results,
+                    events,
                 },
-                brief_path: brief,
-                gate,
-                dir,
-                timeout_override: timeout,
-                gate_timeout,
-                runs_path: runs,
-                quota_timeout,
-                max_age_secs: max_age,
-                cage,
-                answer_gate: false,
-                progress: Some("cai run"),
-            };
-            let records = run::execute(&cat, &ledger, &opts, repo_root)?;
-            println!("order {order_id}  slice {slice_id}  request {request_id}");
-            for r in &records {
-                println!("attempt {}  {}  {}", r.attempt, r.offer, run::ended(r));
-            }
-            if !records.last().is_some_and(|r| r.pass) {
-                return Ok(ExitCode::from(1));
-            }
-        }
-        Cmd::Report {
-            runs,
-            results,
-            events,
-        } => {
-            let runs = runs.unwrap_or_else(|| state_dir.join("runs.jsonl"));
-            let results = results.unwrap_or_else(|| state_dir.join("results.jsonl"));
-            let events = events.unwrap_or_else(|| state_dir.join("events.jsonl"));
-            let summary = report::summarize_joined(&runs, &results, &events)?;
-            for broken in &summary.broken_lines {
-                eprintln!(
-                    "cai: {}:{}: ignored broken line ({})",
-                    broken.path.display(),
-                    broken.line,
-                    broken.reason
-                );
-            }
-            let rows = summary.rows;
-            if rows.is_empty() {
-                println!("no runs recorded");
-                return Ok(ExitCode::SUCCESS);
-            }
-            let table_rows: Vec<Vec<String>> = rows
-                .iter()
-                .map(|r| {
-                    let fp = match r.first_pass_rate {
-                        Some(pct) => format!("{pct:.0}% ({}/{})", r.first_passes, r.first_attempts),
-                        None if r.attempts == 0 && r.runs_in_flight > 0 => "N/A (in flight)".into(),
-                        None if r.attempts == 0 => "N/A (never ended)".into(),
-                        None => "N/A (retry only)".into(),
-                    };
-                    let fmt_cost = |v: Option<f64>| match v {
-                        Some(c) => format!("{c:.4}"),
-                        None => "-".into(),
-                    };
-                    vec![
-                        r.kind.clone(),
-                        r.tier.clone(),
-                        r.offer.clone(),
-                        r.attempts.to_string(),
-                        fp,
-                        r.median_seconds
-                            .map_or_else(|| "-".into(), |s| format!("{s:.1}s")),
-                        fmt_cost(r.cost_per_passed_gate),
-                        fmt_cost(r.cost_per_landed_when_started_here),
-                        r.landed_orders.to_string(),
-                        format!("{:.1}", r.review_rounds_per_order),
-                    ]
-                })
-                .collect();
-            print!(
-                "{}",
-                table::render(
-                    &[
-                        "kind",
-                        "tier",
-                        "offer",
-                        "attempts",
-                        "first-pass",
-                        "median s",
-                        "cost/pass",
-                        "cost/landed",
-                        "landed",
-                        "rounds/order",
-                    ],
-                    &table_rows
-                )
-            );
-        }
-        Cmd::Verdict {
-            order_id,
-            verdict,
-            by,
-            slice_id,
-            request_id,
-            base,
-            tip,
-            maker,
-            session_id,
-            events,
-        } => {
-            let events = events.unwrap_or_else(|| state_dir.join("events.jsonl"));
-            let mut event = cai::e::VerdictEvent::new(&verdict, &by, s::now_secs())?;
-            event.order_id = Some(order_id.clone());
-            event.slice_id = slice_id;
-            event.request_id = request_id;
-            event.base = base;
-            event.tip = tip;
-            event.maker = maker;
-            event.session_id = session_id;
-            let _ = cai::e::append_verdict(&events, &event)?;
-            println!("verdict {verdict} for order {order_id} by {by}");
-        }
-        Cmd::Outcome { from, events } => {
-            let events = events.unwrap_or_else(|| state_dir.join("events.jsonl"));
-            let text = match from {
-                Some(path) if path != std::path::Path::new("-") => {
-                    std::fs::read_to_string(&path)
-                        .with_context(|| format!("cannot read {}", path.display()))?
-                }
-                _ => {
-                    let mut text = String::new();
-                    io::Read::read_to_string(&mut io::stdin(), &mut text)
-                        .context("cannot read standard input")?;
-                    text
-                }
-            };
-            let report = cai::e::OutcomeEvent::from_report(&text)?;
-            let done = match cai::e::record_outcome(&events, &report, s::now_secs())? {
-                cai::e::Recorded::Appended => "recorded",
-                cai::e::Recorded::AlreadyRecorded => "already recorded",
-            };
-            println!("outcome of request {} {done}", report.request_id);
-        }
-        Cmd::Cases => {
-            let rows: Vec<Vec<String>> = case::load_all(&cli.cases)?
-                .into_iter()
-                .map(|c| {
-                    let gate = match &c.gate {
-                        case::Gate::Command { .. } => "command",
-                        case::Gate::Findings { .. } => "findings",
-                        case::Gate::Answers { .. } => "answers",
-                    };
-                    vec![
-                        c.id.clone(),
-                        c.bucket.clone(),
-                        yes_no(c.private).to_string(),
-                        gate.to_string(),
-                        c.title.clone(),
-                    ]
-                })
-                .collect();
-            print!(
-                "{}",
-                table::render(&["case", "kind", "private", "gate", "title"], &rows)
-            );
-        }
-        Cmd::Eval {
-            account,
-            model,
-            access,
-            case: only,
-            units,
-            holder,
-            timeout,
-            quota_timeout,
-            max_age,
-            cage,
-            results,
-        } => {
-            let cat = Catalog::load(&cli.vendors, &cli.accounts, &cli.profiles)?;
-            let results = results.unwrap_or_else(|| state_dir.join("results.jsonl"));
-            let ledger = Ledger::new(state_dir);
-            let cases = match only {
-                Some(id) => vec![case::load(&cli.cases, &id)?],
-                None => case::load_all(&cli.cases)?,
-            };
-            if cases.is_empty() {
-                bail!("no cases under {}", cli.cases.display());
-            }
-            let opts = EvalOptions {
-                account,
-                model,
-                access,
-                timeout_override: timeout,
-                results_path: results,
-                units,
-                holder,
-                quota_timeout,
-                max_age_secs: max_age,
-                harnesses: cards(cli.harnesses_dir.as_deref())?,
-                launcher_dirs: launcher_dirs(cli.launcher_config.as_deref())?,
-                cage: start::cage_choice(cage.cage, cage.no_cage)?,
-            };
-            let ev = run::eval_cases(&cat, &ledger, &cases, &opts, repo_root)?;
-            let mut failed = 0usize;
-            for rec in &ev.records {
-                println!(
-                    "{}  {}  {:.1}s  {}{}",
-                    rec.case,
-                    if rec.pass { "PASS" } else { "FAIL" },
-                    rec.seconds,
-                    rec.detail,
-                    rec.error.map(|e| format!("  [{e}]")).unwrap_or_default()
-                );
-                if !rec.pass {
-                    failed += 1;
-                }
-            }
-            for (cid, reason) in &ev.refused {
-                eprintln!("{cid}  not run: {reason}");
-            }
-            if failed > 0 {
-                return Ok(ExitCode::from(1));
-            }
-            // A case that gave no result is no success, whatever the others did.
-            if !ev.refused.is_empty() {
-                return Ok(ExitCode::from(2));
-            }
-        }
-        Cmd::Import {
-            models_dev,
-            litellm,
-            fetched_at,
-        } => {
-            let md_raw = std::fs::read_to_string(&models_dev)
-                .with_context(|| format!("cannot read {}", models_dev.display()))?;
-            let lt_raw = std::fs::read_to_string(&litellm)
-                .with_context(|| format!("cannot read {}", litellm.display()))?;
-            let report = cai::i::import_with_report(&md_raw, &lt_raw, &fetched_at)?;
-            let stdout = io::stdout();
-            let mut out = BufWriter::new(stdout.lock());
-            for row in &report.rows {
-                serde_json::to_writer(&mut out, row).context("serialize imported model row")?;
-                out.write_all(b"\n").context("write imported model row")?;
-            }
-            out.flush().context("flush imported model rows")?;
-        }
-        Cmd::Farm { kind, json } => {
-            let entries = match &cli.farm {
-                Some(path) => caif::load(path)?,
-                None => caif::load_embedded()?,
-            };
-            let filtered = caif::filter_by_kind(&entries, kind.as_deref());
-            if json {
-                println!("{}", serde_json::to_string_pretty(&filtered)?);
-                return Ok(ExitCode::SUCCESS);
-            }
-            let rows: Vec<Vec<String>> = filtered
-                .iter()
-                .map(|a| {
-                    vec![
-                        a.vendor.clone(),
-                        a.kinds.join(","),
-                        a.renewal.clone(),
-                        a.claim.clone(),
-                        a.trains_on_prompts.clone(),
-                        a.what.clone(),
-                        a.limits.clone(),
-                    ]
-                })
-                .collect();
-            print!(
-                "{}",
-                table::render(
-                    &[
-                        "vendor", "kinds", "renewal", "claim", "trains", "what", "limits"
-                    ],
-                    &rows
-                )
-            );
-        }
-        Cmd::Harnesses { json, check } => {
-            let cards = cards(cli.harnesses_dir.as_deref())?;
-            if check {
-                let launcher_dirs = launcher_dirs(cli.launcher_config.as_deref())?;
-                let missing = cai::h::missing_launchers(&cards, &launcher_dirs, None);
-                if json {
-                    let rows: Vec<_> = missing
-                        .iter()
-                        .map(|(harness, launcher)| {
-                            serde_json::json!({"harness": harness, "launcher": launcher})
-                        })
-                        .collect();
-                    println!("{}", serde_json::to_string_pretty(&rows)?);
-                } else if missing.is_empty() {
-                    println!("all {} harness launchers found", cards.len());
-                } else {
-                    for (harness, launcher) in &missing {
-                        eprintln!("missing launcher for harness {harness}: {launcher}");
-                    }
-                }
-                return Ok(if missing.is_empty() {
-                    ExitCode::SUCCESS
-                } else {
-                    ExitCode::from(1)
-                });
-            }
-            if json {
-                println!("{}", serde_json::to_string_pretty(&cards)?);
-                return Ok(ExitCode::SUCCESS);
-            }
-            let rows: Vec<Vec<String>> = cards
-                .iter()
-                .map(|c| {
-                    vec![
-                        c.harness.clone(),
-                        c.binary.clone(),
-                        c.model_flag.clone(),
-                        c.quota_reading.clone(),
-                    ]
-                })
-                .collect();
-            print!(
-                "{}",
-                table::render(&["harness", "binary", "model_flag", "quota_reading"], &rows)
-            );
-        }
-        Cmd::Kinds { shape, json } => {
-            let vocab = m::load_kinds_vocab(&cli.profiles.join("kinds.toml"))?;
-            let filtered = m::filter_kinds_by_shape(&vocab, shape.as_deref())?;
-            if json {
-                println!("{}", serde_json::to_string_pretty(&filtered)?);
-                return Ok(ExitCode::SUCCESS);
-            }
-            let rows: Vec<Vec<String>> = filtered
-                .iter()
-                .map(|k| {
-                    vec![
-                        k.id.clone(),
-                        k.shape.clone(),
-                        k.origin.clone(),
-                        if k.modalities_in.is_empty() {
-                            "-".into()
-                        } else {
-                            k.modalities_in.join(",")
-                        },
-                        k.modalities_out.join(","),
-                        k.label.clone(),
-                    ]
-                })
-                .collect();
-            print!(
-                "{}",
-                table::render(&["id", "shape", "origin", "in", "out", "label"], &rows)
-            );
-        }
-        Cmd::Prompt {
-            cmd: PromptCmd::Rules { model, kind, json },
-        } => {
-            let cat = Catalog::load(&cli.vendors, &cli.accounts, &cli.profiles)?;
-            let dir = cli
-                .prompt_sheets
-                .unwrap_or_else(|| cli.profiles.join("prompt"));
-            let sheets = cai::p::prompt::load_sheets(&dir, &cat.kinds_vocab)?;
-            let doc = cai::prompt::query(&cat, &sheets, kind.as_deref(), model.as_deref())?;
-            if json {
-                println!("{}", serde_json::to_string_pretty(&doc)?);
-            } else {
-                print!("{}", cai::prompt::render(&doc));
-            }
-        }
+        } => show_report(
+            &places.journal(runs, "runs.jsonl"),
+            &places.journal(results, "results.jsonl"),
+            &places.journal(events, "events.jsonl"),
+            json,
+        ),
+        Cmd::Test {
+            what: TestCmd::List,
+        } => list_cases(places),
+        Cmd::Test {
+            what: TestCmd::Run(args),
+        } => run_cases(places, *args),
+        Cmd::Prompt { cmd } => show_rules(places, cmd),
+        Cmd::Admin {
+            what: AdminCmd::Harnesses { json, check },
+        } => show_harnesses(places, json, check),
+        Cmd::Admin {
+            what:
+                AdminCmd::Import {
+                    models_dev,
+                    litellm,
+                    fetched_at,
+                },
+        } => import(&models_dev, &litellm, &fetched_at),
     }
-    Ok(ExitCode::SUCCESS)
 }
 
 fn main() -> ExitCode {

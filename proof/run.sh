@@ -38,24 +38,24 @@ assert all(o["tier"] == "deep" for o in offers), offers
 print(f"tier-only deep offers: {len(offers)} verified")
 '
 
-echo "== cai import, farm, harnesses, kinds =="
-"$CAI" import tests/fixtures/models_dev.json tests/fixtures/litellm.json 2030-12-20T00:00:00Z | python3 -I -c '
+echo "== cai admin import, offers free, admin harnesses, kinds =="
+"$CAI" admin import tests/fixtures/models_dev.json tests/fixtures/litellm.json 2030-12-20T00:00:00Z | python3 -I -c '
 import json, sys
 rows = [json.loads(line) for line in sys.stdin if line.strip()]
 assert len(rows) > 0 and all(r["fetched_at"] == "2030-12-20T00:00:00Z" for r in rows)
-print(f"cai import: {len(rows)} JSON lines verified")
+print(f"cai admin import: {len(rows)} JSON lines verified")
 '
-"$CAI" farm --kind embedding --json | python3 -I -c '
+"$CAI" offers free --kind embedding --json | python3 -I -c '
 import json, sys
 rows = json.load(sys.stdin)
 assert len(rows) > 0 and all("embedding" in r["kinds"] for r in rows)
-print(f"cai farm --kind embedding: {len(rows)} entries verified")
+print(f"cai offers free --kind embedding: {len(rows)} entries verified")
 '
-"$CAI" harnesses --json | python3 -I -c '
+"$CAI" admin harnesses --json | python3 -I -c '
 import json, sys
 cards = json.load(sys.stdin)
 assert len(cards) == 8
-print(f"cai harnesses: {len(cards)} cards verified")
+print(f"cai admin harnesses: {len(cards)} cards verified")
 '
 "$CAI" kinds --shape act --json | python3 -I -c '
 import json, sys
@@ -64,11 +64,11 @@ assert len(rows) > 0 and all(r["shape"] == "act" for r in rows)
 print(f"cai kinds --shape act: {len(rows)} kinds verified")
 '
 
-echo "== cai cases =="
-"$CAI" cases
+echo "== cai test list =="
+"$CAI" test list
 
-echo "== cai report (current repository logs) =="
-"$CAI" report
+echo "== cai result report (current repository logs) =="
+"$CAI" result report
 
 TMP="$(mktemp -d)"
 trap 'python3 -c "import shutil,sys; shutil.rmtree(sys.argv[1])" "$TMP"' EXIT
@@ -563,8 +563,8 @@ account = "priv-acc"
 model = "m-strong"
 EOF
 
-echo "== offline cai observe --json schema & label/reset hygiene check =="
-"$CAI" --vendors "$TMP/v" --accounts "$TMP/a" --profiles "$TMP/p" --state-dir "$TMP/state" observe --json | python3 -I -c '
+echo "== offline cai quota --json schema & label/reset hygiene check =="
+"$CAI" --vendors "$TMP/v" --accounts "$TMP/a" --profiles "$TMP/p" --state-dir "$TMP/state" quota --json | python3 -I -c '
 import json, sys
 raw = sys.stdin.read()
 assert "alice@example.com" not in raw, raw
@@ -590,26 +590,26 @@ RACE_STATE="$TMP/race"
 RESULTS="$TMP/race.out"
 # Undeclared pool and CLI reserve override must both be rejected.
 if "$CAI" --vendors "$TMP/v" --accounts "$TMP/a" --profiles "$TMP/p" --state-dir "$RACE_STATE" \
-  slot take --pool undeclared/pool --units 10 --holder p0 --pid "$$" >/dev/null 2>&1; then
+  quota take --pool undeclared/pool --units 10 --holder p0 --pid "$$" >/dev/null 2>&1; then
   echo "FAIL: undeclared pool was accepted" >&2; exit 1
 fi
 if "$CAI" --vendors "$TMP/v" --accounts "$TMP/a" --profiles "$TMP/p" --state-dir "$RACE_STATE" \
-  slot take --pool race-acc/shared --units 10 --holder p0 --reserve 0 --pid "$$" >/dev/null 2>&1; then
+  quota take --pool race-acc/shared --units 10 --holder p0 --reserve 0 --pid "$$" >/dev/null 2>&1; then
   echo "FAIL: --reserve override was accepted" >&2; exit 1
 fi
 # Before observe, metered pool has unknown capacity and must refuse slot take.
 if "$CAI" --vendors "$TMP/v" --accounts "$TMP/a" --profiles "$TMP/p" --state-dir "$RACE_STATE" \
-  slot take --pool race-acc/shared --units 10 --holder p0 --pid "$$" >/dev/null 2>&1; then
+  quota take --pool race-acc/shared --units 10 --holder p0 --pid "$$" >/dev/null 2>&1; then
   echo "FAIL: missing observation granted a slot" >&2; exit 1
 fi
 
 # Populate fresh observation cache for race-acc/shared (left=100%, declared reserve=30%).
-"$CAI" --vendors "$TMP/v" --accounts "$TMP/a" --profiles "$TMP/p" --state-dir "$RACE_STATE" observe --json >/dev/null
+"$CAI" --vendors "$TMP/v" --accounts "$TMP/a" --profiles "$TMP/p" --state-dir "$RACE_STATE" quota --json >/dev/null
 
 for i in $(seq 1 12); do
   (
     if OUT="$("$CAI" --vendors "$TMP/v" --accounts "$TMP/a" --profiles "$TMP/p" --state-dir "$RACE_STATE" \
-      slot take --pool race-acc/shared --units 10 --holder "p$i" --pid "$$" --json 2>/dev/null)"; then
+      quota take --pool race-acc/shared --units 10 --holder "p$i" --pid "$$" --json 2>/dev/null)"; then
       printf '%s\n' "$OUT" | python3 -I -c 'import json,sys; d=json.load(sys.stdin); print(d["id"], d["holder"])' > "$TMP/race.win.$i"
       echo "WIN" >> "$RESULTS"
     else
@@ -623,7 +623,7 @@ LOSES="$(grep -c '^LOSE$' "$RESULTS" || true)"
 echo "race: wins=$WINS loses=$LOSES"
 test "$WINS" -eq 7
 test "$LOSES" -eq 5
-"$CAI" --vendors "$TMP/v" --accounts "$TMP/a" --profiles "$TMP/p" --state-dir "$RACE_STATE" slot list --json | python3 -I -c '
+"$CAI" --vendors "$TMP/v" --accounts "$TMP/a" --profiles "$TMP/p" --state-dir "$RACE_STATE" quota list --json | python3 -I -c '
 import json, sys
 rows = json.load(sys.stdin)
 assert len(rows) == 7, len(rows)
@@ -635,21 +635,21 @@ print("parallel slot ledger (declared pool & reserve): no double spend verified"
 read -r FIRST_ID FIRST_HOLDER < "$(ls "$TMP"/race.win.* | head -n1)"
 # Releasing a live holder by --pool/--holder must be refused.
 if "$CAI" --vendors "$TMP/v" --accounts "$TMP/a" --profiles "$TMP/p" --state-dir "$RACE_STATE" \
-  slot release --pool race-acc/shared --holder "$FIRST_HOLDER" >/dev/null 2>&1; then
+  quota release --pool race-acc/shared --holder "$FIRST_HOLDER" >/dev/null 2>&1; then
   echo "FAIL: live holder release by --pool/--holder was accepted" >&2; exit 1
 fi
-BEFORE_REL="$("$CAI" --vendors "$TMP/v" --accounts "$TMP/a" --profiles "$TMP/p" --state-dir "$RACE_STATE" slot list --json | python3 -I -c 'import json,sys; print(len(json.load(sys.stdin)))')"
-"$CAI" --vendors "$TMP/v" --accounts "$TMP/a" --profiles "$TMP/p" --state-dir "$RACE_STATE" slot release --id "$FIRST_ID" >/dev/null
-AFTER_REL="$("$CAI" --vendors "$TMP/v" --accounts "$TMP/a" --profiles "$TMP/p" --state-dir "$RACE_STATE" slot list --json | python3 -I -c 'import json,sys; print(len(json.load(sys.stdin)))')"
+BEFORE_REL="$("$CAI" --vendors "$TMP/v" --accounts "$TMP/a" --profiles "$TMP/p" --state-dir "$RACE_STATE" quota list --json | python3 -I -c 'import json,sys; print(len(json.load(sys.stdin)))')"
+"$CAI" --vendors "$TMP/v" --accounts "$TMP/a" --profiles "$TMP/p" --state-dir "$RACE_STATE" quota release --id "$FIRST_ID" >/dev/null
+AFTER_REL="$("$CAI" --vendors "$TMP/v" --accounts "$TMP/a" --profiles "$TMP/p" --state-dir "$RACE_STATE" quota list --json | python3 -I -c 'import json,sys; print(len(json.load(sys.stdin)))')"
 test "$AFTER_REL" -eq "$((BEFORE_REL - 1))"
 # Explicit release marks the pool unknown: immediate retake MUST be refused until refreshed.
 if "$CAI" --vendors "$TMP/v" --accounts "$TMP/a" --profiles "$TMP/p" --state-dir "$RACE_STATE" \
-  slot take --pool race-acc/shared --units 10 --holder "repl" --pid "$$" >/dev/null 2>&1; then
+  quota take --pool race-acc/shared --units 10 --holder "repl" --pid "$$" >/dev/null 2>&1; then
   echo "FAIL: slot take succeeded after explicit release without refresh" >&2; exit 1
 fi
-"$CAI" --vendors "$TMP/v" --accounts "$TMP/a" --profiles "$TMP/p" --state-dir "$RACE_STATE" observe --json >/dev/null
+"$CAI" --vendors "$TMP/v" --accounts "$TMP/a" --profiles "$TMP/p" --state-dir "$RACE_STATE" quota --json >/dev/null
 "$CAI" --vendors "$TMP/v" --accounts "$TMP/a" --profiles "$TMP/p" --state-dir "$RACE_STATE" \
-  slot take --pool race-acc/shared --units 10 --holder "repl" --pid "$$" >/dev/null
+  quota take --pool race-acc/shared --units 10 --holder "repl" --pid "$$" >/dev/null
 echo "slot release settlement + observe + retake (declared reserve): ok"
 
 echo "== offline fail-closed stale observation check =="
@@ -677,11 +677,11 @@ cache = {
 open(sys.argv[1], "w").write(json.dumps(cache))
 ' "$TMP/stale_state/observe-cache.json"
 if "$CAI" --vendors "$TMP/v" --accounts "$TMP/a" --profiles "$TMP/p" --state-dir "$TMP/stale_state" \
-  slot take --pool priv-acc/g1 --units 1 --holder h1 --pid "$$" >/dev/null 2>&1; then
+  quota take --pool priv-acc/g1 --units 1 --holder h1 --pid "$$" >/dev/null 2>&1; then
   echo "FAIL: stale observation granted a slot" >&2; exit 1
 fi
 "$CAI" --vendors "$TMP/v" --accounts "$TMP/a" --profiles "$TMP/p" --state-dir "$TMP/stale_state" \
-  order --kind rote --zone private --max-age 3600 --dry-run --json | python3 -I -c '
+  job plan --kind rote --zone private --max-age 3600 --json | python3 -I -c '
 import json, sys
 d = json.load(sys.stdin)
 assert d["decision"]["action"] == "no_eligible", d["decision"]
@@ -715,7 +715,7 @@ cache = {
 open(sys.argv[1], "w").write(json.dumps(cache))
 ' "$TMP/v1_state/observe-cache.json"
 "$CAI" --vendors "$TMP/v" --accounts "$TMP/a" --profiles "$TMP/p" --state-dir "$TMP/v1_state" \
-  observe --max-age 3600 --json | python3 -I -c '
+  quota --max-age 3600 --json | python3 -I -c '
 import json, sys
 raw = sys.stdin.read()
 assert "legacy-secret-label" not in raw, raw
@@ -729,10 +729,10 @@ assert disk["schema_version"] == 2, disk
 print("legacy v1 cache discarded + v2 read-out derivation: ok")
 ' "$TMP/v1_state/observe-cache.json"
 
-echo "== offline cai order --dry-run checks =="
+echo "== offline cai job plan checks =="
 # Exclude-maker must reject routed pool `free-acc/auto`.
 "$CAI" --vendors "$TMP/v" --accounts "$TMP/a" --profiles "$TMP/p" --state-dir "$TMP/state" \
-  order --kind rote --zone public --exclude-maker alpha --dry-run --json | python3 -I -c '
+  job plan --kind rote --zone public --exclude-maker alpha --json | python3 -I -c '
 import json, sys
 d = json.load(sys.stdin)
 assert not any(o["routed_maker"] for o in d["eligible_offers"]), d["eligible_offers"]
@@ -742,7 +742,7 @@ print("exclude-maker routed rejection: ok")
 
 # this-tier-wait with private zone and alpha excluded -> no_eligible.
 "$CAI" --vendors "$TMP/v" --accounts "$TMP/a" --profiles "$TMP/p" --state-dir "$TMP/state" \
-  order --kind rote --zone private --type this-tier-wait --exclude-maker alpha --dry-run --json | python3 -I -c '
+  job plan --kind rote --zone private --type this-tier-wait --exclude-maker alpha --json | python3 -I -c '
 import json, sys
 d = json.load(sys.stdin)
 assert d["decision"]["action"] == "no_eligible", d["decision"]
@@ -775,7 +775,7 @@ cache = {
 open(sys.argv[1], "w").write(json.dumps(cache))
 ' "$TMP/wait_state/observe-cache.json"
 "$CAI" --vendors "$TMP/v" --accounts "$TMP/a" --profiles "$TMP/p" --state-dir "$TMP/wait_state" \
-  order --kind rote --zone private --type deadline-then-upgrade --deadline 2020-01-01T00:00:00Z --max-age 900 --dry-run --json | python3 -I -c '
+  job plan --kind rote --zone private --type deadline-then-upgrade --deadline 2020-01-01T00:00:00Z --max-age 900 --json | python3 -I -c '
 import json, sys
 d = json.load(sys.stdin)
 assert d["decision"]["action"] == "upgrade", d["decision"]
@@ -783,7 +783,7 @@ assert d["decision"]["to_tier"] == "standard", d["decision"]
 print("order deadline-then-upgrade (upgrade): ok")
 '
 "$CAI" --vendors "$TMP/v" --accounts "$TMP/a" --profiles "$TMP/p" --state-dir "$TMP/wait_state" \
-  order --kind rote --zone private --type deadline-then-upgrade --deadline 2030-12-28T00:00:00Z --max-age 900 --dry-run --json | python3 -I -c '
+  job plan --kind rote --zone private --type deadline-then-upgrade --deadline 2030-12-28T00:00:00Z --max-age 900 --json | python3 -I -c '
 import json, sys
 d = json.load(sys.stdin)
 assert d["decision"]["action"] == "wait", d["decision"]
@@ -792,7 +792,7 @@ print("order deadline-then-upgrade (wait): ok")
 
 # Price limit free-only must pick free-acc/auto (unmetered pool).
 "$CAI" --vendors "$TMP/v" --accounts "$TMP/a" --profiles "$TMP/p" --state-dir "$TMP/state" \
-  order --kind rote --zone public --price-limit free-only --dry-run --json | python3 -I -c '
+  job plan --kind rote --zone public --price-limit free-only --json | python3 -I -c '
 import json, sys
 d = json.load(sys.stdin)
 assert d["chosen_offer"]["account"] == "free-acc", d
@@ -800,13 +800,13 @@ assert d["planned_slot"]["allowed"] is True
 print("price-limit free-only (unmetered): ok")
 '
 
-echo "== offline cai run check (429 structured error + no free text + step-up + pinned gate) =="
+echo "== offline cai job climb check (429 structured error + no free text + step-up + pinned gate) =="
 printf "SECRET_BRIEF_TOKEN_ABC: Fix src/lib.rs so cargo test passes.\n" >"$TMP/brief.txt"
 cp -r "$ROOT/cases/rote-fix-duration/crate" "$TMP/w1"
 GATE="printf '%s\n' '7525744b8b25c67c71f3a437c70003e658a97f89d6bcbd87133c01718f6615ef  Cargo.toml' '05dd763187f73d821b9af473c8d53ba1976afc34abb5891e3f596c7d40cbe978  tests/duration.rs' | sha256sum -c --status && cargo test --offline --test duration --quiet"
 RUNS="$TMP/runs.jsonl"
 RUN_OUT="$(CAI_PATH="$TMP/bin" "$CAI" --vendors "$TMP/v" --accounts "$TMP/a" --profiles "$TMP/p" --harnesses-dir "$TMP/h/cards" --state-dir "$TMP/state" \
-  run --zone public --no-cage --kind rote --brief "$TMP/brief.txt" --gate "$GATE" --dir "$TMP/w1" --runs "$RUNS" --max-age 900 --timeout 2 --order-id o-proof-1)"
+  job climb --zone public --no-cage --kind rote --brief "$TMP/brief.txt" --gate "$GATE" --dir "$TMP/w1" --runs "$RUNS" --max-age 900 --timeout 2 --order-id o-proof-1)"
 printf '%s\n' "$RUN_OUT"
 
 python3 -I -c '
@@ -838,7 +838,7 @@ assert rows[3]["winner"] is True and rows[3]["tokens_in"] == 10, rows[3]
 print("run step-up (429, gate fail, hang timeout), journal fields, pinned gate: ok")
 ' "$RUNS" "$RUN_OUT"
 
-echo "== offline cai eval quota admission check (exhausted pool refused, funded pool runs) =="
+echo "== offline cai test run quota admission check (exhausted pool refused, funded pool runs) =="
 mkdir -p "$TMP/cases/eval-smoke"
 cat >"$TMP/cases/eval-smoke/case.toml" <<'EOF'
 title = "Eval smoke"
@@ -853,14 +853,14 @@ EVAL_RES="$TMP/eval-results.jsonl"
 # priv-acc/g2 has 0% left -> eval MUST refuse m-strong (exit 2) without writing results.
 if CAI_PATH="$TMP/bin" "$CAI" --vendors "$TMP/v" --accounts "$TMP/a" --profiles "$TMP/p" \
   --cases "$TMP/cases" --harnesses-dir "$TMP/h/cards" --state-dir "$TMP/state" \
-  eval --no-cage --account priv-acc --model m-strong --case eval-smoke --results "$EVAL_RES" >/dev/null 2>&1; then
+  test run --no-cage --account priv-acc --model m-strong --case eval-smoke --results "$EVAL_RES" >/dev/null 2>&1; then
   echo "FAIL: eval ran on exhausted pool priv-acc/g2" >&2; exit 1
 fi
 test ! -f "$EVAL_RES"
 # priv-acc/g1 has 50% left (reserve 20%) -> eval MUST run m-fast and succeed.
 CAI_PATH="$TMP/bin" "$CAI" --vendors "$TMP/v" --accounts "$TMP/a" --profiles "$TMP/p" \
   --cases "$TMP/cases" --harnesses-dir "$TMP/h/cards" --state-dir "$TMP/state" \
-  eval --no-cage --account priv-acc --model m-fast --case eval-smoke --results "$EVAL_RES"
+  test run --no-cage --account priv-acc --model m-fast --case eval-smoke --results "$EVAL_RES"
 python3 -I -c '
 import json, sys
 rows = [json.loads(l) for l in open(sys.argv[1]).read().splitlines() if l.strip()]
@@ -868,28 +868,28 @@ assert len(rows) == 1 and rows[0]["pass"] is True and rows[0]["model"] == "m-fas
 print("eval quota admission & protected reserve enforcement: ok")
 ' "$EVAL_RES"
 
-echo "== offline cai verdict + outcome + report join (cost per landed order, rounds) =="
+echo "== offline cai result add + report join (cost per landed order, rounds) =="
 EVENTS="$TMP/events.jsonl"
 SLICE_ID="$(printf '%s\n' "$RUN_OUT" | python3 -I -c 'import sys; print(sys.stdin.readline().split()[3])')"
 REQUEST_ID="$(printf '%s\n' "$RUN_OUT" | python3 -I -c 'import sys; print(sys.stdin.readline().split()[5])')"
 BASE_COMMIT="1111111111111111111111111111111111111111"
 TIP_COMMIT="2222222222222222222222222222222222222222"
 LANDED_COMMIT="3333333333333333333333333333333333333333"
-"$CAI" verdict o-proof-1 FIX --by reviewer@git.example.org --slice-id "$SLICE_ID" --request-id "$REQUEST_ID" \
+"$CAI" result add --order-id o-proof-1 --verdict FIX --by reviewer@git.example.org --slice-id "$SLICE_ID" --request-id "$REQUEST_ID" \
   --base "$BASE_COMMIT" --tip "$TIP_COMMIT" --maker beta --session-id s-proof-1 --events "$EVENTS"
-"$CAI" verdict o-proof-1 LAND --by reviewer@git.example.org --slice-id "$SLICE_ID" --request-id "$REQUEST_ID" \
+"$CAI" result add --order-id o-proof-1 --verdict LAND --by reviewer@git.example.org --slice-id "$SLICE_ID" --request-id "$REQUEST_ID" \
   --base "$BASE_COMMIT" --tip "$TIP_COMMIT" --maker beta --session-id s-proof-2 --events "$EVENTS"
-if "$CAI" verdict o-proof-1 MAYBE --by reviewer@git.example.org --slice-id "$SLICE_ID" --request-id "$REQUEST_ID" --events "$EVENTS" >/dev/null 2>&1; then
+if "$CAI" result add --order-id o-proof-1 --verdict MAYBE --by reviewer@git.example.org --slice-id "$SLICE_ID" --request-id "$REQUEST_ID" --events "$EVENTS" >/dev/null 2>&1; then
   echo "FAIL: invalid verdict accepted" >&2; exit 1
 fi
 printf '{"version":1,"order_id":"o-proof-1","slice_id":"%s","request_id":"%s","landed_commit":"%s"}\n' \
-  "$SLICE_ID" "$REQUEST_ID" "$LANDED_COMMIT" | "$CAI" outcome --events "$EVENTS"
-REPORT_OUT="$("$CAI" report --runs "$RUNS" --results "$TMP/none.jsonl" --events "$EVENTS")"
+  "$SLICE_ID" "$REQUEST_ID" "$LANDED_COMMIT" | "$CAI" result add --events "$EVENTS"
+REPORT_OUT="$("$CAI" result report --runs "$RUNS" --results "$TMP/none.jsonl" --events "$EVENTS")"
 printf '%s\n' "$REPORT_OUT"
 printf '%s' "$REPORT_OUT" | python3 -I -c '
 import sys
 out = sys.stdin.read()
-assert "cost/pass" in out and "cost/landed" in out and "rounds/order" in out, out
+assert "list $/pass" in out and "list $/landed" in out and "rounds/order" in out, out
 # Offer rows only; the last two columns are `landed` and `rounds/order`.
 rows = [r for r in (l.split() for l in out.splitlines()) if len(r) > 3 and r[2].count("/") >= 2]
 assert len(rows) == 4, out
@@ -905,7 +905,7 @@ python3 -I -c '
 import sys
 sys.path.insert(0, ".")
 ' 
-"$CAI" report --runs "$RUNS" --results "$TMP/none.jsonl" --events "$EVENTS" >/dev/null
+"$CAI" result report --runs "$RUNS" --results "$TMP/none.jsonl" --events "$EVENTS" >/dev/null
 
 echo "== offline busy lane skipped, not queued (lanes=1 free pool) =="
 # Background run occupies the free-acc/auto/run-ok lane via mock-hang-offer: use kind rote tier fast
@@ -930,12 +930,12 @@ EOF
 # busy kind must be declared in kinds.toml vocab? proof fixture has no kinds.toml -> catalog skips vocab check when empty.
 BUSY_RUNS="$TMP/busy-runs.jsonl"
 CAI_PATH="$TMP/bin" "$CAI" --vendors "$TMP/v" --accounts "$TMP/a" --profiles "$TMP/p" --harnesses-dir "$TMP/h/cards" --state-dir "$TMP/state" \
-  run --zone public --no-cage --kind busy --brief "$TMP/brief.txt" --gate "true" --dir "$TMP/w2" --runs "$BUSY_RUNS" --timeout 6 &
+  job climb --zone public --no-cage --kind busy --brief "$TMP/brief.txt" --gate "true" --dir "$TMP/w2" --runs "$BUSY_RUNS" --timeout 6 &
 BG_PID=$!
 sleep 2
 FG_RUNS="$TMP/busy-fg.jsonl"
 CAI_PATH="$TMP/bin" "$CAI" --vendors "$TMP/v" --accounts "$TMP/a" --profiles "$TMP/p" --harnesses-dir "$TMP/h/cards" --state-dir "$TMP/state" \
-  run --zone public --no-cage --kind busy --brief "$TMP/brief.txt" --gate "true" --dir "$TMP/w3" --runs "$FG_RUNS" --timeout 20 --order-id o-busy-fg
+  job climb --zone public --no-cage --kind busy --brief "$TMP/brief.txt" --gate "true" --dir "$TMP/w3" --runs "$FG_RUNS" --timeout 20 --order-id o-busy-fg
 wait "$BG_PID"
 python3 -I -c '
 import json, sys
@@ -970,7 +970,7 @@ cache = {
 open(sys.argv[1], "w").write(json.dumps(cache))
 ' "$NM_STATE/observe-cache.json"
 CAI_PATH="$TMP/bin" "$CAI" --vendors "$TMP/v" --accounts "$TMP/a" --profiles "$TMP/p" --harnesses-dir "$TMP/h/cards" --state-dir "$NM_STATE" \
-  run --zone public --no-cage --kind rote --tier standard --not-maker alpha --max-age 900 --brief "$TMP/brief.txt" --gate "true" --dir "$TMP/w3" --runs "$NM_RUNS" --timeout 5 --order-id o-nm
+  job climb --zone public --no-cage --kind rote --tier standard --not-maker alpha --max-age 900 --brief "$TMP/brief.txt" --gate "true" --dir "$TMP/w3" --runs "$NM_RUNS" --timeout 5 --order-id o-nm
 python3 -I -c '
 import json, sys
 rows = [r for r in (json.loads(l) for l in open(sys.argv[1]).read().splitlines() if l.strip()) if not r.get("inflight")]
@@ -980,6 +980,6 @@ assert rows[-1]["pass"] is True, rows
 print(f"not-maker reviewer order ran {len(rows)} attempt(s), never maker alpha: ok")
 ' "$NM_RUNS"
 
-echo "== offline cai report (attempt-1 first-pass rate) =="
-"$CAI" report --runs "$RUNS" --results "$TMP/none.jsonl"
+echo "== offline cai result report (attempt-1 first-pass rate) =="
+"$CAI" result report --runs "$RUNS" --results "$TMP/none.jsonl"
 echo "proof/run.sh: ok"

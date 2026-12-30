@@ -11,7 +11,7 @@ fn cai_import_prints_valid_jsonl_matching_library() {
     let fetched_at = "2030-12-20T00:00:00Z";
 
     let output = Command::new(env!("CARGO_BIN_EXE_cai"))
-        .args(["import"])
+        .args(["admin", "import"])
         .arg(&md_path)
         .arg(&lt_path)
         .arg(fetched_at)
@@ -48,7 +48,7 @@ fn cai_import_fails_on_invalid_json() {
     std::fs::write(&ok, "{}").unwrap();
 
     let output = Command::new(env!("CARGO_BIN_EXE_cai"))
-        .args(["import"])
+        .args(["admin", "import"])
         .arg(&bad)
         .arg(&ok)
         .arg("2030-12-20T00:00:00Z")

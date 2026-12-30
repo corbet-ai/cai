@@ -1,10 +1,10 @@
-//! `cai job`: take one job-request file, run it, write one result file.
+//! `cai job`: take one order, run it, hand back one result.
 //!
-//! Nothing is started before all checks pass: the request is validated
-//! against the work-contract schema, paid work and repository work are
-//! refused with a `no_offer` result, and every input file is opened without
-//! following a symlink below the request directory, hash-checked, and
-//! copied. Only then is a harness started, always through the cage.
+//! The order is a job-request file of the work contract, or a few flags made into the same request
+//! ([`crate::ask`]). Nothing is started before all checks pass: the request is validated against
+//! the work-contract schema, paid work and repository work are refused with a `no_offer` result,
+//! and every file a request names is opened without following a symlink below the request
+//! directory, hash-checked, and copied. Only then is a harness started, always through the cage.
 //!
 //! A result that is not `completed` always carries a `reason`, the same line that
 //! goes to stderr: whoever sent the order reads the result file, not our output.
@@ -29,6 +29,7 @@ use crate::approval::{
     ApprovalUrl, JobPriceLimit, WantedFile, format_microusd_to_usd, load_wanted_file,
     parse_usd_to_microusd,
 };
+use crate::ask::{Ask, Files, InputFile};
 use crate::job_files::{Folders, Want};
 use crate::run::AttemptOutcome;
 
@@ -37,12 +38,22 @@ use crate::run::AttemptOutcome;
 /// to twenty seconds each.
 const READING_SECS: u64 = 60;
 
+/// Where the order of a job comes from.
+pub enum JobOrder {
+    /// A request file of the work contract.
+    File(PathBuf),
+    /// Flags, made into the same request.
+    Asked(Box<Ask>),
+}
+
 /// Settings for `cai job` passed from `main.rs`.
 pub struct JobArgs {
-    pub request: PathBuf,
-    pub out: PathBuf,
+    pub order: JobOrder,
+    /// The folder the result goes to. `None`: the answer is printed, and nothing else is kept but
+    /// the lines in the journal.
+    pub out: Option<PathBuf>,
     pub cage: PathBuf,
-    /// Journal of every attempt, the same file `cai run` writes.
+    /// Journal of every attempt, the same file `cai job climb` writes.
     pub runs: PathBuf,
     /// Optional JSON file describing `wanted`, `max_calls`, and `max_rounds` for paid approvals.
     pub wanted: Option<PathBuf>,
@@ -156,6 +167,7 @@ struct JobRequest {
     exclude_makers: Vec<String>,
     brief_path: String,
     brief_sha256: String,
+    /// Path, hash, media type and role of each.
     inputs: Vec<(String, String, String, String)>,
     has_workspace: bool,
     has_repository: bool,
@@ -329,11 +341,68 @@ fn limits_of<'s>(
         .map(|s| &s.limits)
 }
 
+/// The order with its files, checked against the contract. Files are read once and what was
+/// checked is what the model gets. A refusal leaves nothing behind, so the same order can be given
+/// again.
+fn take(order: JobOrder, job_id: &str) -> Result<(JobRequest, Files)> {
+    let (request, asked) = match order {
+        JobOrder::File(path) => {
+            let raw =
+                std::fs::read(&path).with_context(|| format!("cannot read {}", path.display()))?;
+            let request: Value = serde_json::from_slice(&raw).context("request is not JSON")?;
+            (request, Err(path))
+        }
+        JobOrder::Asked(ask) => {
+            let (request, files) = ask.request(job_id)?;
+            (request, Ok(files))
+        }
+    };
+    let faults = caic::work_contract::faults("job-request", &request)?;
+    if !faults.is_empty() {
+        bail!("the order is not valid:\n  {}", faults.join("\n  "));
+    }
+    let request = parse_request(&request)?;
+    let files = match asked {
+        Ok(files) => files,
+        Err(path) => files_of(&request, &path)?,
+    };
+    Ok((request, files))
+}
+
+/// The files a request names, each compared with its hash.
+fn files_of(request: &JobRequest, file: &Path) -> Result<Files> {
+    let folder = match file.parent() {
+        Some(folder) if !folder.as_os_str().is_empty() => folder,
+        _ => Path::new("."),
+    };
+    let checked = |rel: &Path, want: &str| -> Result<Vec<u8>> {
+        let bytes = read_no_link(folder, rel)?;
+        if sha256_hex(&bytes) != want {
+            bail!("sha256 of {rel:?} does not match the request");
+        }
+        Ok(bytes)
+    };
+    let brief = checked(Path::new(&request.brief_path), &request.brief_sha256)?;
+    // The contract: the brief is relative to the request, the inputs to the directory of the brief.
+    let beside = Path::new(&request.brief_path)
+        .parent()
+        .unwrap_or(Path::new(""));
+    let inputs = request
+        .inputs
+        .iter()
+        .map(|(path, sha, media, role)| {
+            let bytes = checked(&beside.join(path), sha)?;
+            Ok((path.clone(), media.clone(), role.clone(), bytes))
+        })
+        .collect::<Result<Vec<InputFile>>>()?;
+    Ok(Files { brief, inputs })
+}
+
 /// Run one job. Exit 0 completed, 1 a result was written with anything else,
 /// 2 a refused request (no result).
 pub fn run(args: JobArgs) -> Result<ExitCode> {
     let JobArgs {
-        request,
+        order,
         out,
         cage,
         runs,
@@ -352,45 +421,34 @@ pub fn run(args: JobArgs) -> Result<ExitCode> {
         return Ok(ExitCode::from(2));
     }
 
-    if out.exists() {
-        eprintln!(
-            "cai job: output directory already exists: {}",
-            out.display()
-        );
-        return Ok(ExitCode::from(2));
-    }
+    // Without a folder for the result the work still needs one; it goes when the job is over.
+    let mut passing = None;
+    let out = match out {
+        Some(out) if out.exists() => {
+            eprintln!(
+                "cai job: output directory already exists: {}",
+                out.display()
+            );
+            return Ok(ExitCode::from(2));
+        }
+        Some(out) => out,
+        None => {
+            let folder = tempfile::Builder::new()
+                .prefix("cai-job-")
+                .tempdir()
+                .context("cannot create a folder to work in")?;
+            passing.insert(folder).path().join("job")
+        }
+    };
 
-    let raw = match std::fs::read(&request) {
-        Ok(b) => b,
-        Err(e) => {
-            eprintln!("cai job: cannot read {}: {e}", request.display());
-            return Ok(ExitCode::from(2));
-        }
-    };
-    let value: Value = match serde_json::from_slice(&raw) {
-        Ok(v) => v,
-        Err(e) => {
-            eprintln!("cai job: request is not JSON: {e}");
-            return Ok(ExitCode::from(2));
-        }
-    };
-    let (_, schema) = caic::work_contract::SCHEMAS
-        .iter()
-        .find(|(name, _)| *name == "job-request")
-        .expect("job-request schema is known");
-    let validator = caic::work_contract::validator(schema)?;
-    if !validator.is_valid(&value) {
-        eprintln!("cai job: request does not validate against the job-request schema");
-        return Ok(ExitCode::from(2));
-    }
-    let req = match parse_request(&value) {
-        Ok(r) => r,
+    let job_id = order_id;
+    let (req, files) = match take(order, &job_id) {
+        Ok(taken) => taken,
         Err(e) => {
             eprintln!("cai job: {e:#}");
             return Ok(ExitCode::from(2));
         }
     };
-    let job_id = order_id.clone();
 
     // Validate optional --wanted FILE and deadline before creating the output directory.
     let wanted_file = match wanted {
@@ -435,41 +493,6 @@ pub fn run(args: JobArgs) -> Result<ExitCode> {
         None
     };
 
-    // Files: read once and compare the hash; those same bytes are written below. A refusal leaves
-    // nothing behind, so the same request can be sent again to the same directory.
-    let req_dir = request
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| PathBuf::from("."));
-    // The brief first, so a wrong hash or a link refuses before anything runs.
-    let read_checked = |rel: &Path, want: &str| -> Result<Vec<u8>> {
-        let bytes = read_no_link(&req_dir, rel)?;
-        if sha256_hex(&bytes) != want {
-            bail!("sha256 of {rel:?} does not match the request");
-        }
-        Ok(bytes)
-    };
-    let brief_bytes = match read_checked(Path::new(&req.brief_path), &req.brief_sha256) {
-        Ok(b) => b,
-        Err(e) => {
-            eprintln!("cai job: {e:#}");
-            return Ok(ExitCode::from(2));
-        }
-    };
-    let mut input_bytes: Vec<(String, String, String, Vec<u8>)> = Vec::new();
-    // The contract: the brief is relative to the request, the inputs to the directory of the brief.
-    let brief_dir = Path::new(&req.brief_path).parent().unwrap_or(Path::new(""));
-    for (path, sha, media, role) in &req.inputs {
-        match read_checked(&brief_dir.join(path), sha) {
-            Ok(b) => input_bytes.push((path.clone(), media.clone(), role.clone(), b)),
-            Err(e) => {
-                eprintln!("cai job: {e:#}");
-                return Ok(ExitCode::from(2));
-            }
-        }
-    }
-
     // From here the output directory exists and a result can be written.
     if let Err(e) = create_dir_0700(&out) {
         eprintln!("cai job: {e:#}");
@@ -478,12 +501,26 @@ pub fn run(args: JobArgs) -> Result<ExitCode> {
 
     let finish = |result: &Value| -> Result<ExitCode> {
         write_result(&out, result).map_err(|e| anyhow::anyhow!("{e:#}"))?;
-        let code = if result.get("execution").and_then(Value::as_str) == Some("completed") {
-            0
-        } else {
-            1
-        };
-        Ok(ExitCode::from(code))
+        if result.get("execution").and_then(Value::as_str) != Some("completed") {
+            return Ok(ExitCode::from(1));
+        }
+        if passing.is_some() {
+            // The result goes with its folder: what of it is worth keeping is said here.
+            let said = |field: &str| result.get(field).and_then(Value::as_str).unwrap_or("?");
+            let answer = std::fs::read(out.join("answer.txt")).context("the answer is gone")?;
+            let mut stdout = std::io::stdout().lock();
+            stdout.write_all(&answer)?;
+            if !answer.ends_with(b"\n") {
+                stdout.write_all(b"\n")?;
+            }
+            stdout.flush()?;
+            eprintln!(
+                "cai job: answered by {} (request {})",
+                said("model"),
+                said("request_id")
+            );
+        }
+        Ok(ExitCode::SUCCESS)
     };
     let no_offer = |why: &str| not_completed(&req, &job_id, "no_offer", "none", why);
 
@@ -557,10 +594,10 @@ pub fn run(args: JobArgs) -> Result<ExitCode> {
         }
     }
 
-    let mut brief_for_model = String::from_utf8_lossy(&brief_bytes).into_owned();
-    if !input_bytes.is_empty() {
+    let mut brief_for_model = String::from_utf8_lossy(&files.brief).into_owned();
+    if !files.inputs.is_empty() {
         brief_for_model.push_str("\n\nInputs:\n");
-        for (path, _media, role, _bytes) in &input_bytes {
+        for (path, _media, role, _bytes) in &files.inputs {
             brief_for_model.push_str(&format!("- inputs/{path} ({role})\n"));
         }
     }
@@ -569,14 +606,11 @@ pub fn run(args: JobArgs) -> Result<ExitCode> {
     } else if let Some(seed) = req.seed {
         brief_for_model.push_str(&format!("\n\nSeed: {seed}\n"));
     }
-    let paid_inputs = if approval_url.is_some() {
-        Some(input_bytes.clone())
-    } else {
-        None
-    };
+    let paid_inputs = approval_url.is_some().then(|| files.inputs.clone());
     let mut folders = Folders::new(
         out.clone(),
-        input_bytes
+        files
+            .inputs
             .into_iter()
             .map(|(path, _media, _role, bytes)| (path, bytes))
             .collect(),
