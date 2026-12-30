@@ -4,22 +4,28 @@
 //! - Structured errors (`ErrorInfo`) only: never write free text from a harness, observer, or
 //!   model into JSONL logs or stdout.
 //! - Honors the matcher's `Decision` strictly (`Wait` and `NoEligible` never launch another tier).
-//! - Single admission gate for EVERY harness launch (`cai run` AND `cai eval`): observe, match,
-//!   then atomically reserve EVERY pool on the offer under `state.lock` (where `cai-s` reads the
-//!   newest balance directly from `observe-cache.json`, checks age, subtracts active reservations,
-//!   and checks the declared reserve), then start the harness.
+//! - Single admission gate for EVERY harness launch (`cai run` AND `cai eval`): ask whether the
+//!   offer can be started here ([`crate::start`]), observe its pools, match, then atomically
+//!   reserve EVERY pool on the offer under `state.lock` (where `cai-s` reads the newest balance
+//!   directly from `observe-cache.json`, checks age, subtracts active reservations, and checks
+//!   the declared reserve), then start the harness.
+//! - A quota is read for a candidate whose turn has come, never for all of them beforehand: one
+//!   plan's own command takes up to twenty seconds, and most orders end at the first offer.
 //! - Once a harness was started, settlement is ONE step under `state.lock`: publish the refreshed
 //!   balance OR mark every consumed pool unknown, and ONLY THEN release the reservation(s). If
-//!   neither can be written, the command exits non-zero and the reservation stays.
+//!   neither can be written, the command exits non-zero and the reservation stays. Where nothing
+//!   ran, nothing was drawn: the slots are given back and the last reading still holds.
+//! - A gate runs what the harness wrote, so with a cage it runs in the cage as well.
 
+use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use cai_m::{
-    BriefVia, Catalog, Decision, Offer, Order, OrderType, PriceLimit, SkippedOffer, Zone,
-    match_order_excluding_access, match_target_offer, offer_key_of,
+    BriefVia, Catalog, Decision, KindProfile, Offer, Order, OrderType, PriceLimit, Site,
+    SkippedOffer, Zone, match_first, match_target, offer_key_of,
 };
 use caib::case::Case;
 use caib::eval::{self, Record as EvalRecord, write_brief_file};
@@ -33,10 +39,62 @@ use caio::{PoolObservation, PoolTarget};
 use cais::{DeclaredPool, HolderProcess, Ledger, TakeManyOutcome, TakeRequest};
 use caiu::{RunRecord, append};
 
+use crate::start::{Refusal, Start, Starter};
+
 /// Root-side `GateRunner` for `cai-b` gates: converts the plain-data `RunSpec`/`RunOutcome`
 /// seam field-for-field to and from `caih::proc` and delegates execution to it, so `cai-b`
 /// never names a process-runner type.
-struct ProcGateRunner;
+///
+/// A gate builds and tests what the harness wrote, so it runs code of the model. With a cage
+/// around the harness it goes into the same cage, as `PROGRAM <working directory> sh -c <gate>`:
+/// outside, that code would get every right of the account one step after it was held.
+struct ProcGateRunner<'c> {
+    cage: Option<&'c Path>,
+}
+
+/// One gate as it is started: the caller's command, inside the cage where there is one.
+struct GateStart {
+    argv: Vec<String>,
+    env: Vec<(String, String)>,
+    refusal: Option<Refusal>,
+}
+
+impl ProcGateRunner<'_> {
+    fn prepare(&self, spec: &RunSpec<'_>) -> Result<GateStart> {
+        let mut start = GateStart {
+            argv: spec.argv.to_vec(),
+            env: spec.env.to_vec(),
+            refusal: None,
+        };
+        if let Some(cage) = self.cage {
+            let dir = spec.cwd.context("a gate in a cage needs its folder")?;
+            let refusal = Refusal::new()?;
+            start.env.push(refusal.env());
+            start.refusal = Some(refusal);
+            start.argv.splice(0..0, in_cage(cage, dir));
+        }
+        Ok(start)
+    }
+}
+
+impl GateStart {
+    fn run(&self, spec: &RunSpec<'_>) -> Result<HarnessOutcome> {
+        let done = proc::run_guarded(&Spec {
+            argv: &self.argv,
+            env: &self.env,
+            ..proc_spec(spec)
+        })?;
+        match self.refusal.as_ref().and_then(Refusal::read) {
+            Some(why) => bail!("the cage refused the gate: {why}"),
+            None => Ok(done),
+        }
+    }
+}
+
+/// What stands in front of a command that runs in a cage.
+fn in_cage(cage: &Path, dir: &Path) -> [String; 2] {
+    [cage, dir].map(|path| path.to_string_lossy().into_owned())
+}
 
 fn proc_spec<'a>(spec: &'a RunSpec<'a>) -> Spec<'a> {
     Spec {
@@ -73,9 +131,9 @@ fn offer_view(offer: &Offer) -> OfferView {
     }
 }
 
-impl GateRunner for ProcGateRunner {
+impl GateRunner for ProcGateRunner<'_> {
     fn run(&self, spec: &RunSpec<'_>) -> anyhow::Result<RunOutcome> {
-        Ok(match proc::run_guarded(&proc_spec(spec))? {
+        Ok(match self.prepare(spec)?.run(spec)? {
             HarnessOutcome::Completed(out) => out,
             HarnessOutcome::Interrupted { seconds, .. } => RunOutcome {
                 code: None,
@@ -88,7 +146,7 @@ impl GateRunner for ProcGateRunner {
     }
 
     fn run_guarded(&self, spec: &RunSpec<'_>) -> anyhow::Result<RunCompletion> {
-        Ok(match proc::run_guarded(&proc_spec(spec))? {
+        Ok(match self.prepare(spec)?.run(spec)? {
             HarnessOutcome::Completed(out) => RunCompletion::Completed(out),
             HarnessOutcome::Interrupted { signal, seconds } => {
                 RunCompletion::Interrupted { signal, seconds }
@@ -195,14 +253,25 @@ pub struct RunOptions {
     pub wait_max_secs: u64,
     /// Launcher NAME -> directory (local config); launchers are found here, then on PATH.
     pub launcher_dirs: std::collections::BTreeMap<String, PathBuf>,
-    /// Cage program for `cai job`: every harness start is
-    /// `PROGRAM <absolute work dir> <harness argv...>` with the working
-    /// directory set to that work dir. `None` for `cai run` (unchanged).
+    /// Cage program: every harness start is `PROGRAM <absolute work dir> <harness argv...>` with
+    /// the working directory set to that work dir, and the gate goes the same way. `None` only
+    /// where the caller said so in words (`--no-cage`); `cai job` always has one.
     pub cage: Option<PathBuf>,
     /// Job gate: the answer (parsed response text) is the gate. When set, the
     /// shell gate command is not run; a non-empty trimmed answer passes.
     /// The passing answer text is kept for the caller (see [`AttemptOutcome`]).
     pub answer_gate: bool,
+    /// Who speaks on stderr while the order runs (`cai run`, `cai job`): what is passed over and
+    /// why, and each start. An attempt may take an hour. `None` says nothing.
+    pub progress: Option<&'static str>,
+}
+
+impl RunOptions {
+    fn say(&self, line: &str) {
+        if let Some(who) = self.progress {
+            eprintln!("{who}: {line}");
+        }
+    }
 }
 
 /// Outcome of a declared-pool `cai slot take` operation.
@@ -263,6 +332,15 @@ impl<'a> SlotGuard<'a> {
     fn mark_settled(&mut self) {
         self.settled = true;
     }
+
+    /// Give the slots back without a new reading: nothing was started on them, so nothing was
+    /// drawn from the pools and their last reading still holds. Asking a plan again would cost up
+    /// to twenty seconds for an answer already known.
+    fn give_back(mut self) -> Result<()> {
+        self.ledger.settle_observations(&[], &[], &self.ids)?;
+        self.mark_settled();
+        Ok(())
+    }
 }
 
 impl Drop for SlotGuard<'_> {
@@ -294,6 +372,53 @@ impl fmt::Display for InterruptedError {
 }
 
 impl std::error::Error for InterruptedError {}
+
+/// Leave only `model` among the candidates of a kind. A named model is that model or nothing: the
+/// others are not even looked at.
+pub fn only_model(kind: &mut KindProfile, model: &str) -> Result<(), String> {
+    let mut names: Vec<&str> = Vec::new();
+    for candidate in kind.tiers.iter().flat_map(|t| &t.candidates) {
+        if !names.contains(&candidate.model.as_str()) {
+            names.push(&candidate.model);
+        }
+    }
+    if !names.contains(&model) {
+        return Err(format!(
+            "model {model:?} is not offered for kind {:?}, which has {}",
+            kind.kind,
+            names.join(", ")
+        ));
+    }
+    for tier in &mut kind.tiers {
+        tier.candidates.retain(|c| c.model == model);
+    }
+    Ok(())
+}
+
+/// How an attempt ended, on one line: `PASS  12.0s  gate exit 0`.
+pub fn ended(rec: &RunRecord) -> String {
+    let result = if rec.pass { "PASS" } else { "FAIL" };
+    let line = format!("{result}  {:.1}s", rec.seconds);
+    match (rec.error, rec.gate_exit_code) {
+        (Some(e), _) => format!("{line}  {e}"),
+        (None, Some(code)) => format!("{line}  gate exit {code}"),
+        (None, None) => line,
+    }
+}
+
+/// Why no order of this kind can be served: nobody knows the word, or nobody offers the work.
+pub fn no_such_kind(catalog: &Catalog, kind: &str) -> String {
+    let offered: Vec<&str> = catalog.kinds.keys().map(String::as_str).collect();
+    let what = if catalog.kinds_vocab.iter().any(|k| k.id == kind) {
+        "nothing is offered yet for kind"
+    } else {
+        "unknown kind"
+    };
+    format!(
+        "{what} {kind:?}; there are offers for {}",
+        offered.join(", ")
+    )
+}
 
 /// Returned when an order ends before any harness started: no eligible offer, or the time an
 /// order may wait ran out.
@@ -349,12 +474,15 @@ fn settle_interrupted(ledger: &Ledger, mut guard: SlotGuard<'_>, signal: i32) ->
     }
 }
 
+/// Where a run gets its readings from, and where its slots are settled.
 trait RunBackend {
-    fn initial_obs(&mut self) -> Result<Vec<PoolObservation>>;
-    fn poll_obs(&mut self) -> Result<Vec<PoolObservation>> {
-        self.initial_obs()
-    }
-    fn settle(&mut self, guard: SlotGuard<'_>) -> Result<Vec<PoolObservation>>;
+    /// The newest reading of each of `pools`, as far as there is one. What this run has read
+    /// already is not read again.
+    fn readings(&mut self, pools: &[String]) -> Result<Vec<PoolObservation>>;
+    /// A waiting order looks again, to see a refill: what was read so far no longer counts.
+    fn look_again(&mut self) -> Result<()>;
+    /// Read what the harness drew from, then release its slots.
+    fn settle(&mut self, guard: SlotGuard<'_>) -> Result<()>;
 }
 
 /// Sleep between two polls of a waiting order.
@@ -366,21 +494,71 @@ struct LiveBackend<'a> {
     max_age_secs: u64,
     quota_timeout: Option<u64>,
     repo_root: Option<&'a Path>,
+    /// The readings of this run, by pool.
+    read: HashMap<String, PoolObservation>,
+}
+
+impl<'a> LiveBackend<'a> {
+    fn new(
+        catalog: &Catalog,
+        ledger: &'a Ledger,
+        max_age_secs: u64,
+        quota_timeout: Option<u64>,
+        repo_root: Option<&'a Path>,
+    ) -> Self {
+        Self {
+            ledger,
+            targets: catalog.pool_targets(),
+            max_age_secs,
+            quota_timeout,
+            repo_root,
+            read: HashMap::new(),
+        }
+    }
+
+    fn targets(&self, wanted: impl Fn(&str) -> bool) -> Vec<PoolTarget> {
+        let targets = self.targets.iter();
+        targets.filter(|t| wanted(&t.pool)).cloned().collect()
+    }
+
+    fn keep(&mut self, read: Vec<PoolObservation>) {
+        self.read
+            .extend(read.into_iter().map(|o| (o.pool.clone(), o)));
+    }
 }
 
 impl RunBackend for LiveBackend<'_> {
-    // A waiting order polls to see a refill, so always force a fresh reading.
-    fn poll_obs(&mut self) -> Result<Vec<PoolObservation>> {
-        self.observe(0)
-    }
-    fn initial_obs(&mut self) -> Result<Vec<PoolObservation>> {
-        self.observe(self.max_age_secs)
+    fn readings(&mut self, pools: &[String]) -> Result<Vec<PoolObservation>> {
+        let missing =
+            self.targets(|p| !self.read.contains_key(p) && pools.iter().any(|want| want == p));
+        if !missing.is_empty() {
+            let snap = self.ledger.observe_all(
+                &missing,
+                self.max_age_secs,
+                self.quota_timeout,
+                self.repo_root,
+            )?;
+            self.keep(snap.pools);
+        }
+        Ok(pools
+            .iter()
+            .filter_map(|pool| self.read.get(pool).cloned())
+            .collect())
     }
 
-    fn settle(&mut self, mut guard: SlotGuard<'_>) -> Result<Vec<PoolObservation>> {
+    // From here on no reading of before the wait is good enough, however young it is.
+    fn look_again(&mut self) -> Result<()> {
+        self.read.clear();
+        self.max_age_secs = 0;
+        Ok(())
+    }
+
+    fn settle(&mut self, mut guard: SlotGuard<'_>) -> Result<()> {
         let pool_refs: Vec<&str> = guard.pools.iter().map(String::as_str).collect();
+        // Only what the harness drew from has changed.
+        let drawn = self.targets(|p| pool_refs.contains(&p));
         match self.ledger.settle_refresh(
-            &self.targets,
+            &drawn,
             &pool_refs,
             &guard.ids,
             self.quota_timeout,
@@ -388,7 +566,8 @@ impl RunBackend for LiveBackend<'_> {
         ) {
             Ok(snap) => {
                 guard.mark_settled();
-                Ok(snap.pools)
+                self.keep(snap.pools);
+                Ok(())
             }
             Err(refresh_err) => {
                 let fallback = self.ledger.settle_unknown(&pool_refs, &guard.ids);
@@ -404,22 +583,32 @@ impl RunBackend for LiveBackend<'_> {
     }
 }
 
-impl LiveBackend<'_> {
-    fn observe(&self, max_age_secs: u64) -> Result<Vec<PoolObservation>> {
-        let snap = self.ledger.observe_all(
-            &self.targets,
-            max_age_secs,
-            self.quota_timeout,
-            self.repo_root,
-        )?;
-        Ok(snap.pools)
-    }
-}
-
+/// Readings that come from two functions of the caller, for tests: one for the start, one for
+/// every look after that.
 struct CallbackBackend<'a, F1, F2> {
     ledger: &'a Ledger,
     initial: Option<F1>,
     refresh: F2,
+    read: Vec<PoolObservation>,
+}
+
+impl<'a, F1, F2> CallbackBackend<'a, F1, F2> {
+    fn new(ledger: &'a Ledger, initial: F1, refresh: F2) -> Self {
+        Self {
+            ledger,
+            initial: Some(initial),
+            refresh,
+            read: Vec::new(),
+        }
+    }
+
+    fn publish(&mut self, read: Vec<PoolObservation>) -> Result<()> {
+        if !read.is_empty() {
+            self.ledger.publish_observations(&read)?;
+        }
+        self.read = read;
+        Ok(())
+    }
 }
 
 impl<F1, F2> RunBackend for CallbackBackend<'_, F1, F2>
@@ -427,27 +616,20 @@ where
     F1: FnOnce() -> Result<Vec<PoolObservation>>,
     F2: FnMut(&[&str]) -> Result<Vec<PoolObservation>>,
 {
-    fn initial_obs(&mut self) -> Result<Vec<PoolObservation>> {
-        let f = self
-            .initial
-            .take()
-            .context("initial_obs already consumed")?;
-        let obs = f()?;
-        if !obs.is_empty() {
-            self.ledger.publish_observations(&obs)?;
+    fn readings(&mut self, pools: &[String]) -> Result<Vec<PoolObservation>> {
+        if let Some(initial) = self.initial.take() {
+            self.publish(initial()?)?;
         }
-        Ok(obs)
+        let wanted = |o: &&PoolObservation| pools.contains(&o.pool);
+        Ok(self.read.iter().filter(wanted).cloned().collect())
     }
 
-    fn poll_obs(&mut self) -> Result<Vec<PoolObservation>> {
-        let obs = (self.refresh)(&[])?;
-        if !obs.is_empty() {
-            self.ledger.publish_observations(&obs)?;
-        }
-        Ok(obs)
+    fn look_again(&mut self) -> Result<()> {
+        let read = (self.refresh)(&[])?;
+        self.publish(read)
     }
 
-    fn settle(&mut self, mut guard: SlotGuard<'_>) -> Result<Vec<PoolObservation>> {
+    fn settle(&mut self, mut guard: SlotGuard<'_>) -> Result<()> {
         let pool_refs: Vec<&str> = guard.pools.iter().map(String::as_str).collect();
         // Run refresh callback OUTSIDE state.lock while guard keeps reservations active.
         // If `refresh` panics, `guard`'s Drop runs one-step `settle_unknown` under state.lock.
@@ -458,7 +640,8 @@ where
                     .settle_observations(&new_obs, &pool_refs, &guard.ids);
                 guard.mark_settled();
                 res?;
-                Ok(new_obs)
+                self.read = new_obs;
+                Ok(())
             }
             Err(refresh_err) => {
                 let fallback = self.ledger.settle_unknown(&pool_refs, &guard.ids);
@@ -471,6 +654,24 @@ where
                 }
             }
         }
+    }
+}
+
+/// This machine, as the matcher asks about it: can the offer be started here, and what is left
+/// on its pools.
+struct Here<'h, 'c, B> {
+    starter: &'h Starter<'c>,
+    order: &'h Order,
+    backend: &'h mut B,
+}
+
+impl<B: RunBackend> Site for Here<'_, '_, B> {
+    fn refuses(&mut self, offer: &Offer) -> Option<String> {
+        self.starter.for_order(offer, self.order).err()
+    }
+
+    fn readings(&mut self, pools: &[String]) -> Result<Vec<PoolObservation>> {
+        self.backend.readings(pools)
     }
 }
 
@@ -547,7 +748,12 @@ fn now_secs() -> u64 {
 }
 
 enum SelectedDecision {
-    Run(Box<Offer>, String),
+    Run {
+        offer: Box<Offer>,
+        tier: String,
+        /// What came before it and cannot be used.
+        passed_over: Vec<SkippedOffer>,
+    },
     Wait {
         tier: String,
         earliest_reset_at: Option<String>,
@@ -561,26 +767,30 @@ enum SelectedDecision {
 fn select_offer(
     catalog: &Catalog,
     order: &Order,
-    obs: &[PoolObservation],
+    site: &mut dyn Site,
     ledger: &Ledger,
     skip_keys: &[(String, String)],
     skip_access: &[(String, String, String)],
-    now: u64,
 ) -> Result<SelectedDecision> {
-    let plan =
-        match_order_excluding_access(catalog, order, obs, ledger, now, skip_keys, skip_access)?;
+    let plan = match_first(
+        catalog,
+        order,
+        site,
+        ledger,
+        &now_secs,
+        skip_keys,
+        skip_access,
+    )?;
     match plan.decision {
-        Decision::Take { tier, .. } => {
-            let offer = plan
-                .chosen_offer
-                .context("matcher returned Take without chosen_offer")?;
-            Ok(SelectedDecision::Run(Box::new(offer), tier))
-        }
-        Decision::Upgrade { to_tier, .. } => {
-            let offer = plan
-                .chosen_offer
-                .context("matcher returned Upgrade without chosen_offer")?;
-            Ok(SelectedDecision::Run(Box::new(offer), to_tier))
+        Decision::Take { tier, .. } | Decision::Upgrade { to_tier: tier, .. } => {
+            Ok(SelectedDecision::Run {
+                offer: plan
+                    .chosen_offer
+                    .context("the matcher took an offer without naming it")?
+                    .into(),
+                tier,
+                passed_over: plan.skipped,
+            })
         }
         Decision::Wait {
             tier,
@@ -589,21 +799,19 @@ fn select_offer(
         } => Ok(SelectedDecision::Wait {
             tier,
             earliest_reset_at,
-            reason: with_skipped(reason, &plan.skipped),
+            reason: with_skipped(reason, plan.skipped),
         }),
         Decision::NoEligible { reason } => Ok(SelectedDecision::NoEligible {
-            reason: with_skipped(reason, &plan.skipped),
+            reason: with_skipped(reason, plan.skipped),
         }),
     }
 }
 
 /// `reason` and what spoke against each offer: without it "no eligible offer" leaves open whether
 /// a quota is used up, an account is switched off or nothing was ever declared.
-fn with_skipped(reason: String, skipped: &[SkippedOffer]) -> String {
-    let each: Vec<String> = skipped
-        .iter()
-        .map(|s| format!("{}/{}: {}", s.account, s.model, s.reason))
-        .collect();
+fn with_skipped(reason: String, mut skipped: Vec<SkippedOffer>) -> String {
+    skipped.retain(|offer| !was_tried(offer));
+    let each = by_reason(&skipped);
     if each.is_empty() {
         reason
     } else {
@@ -611,9 +819,35 @@ fn with_skipped(reason: String, skipped: &[SkippedOffer]) -> String {
     }
 }
 
+/// Whether the matcher left an offer out because this order has tried it. What came of that is
+/// said elsewhere.
+fn was_tried(offer: &SkippedOffer) -> bool {
+    offer.reason.starts_with("already attempted")
+}
+
+/// What spoke against the offers, each reason once and behind the offers it is about: a kind has
+/// a dozen candidates, and often one reason for half of them.
+pub(crate) fn by_reason(skipped: &[SkippedOffer]) -> Vec<String> {
+    let mut reasons: Vec<(&str, Vec<String>)> = Vec::new();
+    for offer in skipped {
+        let name = format!("{}/{}", offer.account, offer.model);
+        match reasons.iter_mut().find(|(why, _)| *why == offer.reason) {
+            // The same offer may stand on two tiers.
+            Some((_, names)) if names.contains(&name) => {}
+            Some((_, names)) => names.push(name),
+            None => reasons.push((&offer.reason, vec![name])),
+        }
+    }
+    reasons
+        .into_iter()
+        .map(|(why, names)| format!("{}: {why}", names.join(", ")))
+        .collect()
+}
+
 struct AttemptCtx<'a> {
     brief_path: &'a Path,
     opts: &'a RunOptions,
+    starter: &'a Starter<'a>,
     ledger: &'a Ledger,
     catalog: &'a Catalog,
 }
@@ -639,10 +873,12 @@ enum AttemptResult<'a> {
     ),
     Interrupted(Box<RunRecord>, SlotGuard<'a>, i32),
     SlotRefused,
-    /// The harness never started (no card launch, no launcher, failed staging or spawn):
-    /// journaled as `start_failed`, never counted as a failed attempt of the offer in the
-    /// report, and matching goes on to the next candidate. A slot already taken comes along.
-    StartFailed(Box<RunRecord>, Option<SlotGuard<'a>>),
+    /// The harness never started, though everything known beforehand spoke for it: its program
+    /// did not run, the cage refused it, or its folder could not be sent to the other machine.
+    /// Journaled as `start_failed`, never counted as a failed attempt of the offer in the
+    /// report, and matching goes on to the next candidate. A slot already taken comes along, and
+    /// why it did not start, in words of our own.
+    StartFailed(Box<RunRecord>, Option<SlotGuard<'a>>, String),
 }
 
 /// Expand a card launch template: `{model}`, `{brief_file}`, `{workdir}`, `{timeout_s}`,
@@ -676,6 +912,116 @@ fn expand_launch_argv(
             s
         })
         .collect()
+}
+
+/// One start as it is carried out: the launch of the card, by the launcher found here, inside the
+/// cage where there is one.
+struct StartCommand {
+    argv: Vec<String>,
+    env: Vec<(String, String)>,
+    /// The brief, where the harness reads it from its standard input.
+    stdin: Option<PathBuf>,
+    /// Where the cage says why it started nothing.
+    refusal: Option<Refusal>,
+    /// The brief as a file of the folder, there while the harness runs.
+    _shown: Option<ShownBrief>,
+}
+
+impl StartCommand {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        start: &Start<'_>,
+        offer: &Offer,
+        brief: &Path,
+        dir: &Path,
+        secs: u64,
+        order_id: &str,
+        cage: Option<&Path>,
+    ) -> Result<Self> {
+        let by_file = matches!(start.launch.brief_via, BriefViaCard::FileArg);
+        let shown = (by_file && cage.is_some() && !brief.starts_with(dir))
+            .then(|| ShownBrief::put(dir, brief))
+            .transpose()?;
+        let brief = shown.as_ref().map_or(brief, |shown| &shown.0);
+        let mut argv = expand_launch_argv(
+            &start.launch.argv,
+            &offer.model,
+            Some(&brief.to_string_lossy()),
+            dir,
+            secs,
+            order_id,
+            start.launch.remote.as_ref(),
+        );
+        // A card names its launcher by NAME only; what runs is the file it was found as.
+        if let Some(first) = argv.first_mut() {
+            *first = start.launcher.to_string_lossy().into_owned();
+        }
+        // Environment from the card: named extras copied from the parent.
+        let copied = start.card.env_extra.iter();
+        let mut env: Vec<(String, String)> = copied
+            .filter_map(|name| std::env::var(name).ok().map(|v| (name.clone(), v)))
+            .collect();
+        let mut refusal = None;
+        if let Some(cage) = cage {
+            argv.splice(0..0, in_cage(cage, dir));
+            let note = Refusal::new()?;
+            env.push(note.env());
+            refusal = Some(note);
+        }
+        Ok(Self {
+            argv,
+            env,
+            stdin: (!by_file).then(|| brief.to_owned()),
+            refusal,
+            _shown: shown,
+        })
+    }
+
+    /// Why the cage started nothing, if it did not.
+    fn refused(&self) -> Option<String> {
+        let why = self.refusal.as_ref()?.read()?;
+        Some(format!("the cage refused it: {why}"))
+    }
+}
+
+/// The brief as a file of the folder a harness works in, for one that is given a path and sees
+/// nothing else of ours. The original lies outside: an attempt that changes this copy changes
+/// nothing for the next one. It is gone when the harness is done, so neither the gate nor the
+/// caller finds a file that is no part of the work.
+struct ShownBrief(PathBuf);
+
+impl ShownBrief {
+    fn put(dir: &Path, brief: &Path) -> Result<Self> {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let text = std::fs::read(brief)
+            .with_context(|| format!("cannot read brief {}", brief.display()))?;
+        // The folder is the caller's: a file that is there already is never touched.
+        let names = std::iter::once("brief.md".to_owned())
+            .chain((2..100).map(|number| format!("brief-{number}.md")));
+        for path in names.map(|name| dir.join(name)) {
+            let made = std::fs::File::options()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&path);
+            let mut file = match made {
+                Ok(file) => file,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e).context(format!("cannot write {}", path.display())),
+            };
+            let shown = Self(path);
+            std::io::Write::write_all(&mut file, &text)
+                .with_context(|| format!("cannot write {}", shown.0.display()))?;
+            return Ok(shown);
+        }
+        bail!("no free name for the brief in {}", dir.display())
+    }
+}
+
+impl Drop for ShownBrief {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
 }
 
 /// Expand a remote transport template (declared as data on the card): `{host}`,
@@ -872,30 +1218,18 @@ fn run_attempt<'a>(
     let ledger = ctx.ledger;
     let catalog = ctx.catalog;
 
-    let card = opts.harnesses.iter().find(|c| c.harness == offer.harness);
-    let excluded: Vec<&str> = opts
-        .order
-        .not_maker
-        .iter()
-        .chain(&opts.order.exclude_makers)
-        .map(String::as_str)
-        .collect();
-    let launch = card.and_then(|c| pick_launch_for_order(c, offer, &excluded));
-    let launch_timeout = launch.map(|l| l.timeout_secs);
-    let secs = opts
-        .timeout_override
-        .or(launch_timeout)
-        .unwrap_or(offer.timeout_secs);
+    let start = ctx.starter.for_order(offer, &opts.order);
+    let secs = opts.timeout_override.unwrap_or(match &start {
+        Ok(start) => start.launch.timeout_secs,
+        Err(_) => offer.timeout_secs,
+    });
 
-    // Record builders shared by every outcome below (also used before any slot is taken,
-    // so a missing launcher still leaves a journal line).
+    // Record builders shared by every outcome below (also used before any slot is taken).
     let pool_id = offer.quota_pools.first().cloned();
     let pools = offer.quota_pools.clone();
     let started_epoch = now_secs();
     let started_at = caio::time::format_rfc3339(started_epoch);
-    let harness_id = card
-        .map(|c| c.harness.clone())
-        .unwrap_or_else(|| offer.harness.clone());
+    let harness_id = offer.harness.clone();
     let empty_outcome = caih::proc::Outcome {
         code: None,
         stdout: String::new(),
@@ -940,9 +1274,8 @@ fn run_attempt<'a>(
         })
     };
 
-    // A review-only harness never builds. Not a refused slot: waiting would not change it.
-    if card.is_some_and(|c| c.review_only) && opts.order.not_maker.is_none() {
-        let rec = make_record(
+    let not_started = || {
+        Box::new(make_record(
             false,
             0.0,
             &empty_outcome,
@@ -950,135 +1283,27 @@ fn run_attempt<'a>(
             None,
             None,
             Some(ErrorInfo::new(ErrorKind::StartFailed)),
-        );
-        return Ok(AttemptResult::StartFailed(Box::new(rec), None));
-    }
-
-    // Second money check, right before the harness starts: with `NothingExtra`
-    // a job may use only a `Free` or `Subscription` offer. Matching already
-    // filters by form; re-check here so a candidate that reached the launch
-    // with any other form (e.g. `Credits`, which `IncludedOnly` lets through)
-    // is refused as `start_failed`.
-    if matches!(opts.order.price_limit, PriceLimit::NothingExtra)
-        && !matches!(
-            offer.form,
-            cai_m::BillingForm::Free | cai_m::BillingForm::Subscription
-        )
-    {
-        let rec = make_record(
-            false,
-            0.0,
-            &empty_outcome,
-            &empty_parsed,
-            None,
-            None,
-            Some(ErrorInfo::new(ErrorKind::StartFailed)),
-        );
-        return Ok(AttemptResult::StartFailed(Box::new(rec), None));
-    }
-
-    // A confined launch (or one naming a sandbox profile) runs only inside the sandbox
-    // the card names. `cai` provides no sandbox, so refuse it here -- before the launcher
-    // is resolved and before any slot is taken -- journaled as `start_failed`, and the
-    // caller steps up to the next candidate. With a cage set, the cage is what the
-    // launch asks for, so it may be started (inside the cage).
-    if opts.cage.is_none()
-        && launch.is_some_and(|l| l.confinement.is_some() || l.sandbox_profile.is_some())
-    {
-        let rec = make_record(
-            false,
-            0.0,
-            &empty_outcome,
-            &empty_parsed,
-            None,
-            None,
-            Some(ErrorInfo::new(ErrorKind::StartFailed)),
-        );
-        return Ok(AttemptResult::StartFailed(Box::new(rec), None));
-    }
-
-    // A launch with `remote` is never used by a job: refuse it as start_failed
-    // before anything is taken or started.
-    if opts.cage.is_some() && launch.is_some_and(|l| l.remote.is_some()) {
-        let rec = make_record(
-            false,
-            0.0,
-            &empty_outcome,
-            &empty_parsed,
-            None,
-            None,
-            Some(ErrorInfo::new(ErrorKind::StartFailed)),
-        );
-        return Ok(AttemptResult::StartFailed(Box::new(rec), None));
-    }
-
-    // Workers start only from a harness card: without one, or without a matching launch,
-    // the offer is refused; the vendor's own argv is never run.
-    let (Some(card), Some(l)) = (card, launch) else {
-        let rec = make_record(
-            false,
-            0.0,
-            &empty_outcome,
-            &empty_parsed,
-            None,
-            None,
-            Some(ErrorInfo::new(ErrorKind::StartFailed)),
-        );
-        return Ok(AttemptResult::StartFailed(Box::new(rec), None));
+        ))
     };
-    let remote_transport: Option<caih::RemoteTransport> = l.remote.clone();
-    let mut argv = expand_launch_argv(
-        &l.argv,
-        &offer.model,
-        Some(&brief_path.to_string_lossy()),
+
+    // The matcher asked the same before it chose this offer. Asked again right before the start,
+    // for a launcher may have gone meanwhile, and money is looked at twice.
+    let start = match start {
+        Ok(start) => start,
+        Err(why) => return Ok(AttemptResult::StartFailed(not_started(), None, why)),
+    };
+    let remote_transport: Option<caih::RemoteTransport> = start.launch.remote.clone();
+    // Started in the work dir (opts.dir), which is all a cage shows of ours.
+    let command = StartCommand::new(
+        &start,
+        offer,
+        brief_path,
         &opts.dir,
         secs,
         &opts.order_id,
-        l.remote.as_ref(),
-    );
-    let stdin_file = match l.brief_via {
-        BriefViaCard::Stdin => Some(brief_path),
-        BriefViaCard::FileArg => None,
-    };
-    let output_format = l.output.clone();
-
-    // A card names its launcher by NAME only. Resolve it (local config dirs, then PATH)
-    // and run the resolved file; a missing launcher is a start failure, journaled before
-    // any slot is taken, never counted as the offer's failed attempt.
-    let launcher_name = caih::card_launcher(card);
-    let Some(resolved) = caih::resolve_launcher(&launcher_name, &opts.launcher_dirs, None) else {
-        let rec = make_record(
-            false,
-            0.0,
-            &empty_outcome,
-            &empty_parsed,
-            None,
-            None,
-            Some(ErrorInfo::new(ErrorKind::StartFailed)),
-        );
-        return Ok(AttemptResult::StartFailed(Box::new(rec), None));
-    };
-    if let Some(first) = argv.first_mut() {
-        *first = resolved.to_string_lossy().into_owned();
-    }
-
-    // Cage (jobs only): `PROGRAM <absolute work dir> <harness argv...>`.
-    // The working directory of the start is the work dir itself (opts.dir).
-    if let Some(cage) = &opts.cage {
-        let mut caged: Vec<String> = Vec::with_capacity(argv.len() + 2);
-        caged.push(cage.to_string_lossy().into_owned());
-        caged.push(opts.dir.to_string_lossy().into_owned());
-        caged.extend(argv);
-        argv = caged;
-    }
-
-    // Environment from the card: named extras copied from the parent, named unset removed.
-    let owned_env: Vec<(String, String)> = card
-        .env_extra
-        .iter()
-        .filter_map(|name| std::env::var(name).ok().map(|v| (name.clone(), v)))
-        .collect();
-    let env_unset = card.env_unset.clone();
+        opts.cage.as_deref(),
+    )?;
+    let output_format = start.launch.output.clone();
 
     // Acquire ALL pools atomically under state.lock; guard stays alive across return so
     // reservations are settled (publish OR mark unknown, then release) in one lock step.
@@ -1168,16 +1393,11 @@ fn run_attempt<'a>(
                     bundle_file.as_deref(),
                     remote_created,
                 );
-                let rec = make_record(
-                    false,
-                    0.0,
-                    &empty_outcome,
-                    &empty_parsed,
-                    None,
-                    None,
-                    Some(ErrorInfo::new(ErrorKind::StartFailed)),
-                );
-                return Ok(AttemptResult::StartFailed(Box::new(rec), Some(guard)));
+                return Ok(AttemptResult::StartFailed(
+                    not_started(),
+                    Some(guard),
+                    "its folder could not be sent to the other machine".to_owned(),
+                ));
             }
         }
     }
@@ -1195,12 +1415,12 @@ fn run_attempt<'a>(
     let out = match start_admitted_harness(
         &guard,
         &Spec {
-            argv: &argv,
+            argv: &command.argv,
             cwd: Some(&opts.dir),
             timeout: Duration::from_secs(secs),
-            env: &owned_env,
-            env_unset: &env_unset,
-            stdin_file,
+            env: &command.env,
+            env_unset: &start.card.env_unset,
+            stdin_file: command.stdin.as_deref(),
         },
         &mut spawned,
     ) {
@@ -1228,7 +1448,7 @@ fn run_attempt<'a>(
             );
             return Ok(AttemptResult::Interrupted(Box::new(rec), guard, signal));
         }
-        Err(_) => {
+        Err(failed) => {
             if let Some(transport) = &remote_transport {
                 cleanup_remote_staging(
                     transport,
@@ -1238,22 +1458,20 @@ fn run_attempt<'a>(
                     remote_created,
                 );
             }
-            let rec = make_record(
-                false,
-                0.0,
-                &empty_outcome,
-                &empty_parsed,
-                None,
-                None,
-                Some(ErrorInfo::new(ErrorKind::StartFailed)),
-            );
             return Ok(if spawned {
-                AttemptResult::Ran(Box::new(rec), guard, None, None)
+                AttemptResult::Ran(not_started(), guard, None, None)
             } else {
-                AttemptResult::StartFailed(Box::new(rec), Some(guard))
+                AttemptResult::StartFailed(not_started(), Some(guard), format!("{failed:#}"))
             });
         }
     };
+
+    // The cage ran and the harness did not: no attempt of this offer, whatever the exit code.
+    if let Some(why) = command.refused() {
+        return Ok(AttemptResult::StartFailed(not_started(), Some(guard), why));
+    }
+    // Takes the brief out of the folder again, before the gate looks at it.
+    drop(command);
 
     // Remote harness finished: fetch the verdict back (interruptible under SignalGuard),
     // then ALWAYS remove the remote staging directory and local bundle file.
@@ -1449,7 +1667,9 @@ fn run_attempt<'a>(
     // gate leaves it as the record (the attempt is never lost). An interrupted gate
     // surfaces as `Interrupted` below; the completed line follows only on completion.
     match gate::grade_command_guarded(
-        &ProcGateRunner,
+        &ProcGateRunner {
+            cage: opts.cage.as_deref(),
+        },
         &opts.gate,
         opts.gate_timeout,
         &opts.dir,
@@ -1497,7 +1717,7 @@ fn run_attempt<'a>(
                 }),
             ))
         }
-        Err(_) => Ok(AttemptResult::Ran(
+        Err(failed) => Ok(AttemptResult::Ran(
             Box::new(make_record(
                 false,
                 seconds,
@@ -1509,7 +1729,10 @@ fn run_attempt<'a>(
             )),
             guard,
             None,
-            None,
+            Some(AttemptExtra {
+                why: Some(format!("{failed:#}")),
+                ..AttemptExtra::default()
+            }),
         )),
     }
 }
@@ -1567,19 +1790,19 @@ fn execute_with_backend<B: RunBackend>(
     };
     let brief_text = std::fs::read_to_string(&opts.brief_path)
         .with_context(|| format!("cannot read brief {}", opts.brief_path.display()))?;
-    // A cage shows its harness the working directory and no temporary file of ours: there the
-    // brief stays where the caller put it, below `dir`.
-    let (_brief_dir, safe_brief_path) = if opts.cage.is_some() {
-        (None, opts.brief_path.clone())
-    } else {
-        let (dir, path) = write_brief_file(&brief_text)?;
-        (Some(dir), path)
-    };
+    let starter = Starter::new(&opts.harnesses, &opts.launcher_dirs, opts.cage.as_deref());
+    // Before anything runs: a finished piece of work that nobody can judge is spent for nothing.
+    if !opts.answer_gate
+        && let Err(why) = starter.gate()
+    {
+        bail!(why);
+    }
+    let (_brief_dir, safe_brief_path) = write_brief_file(&brief_text)?;
 
-    let mut obs = backend.initial_obs()?;
     let ctx = AttemptCtx {
         brief_path: &safe_brief_path,
         opts,
+        starter: &starter,
         ledger,
         catalog,
     };
@@ -1587,22 +1810,31 @@ fn execute_with_backend<B: RunBackend>(
     let mut skip: Vec<(String, String)> = Vec::new();
     let mut skip_access: Vec<(String, String, String)> = Vec::new();
     let mut records: Vec<RunRecord> = Vec::new();
-    // Offers whose harness never started: the matcher only knows that they were tried.
+    // Offers whose harness never started, and why: the matcher only knows that they were tried.
     let mut not_started: Vec<String> = Vec::new();
+    // What was said about offers passed over: each attempt walks past the same ones again.
+    let mut said: BTreeSet<String> = BTreeSet::new();
     let mut attempt: u8 = 0;
     let wait_started = now_secs();
 
     loop {
-        match select_offer(
-            catalog,
-            &opts.order,
-            &obs,
-            ledger,
-            &skip,
-            &skip_access,
-            now_secs(),
-        )? {
-            SelectedDecision::Run(offer, tier) => {
+        let mut here = Here {
+            starter: &starter,
+            order: &opts.order,
+            backend: &mut *backend,
+        };
+        match select_offer(catalog, &opts.order, &mut here, ledger, &skip, &skip_access)? {
+            SelectedDecision::Run {
+                offer,
+                tier,
+                mut passed_over,
+            } => {
+                passed_over.retain(|offer| !was_tried(offer));
+                for line in by_reason(&passed_over) {
+                    if said.insert(line.clone()) {
+                        opts.say(&format!("passed over: {line}"));
+                    }
+                }
                 let own = match hooks.as_deref_mut() {
                     Some(h) => {
                         let dir = h.folder()?;
@@ -1618,11 +1850,14 @@ fn execute_with_backend<B: RunBackend>(
                 // SIGTERM must not kill `cai` between the harness and the settlement.
                 let sig_guard = proc::SignalGuard::install()?;
                 attempt = attempt.saturating_add(1);
+                let key = offer_key_of(&offer);
+                opts.say(&format!("attempt {attempt}: {key} (tier {tier})"));
                 let result = match &own {
                     Some(own) => {
                         let ctx = AttemptCtx {
                             brief_path: &own.brief_path,
                             opts: own,
+                            starter: &starter,
                             ledger,
                             catalog,
                         };
@@ -1638,6 +1873,7 @@ fn execute_with_backend<B: RunBackend>(
                             extra.why = turned_down.or(extra.why).filter(|_| !rec.pass);
                         }
                         let passed = rec.pass;
+                        opts.say(&format!("attempt {attempt}: {}", ended(&rec)));
                         // First of all: it ran, and the caller has to know, whatever fails below.
                         if let Some(list) = outcomes.as_deref_mut() {
                             list.push(AttemptOutcome {
@@ -1654,16 +1890,11 @@ fn execute_with_backend<B: RunBackend>(
                         // Before the slot is freed, and whatever became of the journal:
                         // whoever gets the lane next must see the offer as exhausted.
                         let mark_res = exhausted.map_or(Ok(()), |(until_epoch, reason)| {
-                            ledger.mark_offer_exhausted(
-                                &offer_key_of(&offer),
-                                until_epoch,
-                                now_secs(),
-                                reason,
-                            )
+                            ledger.mark_offer_exhausted(&key, until_epoch, now_secs(), reason)
                         });
                         let settle_res = backend.settle(guard);
                         append_res?;
-                        obs = settle_res?;
+                        settle_res?;
                         mark_res?;
                         records.push(*rec);
                         if passed {
@@ -1696,14 +1927,16 @@ fn execute_with_backend<B: RunBackend>(
                         }
                         return Err(settle_interrupted(ledger, guard, signal));
                     }
-                    AttemptResult::StartFailed(rec, guard) => {
-                        // Missing launcher / no matching launch: journal as start_failed,
-                        // do NOT count as a failed attempt of this offer in the report
-                        // (attempt number is rewound), and move to the next candidate.
+                    AttemptResult::StartFailed(rec, guard, why) => {
+                        // Journal as start_failed, do NOT count as a failed attempt of this
+                        // offer in the report (attempt number is rewound), and move to the
+                        // next candidate.
                         let _ = append(&opts.runs_path, &rec);
-                        not_started.push(offer_key_of(&offer));
+                        let line = format!("{key}: {why}");
+                        opts.say(&format!("did not start: {line}"));
+                        not_started.push(line);
                         if let Some(guard) = guard {
-                            obs = backend.settle(guard)?;
+                            guard.give_back()?;
                         }
                         attempt = attempt.saturating_sub(1);
                         skip_access.push((
@@ -1756,7 +1989,7 @@ fn execute_with_backend<B: RunBackend>(
                                 None => POLL_SECS,
                             };
                             std::thread::sleep(Duration::from_secs(sleep_s));
-                            obs = backend.poll_obs()?;
+                            backend.look_again()?;
                         } else {
                             skip_access.push((
                                 offer.account.clone(),
@@ -1822,7 +2055,7 @@ fn execute_with_backend<B: RunBackend>(
                     None => POLL_SECS,
                 };
                 std::thread::sleep(Duration::from_secs(sleep_s));
-                obs = backend.poll_obs()?;
+                backend.look_again()?;
             }
             SelectedDecision::NoEligible { reason } => {
                 if records.is_empty() {
@@ -1830,7 +2063,7 @@ fn execute_with_backend<B: RunBackend>(
                         format!("no eligible offer for kind {}: {reason}", opts.order.kind);
                     if !not_started.is_empty() {
                         said.push_str("; did not start: ");
-                        said.push_str(&not_started.join(", "));
+                        said.push_str(&not_started.join("; "));
                     }
                     return Err(NoOffer {
                         said,
@@ -1856,11 +2089,7 @@ where
     F1: FnOnce() -> Result<Vec<PoolObservation>>,
     F2: FnMut(&[&str]) -> Result<Vec<PoolObservation>>,
 {
-    let mut backend = CallbackBackend {
-        ledger,
-        initial: Some(initial_obs),
-        refresh: refresh_obs,
-    };
+    let mut backend = CallbackBackend::new(ledger, initial_obs, refresh_obs);
     execute_with_backend(catalog, ledger, opts, &mut backend, None, None)
 }
 
@@ -1871,13 +2100,13 @@ pub fn execute(
     opts: &RunOptions,
     repo_root: Option<&Path>,
 ) -> Result<Vec<RunRecord>> {
-    let mut backend = LiveBackend {
+    let mut backend = LiveBackend::new(
+        catalog,
         ledger,
-        targets: catalog.pool_targets(),
-        max_age_secs: opts.max_age_secs,
-        quota_timeout: opts.quota_timeout,
+        opts.max_age_secs,
+        opts.quota_timeout,
         repo_root,
-    };
+    );
     execute_with_backend(catalog, ledger, opts, &mut backend, None, None)
 }
 
@@ -1891,13 +2120,13 @@ pub fn execute_with_outcomes(
     outcomes: &mut Vec<AttemptOutcome>,
     hooks: &mut dyn AttemptHooks,
 ) -> Result<Vec<RunRecord>> {
-    let mut backend = LiveBackend {
+    let mut backend = LiveBackend::new(
+        catalog,
         ledger,
-        targets: catalog.pool_targets(),
-        max_age_secs: opts.max_age_secs,
-        quota_timeout: opts.quota_timeout,
+        opts.max_age_secs,
+        opts.quota_timeout,
         repo_root,
-    };
+    );
     execute_with_backend(
         catalog,
         ledger,
@@ -1920,6 +2149,10 @@ pub struct EvalOptions {
     pub holder: String,
     pub quota_timeout: Option<u64>,
     pub max_age_secs: u64,
+    /// As in [`RunOptions`]: a case hands the harness a folder and a brief like any order.
+    pub harnesses: Vec<HarnessCard>,
+    pub launcher_dirs: std::collections::BTreeMap<String, PathBuf>,
+    pub cage: Option<PathBuf>,
 }
 
 /// Summary of running one or more eval cases with admission, reservation, and post-case settlement.
@@ -1945,7 +2178,10 @@ fn eval_cases_with_backend<B: RunBackend>(
         bail!("no derived offer for {}/{}", opts.account, opts.model);
     }
 
-    let mut obs = backend.initial_obs()?;
+    let starter = Starter::new(&opts.harnesses, &opts.launcher_dirs, opts.cage.as_deref());
+    let gate_runner = ProcGateRunner {
+        cage: opts.cage.as_deref(),
+    };
     let mut records = Vec::new();
     let mut refused = Vec::new();
 
@@ -1961,7 +2197,8 @@ fn eval_cases_with_backend<B: RunBackend>(
             } else {
                 Zone::Public
             },
-            price_limit: PriceLimit::Any,
+            // A measurement is no order to spend: paid work goes through `cai job`, which asks.
+            price_limit: PriceLimit::NothingExtra,
             tools: false,
             min_context_tokens: None,
             exclude_makers: Vec::new(),
@@ -1970,16 +2207,26 @@ fn eval_cases_with_backend<B: RunBackend>(
             units: opts.units,
             holder: holder.clone(),
         };
+        if matches!(c.gate, caib::case::Gate::Command { .. })
+            && let Err(why) = starter.gate()
+        {
+            refused.push((c.id.clone(), why));
+            continue;
+        }
 
-        let plan = match_target_offer(
+        let plan = match_target(
             catalog,
             &opts.account,
             &opts.model,
             opts.access.as_deref(),
             &case_order,
-            &obs,
+            &mut Here {
+                starter: &starter,
+                order: &case_order,
+                backend: &mut *backend,
+            },
             ledger,
-            now_secs(),
+            &now_secs,
         )?;
 
         let offer = match plan.decision {
@@ -1996,9 +2243,28 @@ fn eval_cases_with_backend<B: RunBackend>(
             }
         };
 
+        // Read once: the harness gets the very text its case was prepared with.
+        let c = &Case {
+            prompt: Some(c.prompt_text()?),
+            ..c.clone()
+        };
         let offer_view = offer_view(&offer);
-        let prepared = match eval::prepare_case(&offer_view, c, opts.timeout_override) {
-            Ok(p) => p,
+        let ready = eval::prepare_case(&offer_view, c, opts.timeout_override).and_then(|case| {
+            let start = starter
+                .for_order(&offer, &case_order)
+                .map_err(anyhow::Error::msg)?;
+            if start.launch.remote.is_some() {
+                bail!("a case is not sent to another machine");
+            }
+            let (brief_dir, brief) = write_brief_file(&c.prompt_text()?)?;
+            let secs = opts.timeout_override.unwrap_or(start.launch.timeout_secs);
+            let dir = case.scratch_path();
+            let cage = opts.cage.as_deref();
+            let command = StartCommand::new(&start, &offer, &brief, dir, secs, &c.id, cage)?;
+            Ok((case, start, brief_dir, secs, command))
+        });
+        let (prepared, start, _brief_dir, secs, command) = match ready {
+            Ok(ready) => ready,
             Err(e) => {
                 refused.push((c.id.clone(), format!("{e:#}")));
                 continue;
@@ -2028,21 +2294,32 @@ fn eval_cases_with_backend<B: RunBackend>(
             }
         };
 
-        let run_res = match start_admitted_harness(
+        let done = start_admitted_harness(
             &guard,
             &Spec {
-                argv: &prepared.argv,
-                env_unset: &[],
+                argv: &command.argv,
+                env_unset: &start.card.env_unset,
                 cwd: Some(prepared.scratch_path()),
-                timeout: Duration::from_secs(prepared.timeout_secs),
-                env: &[],
-                stdin_file: prepared.stdin_file(),
+                timeout: Duration::from_secs(secs),
+                env: &command.env,
+                stdin_file: command.stdin.as_deref(),
             },
             &mut false,
-        ) {
+        );
+        if let Some(why) = command.refused() {
+            guard.give_back()?;
+            let signal = proc::pending_signal();
+            if signal != 0 {
+                return Err(InterruptedError { signal }.into());
+            }
+            refused.push((c.id.clone(), why));
+            continue;
+        }
+        drop(command);
+        let run_res = match done {
             Ok(HarnessOutcome::Completed(out)) => {
                 let parsed = harness::parse(
-                    harness::Output::from_name(&offer.output).unwrap_or_default(),
+                    harness::Output::from_name(&start.launch.output).unwrap_or_default(),
                     &out.stdout,
                 );
                 let parsed_view = ParsedView {
@@ -2053,7 +2330,7 @@ fn eval_cases_with_backend<B: RunBackend>(
                     error: parsed.error,
                 };
                 eval::grade_outcome(
-                    &ProcGateRunner,
+                    &gate_runner,
                     &offer_view,
                     c,
                     &parsed_view,
@@ -2076,22 +2353,15 @@ fn eval_cases_with_backend<B: RunBackend>(
         match run_res {
             Ok(rec) => {
                 let append_res = eval::append(&opts.results_path, &rec);
-                match backend.settle(guard) {
-                    Ok(new_obs) => {
-                        obs = new_obs;
-                        append_res?;
-                        records.push(rec);
-                    }
-                    Err(settle_err) => {
-                        append_res?;
-                        return Err(settle_err);
-                    }
-                }
+                let settle_res = backend.settle(guard);
+                append_res?;
+                settle_res?;
+                records.push(rec);
             }
             Err(exec_or_gate_err) => {
                 // Harness was started: ALWAYS settle (publish OR mark unknown, then release)
                 // in one lock step, even when the gate errors after model execution.
-                obs = backend.settle(guard)?;
+                backend.settle(guard)?;
                 refused.push((c.id.clone(), format!("{exec_or_gate_err:#}")));
             }
         }
@@ -2118,11 +2388,7 @@ where
     F1: FnOnce() -> Result<Vec<PoolObservation>>,
     F2: FnMut(&[&str]) -> Result<Vec<PoolObservation>>,
 {
-    let mut backend = CallbackBackend {
-        ledger,
-        initial: Some(initial_obs),
-        refresh: refresh_obs,
-    };
+    let mut backend = CallbackBackend::new(ledger, initial_obs, refresh_obs);
     eval_cases_with_backend(catalog, ledger, cases, opts, &mut backend)
 }
 
@@ -2134,13 +2400,13 @@ pub fn eval_cases(
     opts: &EvalOptions,
     repo_root: Option<&Path>,
 ) -> Result<EvalOutcome> {
-    let mut backend = LiveBackend {
+    let mut backend = LiveBackend::new(
+        catalog,
         ledger,
-        targets: catalog.pool_targets(),
-        max_age_secs: opts.max_age_secs,
-        quota_timeout: opts.quota_timeout,
+        opts.max_age_secs,
+        opts.quota_timeout,
         repo_root,
-    };
+    );
     eval_cases_with_backend(catalog, ledger, cases, opts, &mut backend)
 }
 
@@ -2346,6 +2612,7 @@ model = "m3"
             launcher_dirs: std::collections::BTreeMap::new(),
             cage: None,
             answer_gate: false,
+            progress: None,
         }
     }
 
@@ -2469,6 +2736,9 @@ model = "m3"
             holder: "eval-test".into(),
             quota_timeout: Some(5),
             max_age_secs: 0,
+            harnesses: stub_cards(&cat),
+            launcher_dirs: std::collections::BTreeMap::new(),
+            cage: None,
         };
         let mut refreshed_eval: Vec<Vec<String>> = Vec::new();
         let ev = eval_cases_with_observer(
@@ -3079,6 +3349,9 @@ model = "m1"
             holder: "eval-h1".into(),
             quota_timeout: Some(5),
             max_age_secs: 0,
+            harnesses: stub_cards(&cat),
+            launcher_dirs: std::collections::BTreeMap::new(),
+            cage: None,
         };
 
         // 1. At protected_reserve (left=10.0, reserve=10.0) -> refused without launching harness.
@@ -3189,6 +3462,9 @@ model = "m1"
             holder: "eval-gate-err".into(),
             quota_timeout: Some(5),
             max_age_secs: 0,
+            harnesses: stub_cards(&cat),
+            launcher_dirs: std::collections::BTreeMap::new(),
+            cage: None,
         };
 
         let mut gate_err_refreshed = false;
@@ -3461,6 +3737,9 @@ model = "m1"
             holder: "eval-fail".into(),
             quota_timeout: Some(5),
             max_age_secs: 0,
+            harnesses: stub_cards(&cat),
+            launcher_dirs: std::collections::BTreeMap::new(),
+            cage: None,
         };
         let state3_cb = state3.clone();
         let res3 = eval_cases_with_observer(
@@ -3744,11 +4023,7 @@ model = "m1"
         let ledger = Ledger::new(dir.path().join("state"));
         let mut opts = base_opts(dir.path(), brief, dir.path().join("runs.jsonl"), "true");
         opts.harnesses = stub_cards(&cat);
-        let mut backend = CallbackBackend {
-            ledger: &ledger,
-            initial: Some(refilled),
-            refresh: |_: &[&str]| refilled(),
-        };
+        let mut backend = CallbackBackend::new(&ledger, refilled, |_: &[&str]| refilled());
         let mut outcomes = Vec::new();
         let _ = execute_with_backend(
             &cat,
@@ -3828,9 +4103,12 @@ model = "m1"
             max_age_secs: 900,
             quota_timeout: Some(5),
             repo_root: None,
+            read: HashMap::new(),
         };
-        assert_eq!(backend.initial_obs().unwrap()[0].left, Some(0.0));
-        assert_eq!(backend.poll_obs().unwrap()[0].left, Some(50.0));
+        let pool = [backend.targets[0].pool.clone()];
+        assert_eq!(backend.readings(&pool).unwrap()[0].left, Some(0.0));
+        backend.look_again().unwrap();
+        assert_eq!(backend.readings(&pool).unwrap()[0].left, Some(50.0));
     }
 
     #[test]
@@ -3868,11 +4146,14 @@ model = "m1"
         opts.order.deadline = Some(caio::time::format_rfc3339(now_secs()));
         struct StaleCacheBackend;
         impl RunBackend for StaleCacheBackend {
-            fn initial_obs(&mut self) -> Result<Vec<PoolObservation>> {
+            fn readings(&mut self, _pools: &[String]) -> Result<Vec<PoolObservation>> {
                 refilled()
             }
-            fn settle(&mut self, _guard: SlotGuard<'_>) -> Result<Vec<PoolObservation>> {
-                refilled()
+            fn look_again(&mut self) -> Result<()> {
+                Ok(())
+            }
+            fn settle(&mut self, _guard: SlotGuard<'_>) -> Result<()> {
+                Ok(())
             }
         }
         let mut backend = StaleCacheBackend;

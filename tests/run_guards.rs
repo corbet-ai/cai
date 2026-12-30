@@ -134,6 +134,19 @@ impl Fx {
         fs::write(self.path(&format!("cards/h{i}.toml")), toml).unwrap();
     }
 
+    /// The harness is given the path of the brief instead of its text.
+    fn takes_a_file(&self, i: usize) {
+        let path = self.path(&format!("cards/h{i}.toml"));
+        let toml = fs::read_to_string(&path).unwrap();
+        let toml = toml
+            .replace(
+                "\"{model}\"]",
+                "\"{model}\", \"--brief\", \"{brief_file}\"]",
+            )
+            .replace("brief_via = \"stdin\"", "brief_via = \"file-arg\"");
+        fs::write(path, toml).unwrap();
+    }
+
     fn cai(&self, args: &[&str]) -> Output {
         let d = self.dir.path();
         fs::write(
@@ -145,6 +158,7 @@ impl Fx {
         .unwrap();
         let mut child = Command::new(env!("CARGO_BIN_EXE_cai"))
             .current_dir(d)
+            .env_remove("CAI_CAGE")
             .args([
                 "--harnesses-dir",
                 "cards",
@@ -170,7 +184,47 @@ impl Fx {
         child.wait_with_output().unwrap()
     }
 
+    /// A cage that knows the harnesses `names`, notes what it is told to start, and starts it as
+    /// it is. The file `cage-refuses` names one harness it does not start after all.
+    fn cage(&self, names: &[&str]) -> String {
+        let d = self.dir.path().display();
+        fs::write(self.path("cage-names"), names.join("\n")).unwrap();
+        exe(
+            &self.path("cage"),
+            &format!(
+                "#!/bin/sh\n[ \"$1\" = --list ] && exec cat {d}/cage-names\n\
+                 echo \"$*\" >>{d}/cage-log\nshift\n\
+                 if [ \"${{1##*/}}\" = \"$(cat {d}/cage-refuses 2>/dev/null)\" ]; then\n\
+                 echo 'its key is missing' >\"$CAGE_REFUSAL\"\nexit 125\nfi\nexec \"$@\"\n"
+            ),
+        );
+        self.path("cage").to_str().unwrap().to_owned()
+    }
+
+    /// What the cage was told to start.
+    fn caged(&self) -> Vec<String> {
+        let log = fs::read_to_string(self.path("cage-log")).unwrap_or_default();
+        log.lines().map(str::to_owned).collect()
+    }
+
     fn run(&self, extra: &[&str]) -> Output {
+        let mut args = vec!["--zone", "public", "--no-cage"];
+        args.extend(extra);
+        self.order(&args)
+    }
+
+    fn run_in(&self, cage: &str, extra: &[&str]) -> Output {
+        let mut args = vec!["--zone", "public", "--cage", cage];
+        args.extend(extra);
+        self.order(&args)
+    }
+
+    /// An order that says nothing of its zone and its cage.
+    fn order(&self, extra: &[&str]) -> Output {
+        self.order_with_gate("true", extra)
+    }
+
+    fn order_with_gate(&self, gate: &str, extra: &[&str]) -> Output {
         let mut args = vec![
             "run",
             "--kind",
@@ -178,7 +232,7 @@ impl Fx {
             "--brief",
             "brief.txt",
             "--gate",
-            "true",
+            gate,
             "--dir",
             "work",
             "--runs",
@@ -207,6 +261,190 @@ fn code(o: &Output) -> i32 {
     o.status
         .code()
         .unwrap_or_else(|| panic!("killed: {}", String::from_utf8_lossy(&o.stderr)))
+}
+
+fn said(o: &Output) -> String {
+    String::from_utf8_lossy(&o.stderr).into_owned()
+}
+
+#[test]
+fn run_must_be_told_who_may_see_the_brief_and_what_holds_the_harness() {
+    let fx = Fx::new(1);
+    let public = ["--zone", "public", "--no-cage"];
+    for (how, why) in [
+        (&["--no-cage"][..], "--zone"),
+        (&["--zone", "public"], "say --no-cage"),
+        (&["--zone", "public", "--cage", "cage"], "absolute path"),
+        (
+            &[&public[..], &["--price-limit", "any"]].concat(),
+            "cai job",
+        ),
+        (&[&public[..], &["--model", "m9"]].concat(), "which has m1"),
+        (&[&public[..], &["--kind", "x"]].concat(), "cannot be used"),
+    ] {
+        let out = fx.order(how);
+        assert_eq!(code(&out), 2, "{how:?}: {}", said(&out));
+        assert!(said(&out).contains(why), "{how:?}: {}", said(&out));
+    }
+    assert!(!fx.harness_ran());
+    assert!(!fx.path("calls").exists(), "refused before a quota is read");
+}
+
+#[test]
+fn a_named_model_runs_and_no_other() {
+    let fx = Fx::new(2);
+    let out = fx.run(&["--model", "m2"]);
+    assert_eq!(code(&out), 0, "{}", said(&out));
+    let rows = fx.journal();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["offer"], "acc/m2/a2");
+}
+
+#[test]
+fn an_offer_that_cannot_start_here_is_passed_over_and_said() {
+    for (known, why) in [
+        (&["h2", "sh"][..], "the cage has no settings for h1"),
+        (&["h1", "h2", "sh"], "its launcher h1 is not installed"),
+    ] {
+        let fx = Fx::new(2);
+        let cage = fx.cage(known);
+        if known.contains(&"h1") {
+            fs::remove_file(fx.path("bin/h1")).unwrap();
+        }
+        let out = fx.run_in(&cage, &[]);
+        assert_eq!(code(&out), 0, "{}", said(&out));
+        // Neither an attempt nor a line in the journal: it says nothing about the model.
+        let rows = fx.journal();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0]["offer"], "acc/m2/a2");
+        assert_eq!(rows[0]["attempt"], 1);
+        let line = format!("cai run: passed over: acc/m1: {why}\n");
+        assert_eq!(said(&out).matches(&line).count(), 1, "{}", said(&out));
+    }
+}
+
+#[test]
+fn a_refusal_of_the_cage_is_no_attempt_and_costs_no_reading() {
+    let fx = Fx::new(2);
+    let cage = fx.cage(&["h1", "h2", "sh"]);
+    fs::write(fx.path("cage-refuses"), "h1").unwrap();
+    let out = fx.run_in(&cage, &[]);
+    assert_eq!(code(&out), 0, "{}", said(&out));
+    let rows = fx.journal();
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(rows[0]["error"]["kind"], "start_failed");
+    assert_eq!(rows[1]["attempt"], 1, "a refused start is not an attempt");
+    assert_eq!(rows[1]["pass"], true);
+    let line = "did not start: acc/m1/a1: the cage refused it: its key is missing";
+    assert!(said(&out).contains(line), "{}", said(&out));
+    // One reading to choose by and one after the run; none for the start that never was.
+    let calls = fs::read_to_string(fx.path("calls")).unwrap();
+    assert_eq!(calls.lines().count(), 2);
+    let slots = String::from_utf8(fx.cai(&["slot", "list"]).stdout).unwrap();
+    assert!(slots.contains("no active slots"), "{slots}");
+}
+
+#[test]
+fn the_gate_runs_in_the_cage_like_the_harness() {
+    let fx = Fx::new(1);
+    let work = fx.path("work").canonicalize().unwrap();
+    let cage = fx.cage(&["h1", "sh"]);
+    let out = fx.run_in(&cage, &[]);
+    assert_eq!(code(&out), 0, "{}", said(&out));
+    let harness = fx.path("bin/h1");
+    let (work, harness) = (work.display(), harness.display());
+    assert_eq!(
+        fx.caged(),
+        [
+            format!("{work} {harness} --model m1"),
+            format!("{work} sh -c true")
+        ]
+    );
+
+    // A cage that cannot hold the gate: nothing is started whose result nobody could judge.
+    let fx = Fx::new(1);
+    let cage = fx.cage(&["h1"]);
+    let out = fx.run_in(&cage, &[]);
+    assert_eq!(code(&out), 2);
+    assert!(said(&out).contains("no settings for sh"), "{}", said(&out));
+    assert!(!fx.harness_ran() && fx.caged().is_empty());
+
+    // Refused after all: the piece is not judged, and the model has not failed.
+    let fx = Fx::new(1);
+    let cage = fx.cage(&["h1", "sh"]);
+    fs::write(fx.path("cage-refuses"), "sh").unwrap();
+    assert_eq!(code(&fx.run_in(&cage, &[])), 1);
+    let rows = fx.journal();
+    assert_eq!(rows[0]["error"]["kind"], "gate_start_failed", "{rows:?}");
+    assert!(rows[0]["gate"].is_null(), "{rows:?}");
+}
+
+/// Copies the brief it is given a path to, then writes over it.
+const FILE_HARNESS: &str = "#!/bin/sh\ncat \"$4\" >\"seen$2\"\nstat -c %a \"$4\" >>modes\n\
+     echo changed >\"$4\"\nprintf '%s' '{\"result\":\"ok\"}'\n";
+
+#[test]
+fn a_harness_in_the_cage_finds_a_copy_of_the_brief_in_its_folder() {
+    let fx = Fx::new(2);
+    let cage = fx.cage(&["h1", "h2", "sh"]);
+    for i in [1, 2] {
+        fx.harness(i, FILE_HARNESS);
+        fx.takes_a_file(i);
+    }
+    // A file of the caller's own is there already, and no name is taken from it.
+    fs::write(fx.path("work/brief.md"), "mine").unwrap();
+    // The gate finds the work alone; it lets the second attempt pass.
+    let gate = "test ! -e brief-2.md && test -e seenm2";
+    let out = fx.order_with_gate(gate, &["--zone", "public", "--cage", &cage]);
+    assert_eq!(code(&out), 0, "{}", said(&out));
+    let read = |name: &str| fs::read_to_string(fx.path("work").join(name)).unwrap();
+    assert_eq!(read("seenm1"), "work");
+    assert_eq!(read("seenm2"), "work", "not what the first attempt left");
+    assert_eq!(read("modes"), "600\n600\n");
+    assert_eq!(read("brief.md"), "mine");
+    assert!(!fx.path("work/brief-2.md").exists());
+    assert_eq!(fs::read_to_string(fx.path("brief.txt")).unwrap(), "work");
+}
+
+#[test]
+fn a_quota_is_read_only_when_its_offer_is_looked_at() {
+    let fx = Fx::new(1);
+    // A second account that serves the same model, with a meter of its own.
+    let account = fs::read_to_string(fx.path("a/acc.toml")).unwrap();
+    let second = account
+        .replace("acc/g", "acc2/g")
+        .replace("observe.sh", "observe2.sh");
+    fs::write(fx.path("a/acc2.toml"), second).unwrap();
+    let meter = fs::read_to_string(fx.path("observe.sh")).unwrap();
+    exe(&fx.path("observe2.sh"), &meter.replace("calls", "calls2"));
+    let kind = fx.path("p/kinds/rote.toml");
+    let text = fs::read_to_string(&kind).unwrap()
+        + "[[tiers.candidates]]\naccount = \"acc2\"\nmodel = \"m1\"\n";
+    fs::write(&kind, text).unwrap();
+    let order = "account_order = [\"acc\", \"acc2\"]\n";
+    fs::write(fx.path("p/order.toml"), order).unwrap();
+
+    assert_eq!(code(&fx.run(&[])), 0);
+    assert!(!fx.path("calls2").exists(), "the first offer served");
+    fx.harness(1, "#!/bin/sh\ncat >/dev/null\nexit 1\n");
+    assert_eq!(code(&fx.run(&[])), 1);
+    assert!(fx.path("calls2").exists(), "the first one failed");
+}
+
+#[test]
+fn offers_say_what_speaks_against_a_start_here() {
+    let fx = Fx::new(2);
+    let cage = fx.cage(&["h2", "sh"]);
+    let out = fx.cai(&["offers", "--json", "--cage", &cage]);
+    let offers: Vec<serde_json::Value> = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(offers[0]["runnable"], false);
+    assert_eq!(offers[0]["why_not"], "the cage has no settings for h1");
+    assert_eq!(offers[1]["runnable"], true);
+    assert!(offers[1].get("why_not").is_none());
+    // Without a cage the same offer starts.
+    let out = fx.cai(&["offers", "--json"]);
+    let offers: Vec<serde_json::Value> = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(offers[0]["runnable"], true);
 }
 
 #[test]
@@ -243,6 +481,9 @@ fn an_offer_without_a_card_never_runs_the_vendor_argv() {
             "--state-dir",
             "state",
             "run",
+            "--zone",
+            "public",
+            "--no-cage",
             "--kind",
             "rote",
         ])
@@ -358,27 +599,9 @@ fn case(fx: &Fx, id: &str, private: bool) {
 }
 
 fn eval(fx: &Fx) -> Output {
-    // `cai eval` runs the vendor's argv, found on PATH.
-    let path = format!(
-        "{}:{}",
-        fx.path("bin").display(),
-        std::env::var("PATH").unwrap()
-    );
-    Command::new(env!("CARGO_BIN_EXE_cai"))
-        .current_dir(fx.dir.path())
-        .env("PATH", path)
-        .args([
-            "--state-dir",
-            "state",
-            "--cases",
-            "cases",
-            "eval",
-            "--account",
-            "acc",
-        ])
-        .args(["--model", "m1", "--results", "results.jsonl"])
-        .output()
-        .unwrap()
+    let mut args = vec!["eval", "--no-cage", "--account", "acc"];
+    args.extend(["--model", "m1", "--results", "results.jsonl"]);
+    fx.cai(&args)
 }
 
 #[test]
@@ -397,6 +620,40 @@ fn eval_succeeds_only_when_every_case_gave_a_result() {
     )
     .unwrap();
     assert_eq!(code(&eval(&fx)), 1);
+}
+
+#[test]
+fn a_case_runs_in_the_cage_with_its_brief_in_the_folder() {
+    let fx = Fx::new(1);
+    fx.harness(1, FILE_HARNESS);
+    fx.takes_a_file(1);
+    case(&fx, "open", false);
+    let toml = fs::read_to_string(fx.path("cases/open/case.toml")).unwrap();
+    let toml = toml.replace("command = \"true\"", "command = \"grep -qx p seenm1\"");
+    fs::write(fx.path("cases/open/case.toml"), toml).unwrap();
+    let eval_in = |cage: &str| {
+        let mut args = vec!["eval", "--cage", cage, "--account", "acc"];
+        args.extend(["--model", "m1", "--results", "results.jsonl"]);
+        fx.cai(&args)
+    };
+
+    let out = eval_in(&fx.cage(&["h1", "sh"]));
+    assert_eq!(code(&out), 0, "{}", said(&out));
+    let started = fx.caged();
+    assert_eq!(started.len(), 2, "{started:?}");
+    let folder = |line: &str| line.split_whitespace().next().unwrap().to_owned();
+    assert_eq!(folder(&started[0]), folder(&started[1]));
+    assert!(
+        started[1].ends_with(" sh -c grep -qx p seenm1"),
+        "{started:?}"
+    );
+
+    // What the cage does not start says nothing about the model: no result.
+    fs::write(fx.path("cage-refuses"), "h1").unwrap();
+    let out = eval_in(&fx.cage(&["h1", "sh"]));
+    assert_eq!(code(&out), 2, "{}", said(&out));
+    let results = fs::read_to_string(fx.path("results.jsonl")).unwrap();
+    assert_eq!(results.lines().count(), 1);
 }
 
 #[test]
@@ -435,11 +692,14 @@ fn a_signal_during_eval_gate_kills_the_gate_and_stops() {
         .current_dir(fx.dir.path())
         .env("PATH", path)
         .args([
+            "--harnesses-dir",
+            "cards",
             "--state-dir",
             "state",
             "--cases",
             "cases",
             "eval",
+            "--no-cage",
             "--account",
             "acc",
             "--model",
@@ -517,6 +777,9 @@ fn a_signal_during_eval_slot_refusal_stops_instead_of_continuing() {
         holder: "test".into(),
         quota_timeout: Some(5),
         max_age_secs: 0,
+        harnesses: cai::h::load_cards(&fx.path("cards")).unwrap(),
+        launcher_dirs: [("h1".to_owned(), fx.path("bin"))].into(),
+        cage: None,
     };
 
     // Keep SignalGuard active across the in-process eval so the signal stays pending

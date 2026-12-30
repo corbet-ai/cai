@@ -732,7 +732,7 @@ print("legacy v1 cache discarded + v2 read-out derivation: ok")
 echo "== offline cai order --dry-run checks =="
 # Exclude-maker must reject routed pool `free-acc/auto`.
 "$CAI" --vendors "$TMP/v" --accounts "$TMP/a" --profiles "$TMP/p" --state-dir "$TMP/state" \
-  order --kind rote --exclude-maker alpha --dry-run --json | python3 -I -c '
+  order --kind rote --zone public --exclude-maker alpha --dry-run --json | python3 -I -c '
 import json, sys
 d = json.load(sys.stdin)
 assert not any(o["routed_maker"] for o in d["eligible_offers"]), d["eligible_offers"]
@@ -792,7 +792,7 @@ print("order deadline-then-upgrade (wait): ok")
 
 # Price limit free-only must pick free-acc/auto (unmetered pool).
 "$CAI" --vendors "$TMP/v" --accounts "$TMP/a" --profiles "$TMP/p" --state-dir "$TMP/state" \
-  order --kind rote --price-limit free-only --dry-run --json | python3 -I -c '
+  order --kind rote --zone public --price-limit free-only --dry-run --json | python3 -I -c '
 import json, sys
 d = json.load(sys.stdin)
 assert d["chosen_offer"]["account"] == "free-acc", d
@@ -806,7 +806,7 @@ cp -r "$ROOT/cases/rote-fix-duration/crate" "$TMP/w1"
 GATE="printf '%s\n' '7525744b8b25c67c71f3a437c70003e658a97f89d6bcbd87133c01718f6615ef  Cargo.toml' '05dd763187f73d821b9af473c8d53ba1976afc34abb5891e3f596c7d40cbe978  tests/duration.rs' | sha256sum -c --status && cargo test --offline --test duration --quiet"
 RUNS="$TMP/runs.jsonl"
 RUN_OUT="$(CAI_PATH="$TMP/bin" "$CAI" --vendors "$TMP/v" --accounts "$TMP/a" --profiles "$TMP/p" --harnesses-dir "$TMP/h/cards" --state-dir "$TMP/state" \
-  run --kind rote --brief "$TMP/brief.txt" --gate "$GATE" --dir "$TMP/w1" --runs "$RUNS" --max-age 900 --timeout 2 --order-id o-proof-1)"
+  run --zone public --no-cage --kind rote --brief "$TMP/brief.txt" --gate "$GATE" --dir "$TMP/w1" --runs "$RUNS" --max-age 900 --timeout 2 --order-id o-proof-1)"
 printf '%s\n' "$RUN_OUT"
 
 python3 -I -c '
@@ -853,14 +853,14 @@ EVAL_RES="$TMP/eval-results.jsonl"
 # priv-acc/g2 has 0% left -> eval MUST refuse m-strong (exit 2) without writing results.
 if CAI_PATH="$TMP/bin" "$CAI" --vendors "$TMP/v" --accounts "$TMP/a" --profiles "$TMP/p" \
   --cases "$TMP/cases" --harnesses-dir "$TMP/h/cards" --state-dir "$TMP/state" \
-  eval --account priv-acc --model m-strong --case eval-smoke --results "$EVAL_RES" >/dev/null 2>&1; then
+  eval --no-cage --account priv-acc --model m-strong --case eval-smoke --results "$EVAL_RES" >/dev/null 2>&1; then
   echo "FAIL: eval ran on exhausted pool priv-acc/g2" >&2; exit 1
 fi
 test ! -f "$EVAL_RES"
 # priv-acc/g1 has 50% left (reserve 20%) -> eval MUST run m-fast and succeed.
 CAI_PATH="$TMP/bin" "$CAI" --vendors "$TMP/v" --accounts "$TMP/a" --profiles "$TMP/p" \
   --cases "$TMP/cases" --harnesses-dir "$TMP/h/cards" --state-dir "$TMP/state" \
-  eval --account priv-acc --model m-fast --case eval-smoke --results "$EVAL_RES"
+  eval --no-cage --account priv-acc --model m-fast --case eval-smoke --results "$EVAL_RES"
 python3 -I -c '
 import json, sys
 rows = [json.loads(l) for l in open(sys.argv[1]).read().splitlines() if l.strip()]
@@ -930,12 +930,12 @@ EOF
 # busy kind must be declared in kinds.toml vocab? proof fixture has no kinds.toml -> catalog skips vocab check when empty.
 BUSY_RUNS="$TMP/busy-runs.jsonl"
 CAI_PATH="$TMP/bin" "$CAI" --vendors "$TMP/v" --accounts "$TMP/a" --profiles "$TMP/p" --harnesses-dir "$TMP/h/cards" --state-dir "$TMP/state" \
-  run --kind busy --brief "$TMP/brief.txt" --gate "true" --dir "$TMP/w2" --runs "$BUSY_RUNS" --timeout 6 &
+  run --zone public --no-cage --kind busy --brief "$TMP/brief.txt" --gate "true" --dir "$TMP/w2" --runs "$BUSY_RUNS" --timeout 6 &
 BG_PID=$!
 sleep 2
 FG_RUNS="$TMP/busy-fg.jsonl"
 CAI_PATH="$TMP/bin" "$CAI" --vendors "$TMP/v" --accounts "$TMP/a" --profiles "$TMP/p" --harnesses-dir "$TMP/h/cards" --state-dir "$TMP/state" \
-  run --kind busy --brief "$TMP/brief.txt" --gate "true" --dir "$TMP/w3" --runs "$FG_RUNS" --timeout 20 --order-id o-busy-fg
+  run --zone public --no-cage --kind busy --brief "$TMP/brief.txt" --gate "true" --dir "$TMP/w3" --runs "$FG_RUNS" --timeout 20 --order-id o-busy-fg
 wait "$BG_PID"
 python3 -I -c '
 import json, sys
@@ -970,7 +970,7 @@ cache = {
 open(sys.argv[1], "w").write(json.dumps(cache))
 ' "$NM_STATE/observe-cache.json"
 CAI_PATH="$TMP/bin" "$CAI" --vendors "$TMP/v" --accounts "$TMP/a" --profiles "$TMP/p" --harnesses-dir "$TMP/h/cards" --state-dir "$NM_STATE" \
-  run --kind rote --tier standard --not-maker alpha --max-age 900 --brief "$TMP/brief.txt" --gate "true" --dir "$TMP/w3" --runs "$NM_RUNS" --timeout 5 --order-id o-nm
+  run --zone public --no-cage --kind rote --tier standard --not-maker alpha --max-age 900 --brief "$TMP/brief.txt" --gate "true" --dir "$TMP/w3" --runs "$NM_RUNS" --timeout 5 --order-id o-nm
 python3 -I -c '
 import json, sys
 rows = [r for r in (json.loads(l) for l in open(sys.argv[1]).read().splitlines() if l.strip()) if not r.get("inflight")]

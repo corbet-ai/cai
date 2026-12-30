@@ -1,5 +1,6 @@
+use std::collections::BTreeMap;
 use std::io::{self, BufWriter, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use anyhow::{Context, Result, bail};
@@ -11,6 +12,7 @@ use cai::m::{self, Catalog, Order, OrderType, PriceLimit, Zone};
 use cai::o;
 use cai::run::{self, DeclaredTakeOutcome, EvalOptions, RunOptions};
 use cai::s::{self, Ledger};
+use cai::start::{self, Starter};
 use cai::table;
 use cai::u::report;
 
@@ -49,11 +51,27 @@ struct Cli {
     command: Cmd,
 }
 
+/// Who may see what is sent.
 #[derive(Clone, Copy, ValueEnum)]
 enum CliZone {
+    /// Anyone: also free services that keep and use what they are sent
     Public,
+    /// Only accounts cleared for private material
     Private,
+    /// Only our own machines
     Confidential,
+}
+
+/// How the harness of an order is held.
+#[derive(Args)]
+struct CageArgs {
+    /// Program every harness is started through: `PROGRAM <working directory> <harness>
+    /// <arguments>`; the gate goes through it too
+    #[arg(long, value_name = "PROGRAM", env = "CAI_CAGE")]
+    cage: Option<PathBuf>,
+    /// Start harnesses without a cage, with every right of this account
+    #[arg(long)]
+    no_cage: bool,
 }
 
 impl From<CliZone> for Zone {
@@ -102,12 +120,16 @@ enum PromptCmd {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Print derived executable offers (never stored on disk).
+    /// Print derived executable offers (never stored on disk), and whether each can be started
+    /// on this machine.
     Offers {
         #[arg(long)]
         kind: Option<String>,
         #[arg(long)]
         tier: Option<String>,
+        /// The cage orders are started through: an offer it has no settings for cannot start
+        #[arg(long, value_name = "PROGRAM", env = "CAI_CAGE")]
+        cage: Option<PathBuf>,
         #[arg(long)]
         json: bool,
     },
@@ -146,65 +168,9 @@ enum Cmd {
         #[arg(long)]
         wanted: Option<PathBuf>,
     },
-    /// Match an order, take a slot, run headless with brief via stdin/file, gate, refresh, step up to the next eligible offer until one passes.
-    Run {
-        #[arg(long)]
-        kind: String,
-        #[arg(long)]
-        tier: Option<String>,
-        #[arg(long = "type", value_enum, default_value_t = CliOrderType::NowAnyTier)]
-        order_type: CliOrderType,
-        #[arg(long)]
-        deadline: Option<String>,
-        #[arg(long, value_enum, default_value_t = CliZone::Public)]
-        zone: CliZone,
-        #[arg(long, default_value = "any")]
-        price_limit: String,
-        /// File holding the brief text (delivered on stdin or via path, never in argv).
-        #[arg(long)]
-        brief: PathBuf,
-        /// Shell gate command; exit 0 is a pass.
-        #[arg(long)]
-        gate: String,
-        #[arg(long, default_value = ".")]
-        dir: PathBuf,
-        #[arg(long)]
-        tools: bool,
-        #[arg(long)]
-        min_context: Option<u64>,
-        #[arg(long = "exclude-maker")]
-        exclude_makers: Vec<String>,
-        /// Reviewer order: only offers whose maker differs from this maker.
-        #[arg(long = "not-maker")]
-        not_maker: Option<String>,
-        /// Poll budget in seconds for wait orders (0 = until the deadline, if any).
-        #[arg(long = "wait-timeout", default_value_t = 0)]
-        wait_timeout: u64,
-        /// Explicit order id (generated when omitted).
-        #[arg(long = "order-id")]
-        order_id: Option<String>,
-        /// Piece of the order that lands [default: the order id].
-        #[arg(long = "slice-id")]
-        slice_id: Option<String>,
-        /// Request id of this attempt [default: a new r-<seconds>-<pid> per run].
-        #[arg(long = "request-id")]
-        request_id: Option<String>,
-        #[arg(long, default_value_t = 1.0)]
-        units: f64,
-        #[arg(long, default_value = "cai-run")]
-        holder: String,
-        #[arg(long)]
-        timeout: Option<u64>,
-        #[arg(long, default_value_t = 600)]
-        gate_timeout: u64,
-        #[arg(long)]
-        quota_timeout: Option<u64>,
-        #[arg(long, default_value_t = 0)]
-        max_age: u64,
-        /// Journal of all attempts [default: runs.jsonl in the state directory].
-        #[arg(long, alias = "journal")]
-        runs: Option<PathBuf>,
-    },
+    /// Give an order to the first offer that serves it, judge the result with a gate, and go on
+    /// to the next offer until one passes. Nothing is started that costs extra.
+    Run(Box<RunArgs>),
     /// Per kind, tier and offer: attempts, first-pass rate, median seconds, cost per passed
     /// gate and per LANDED order, review rounds per order.
     Report {
@@ -279,8 +245,11 @@ enum Cmd {
         timeout: Option<u64>,
         #[arg(long)]
         quota_timeout: Option<u64>,
-        #[arg(long, default_value_t = 0)]
+        /// Use a quota reading up to this many seconds old
+        #[arg(long, default_value_t = 60)]
         max_age: u64,
+        #[command(flatten)]
+        cage: CageArgs,
         /// Eval results journal [default: results.jsonl in the state directory].
         #[arg(long)]
         results: Option<PathBuf>,
@@ -365,6 +334,76 @@ enum SlotCmd {
 }
 
 #[derive(Args)]
+struct RunArgs {
+    #[arg(long)]
+    kind: String,
+    #[arg(long)]
+    tier: Option<String>,
+    /// This model or nothing
+    #[arg(long)]
+    model: Option<String>,
+    #[arg(long = "type", value_enum, default_value_t = CliOrderType::NowAnyTier)]
+    order_type: CliOrderType,
+    #[arg(long)]
+    deadline: Option<String>,
+    /// Who may see the brief and the folder
+    #[arg(long, value_enum)]
+    zone: CliZone,
+    /// nothing-extra (free offers and what a plan includes) or free-only
+    #[arg(long, default_value = "nothing-extra")]
+    price_limit: String,
+    /// File holding the brief text (delivered on stdin or via path, never in argv). For a harness
+    /// in a cage that takes a path, a copy lies in the folder while it runs.
+    #[arg(long)]
+    brief: PathBuf,
+    /// Shell gate command, run in the folder; exit 0 is a pass.
+    #[arg(long)]
+    gate: String,
+    /// The folder the harness works in
+    #[arg(long, default_value = ".")]
+    dir: PathBuf,
+    #[command(flatten)]
+    cage: CageArgs,
+    #[arg(long)]
+    tools: bool,
+    #[arg(long)]
+    min_context: Option<u64>,
+    #[arg(long = "exclude-maker")]
+    exclude_makers: Vec<String>,
+    /// Reviewer order: only offers whose maker differs from this maker.
+    #[arg(long = "not-maker")]
+    not_maker: Option<String>,
+    /// Poll budget in seconds for wait orders (0 = until the deadline, if any).
+    #[arg(long = "wait-timeout", default_value_t = 0)]
+    wait_timeout: u64,
+    /// Explicit order id (generated when omitted).
+    #[arg(long = "order-id")]
+    order_id: Option<String>,
+    /// Piece of the order that lands [default: the order id].
+    #[arg(long = "slice-id")]
+    slice_id: Option<String>,
+    /// Request id of this attempt [default: a new r-<seconds>-<pid> per run].
+    #[arg(long = "request-id")]
+    request_id: Option<String>,
+    #[arg(long, default_value_t = 1.0)]
+    units: f64,
+    #[arg(long, default_value = "cai-run")]
+    holder: String,
+    #[arg(long)]
+    timeout: Option<u64>,
+    #[arg(long, default_value_t = 600)]
+    gate_timeout: u64,
+    #[arg(long)]
+    quota_timeout: Option<u64>,
+    /// Use a quota reading up to this many seconds old
+    #[arg(long, default_value_t = 60)]
+    max_age: u64,
+    /// Journal of all attempts [default: runs.jsonl in the state directory].
+    #[arg(long, alias = "journal")]
+    runs: Option<PathBuf>,
+}
+
+#[derive(Args)]
 struct OrderArgs {
     #[arg(long)]
     kind: String,
@@ -374,9 +413,11 @@ struct OrderArgs {
     order_type: CliOrderType,
     #[arg(long)]
     deadline: Option<String>,
-    #[arg(long, value_enum, default_value_t = CliZone::Public)]
+    /// Who may see what the order would send
+    #[arg(long, value_enum)]
     zone: CliZone,
-    #[arg(long, default_value = "any")]
+    /// free-only, nothing-extra, included-only, max:N or any
+    #[arg(long, default_value = "nothing-extra")]
     price_limit: String,
     #[arg(long)]
     tools: bool,
@@ -416,21 +457,70 @@ fn fmt_num(v: f64) -> String {
     }
 }
 
+/// The harness cards: those of `--harnesses-dir`, or else the ones built in.
+fn cards(dir: Option<&Path>) -> Result<Vec<cai::h::HarnessCard>> {
+    match dir {
+        Some(dir) => cai::h::load_cards(dir),
+        None => cai::h::embedded_cards(),
+    }
+}
+
+/// The folders launchers are looked for in before PATH.
+fn launcher_dirs(config: Option<&Path>) -> Result<BTreeMap<String, PathBuf>> {
+    let own = config
+        .map(Path::to_path_buf)
+        .or_else(cai::h::default_launcher_config);
+    match own {
+        Some(path) => cai::h::load_launcher_dirs(&path),
+        None => Ok(BTreeMap::new()),
+    }
+}
+
+/// An offer as `cai offers` shows it.
+#[derive(serde::Serialize)]
+struct ShownOffer {
+    /// `runnable` says here whether it can be started on this machine.
+    #[serde(flatten)]
+    offer: m::Offer,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    why_not: Option<String>,
+}
+
 fn run_cli(cli: Cli) -> Result<ExitCode> {
     let state_dir = s::default_state_dir(cli.state_dir.as_deref());
     let repo_root = cli.vendors.parent().filter(|p| !p.as_os_str().is_empty());
 
     match cli.command {
-        Cmd::Offers { kind, tier, json } => {
+        Cmd::Offers {
+            kind,
+            tier,
+            cage,
+            json,
+        } => {
             let cat = Catalog::load(&cli.vendors, &cli.accounts, &cli.profiles)?;
-            let offers = cat.offers_for_profile(kind.as_deref(), tier.as_deref())?;
+            let harnesses = cards(cli.harnesses_dir.as_deref())?;
+            let dirs = launcher_dirs(cli.launcher_config.as_deref())?;
+            let starter = Starter::new(&harnesses, &dirs, cage.as_deref());
+            let offers: Vec<ShownOffer> = cat
+                .offers_for_profile(kind.as_deref(), tier.as_deref())?
+                .into_iter()
+                .map(|mut offer| {
+                    let why_not = if offer.runnable {
+                        starter.here(&offer, &[]).err()
+                    } else {
+                        Some("its account does not enable it, or nothing starts it".into())
+                    };
+                    offer.runnable = why_not.is_none();
+                    ShownOffer { offer, why_not }
+                })
+                .collect();
             if json {
                 println!("{}", serde_json::to_string_pretty(&offers)?);
                 return Ok(ExitCode::SUCCESS);
             }
             let rows: Vec<Vec<String>> = offers
                 .iter()
-                .map(|of| {
+                .map(|ShownOffer { offer: of, why_not }| {
                     vec![
                         of.kind.clone().unwrap_or_else(|| "-".into()),
                         of.tier.clone().unwrap_or_else(|| "-".into()),
@@ -452,6 +542,7 @@ fn run_cli(cli: Cli) -> Result<ExitCode> {
                         },
                         yes_no(of.runnable).into(),
                         of.status.clone().unwrap_or_else(|| "unmeasured".into()),
+                        why_not.clone().unwrap_or_default(),
                     ]
                 })
                 .collect();
@@ -460,7 +551,7 @@ fn run_cli(cli: Cli) -> Result<ExitCode> {
                 table::render(
                     &[
                         "kind", "tier", "account", "vendor", "model", "path", "maker", "price",
-                        "zones", "pools", "runnable", "status",
+                        "zones", "pools", "runnable", "status", "why not",
                     ],
                     &rows
                 )
@@ -650,18 +741,8 @@ fn run_cli(cli: Cli) -> Result<ExitCode> {
             let cat = Catalog::load(&cli.vendors, &cli.accounts, &cli.profiles)?;
             let runs = runs.unwrap_or_else(|| state_dir.join("runs.jsonl"));
             let ledger = Ledger::new(state_dir);
-            let harnesses = match &cli.harnesses_dir {
-                Some(dir) => cai::h::load_cards(dir)?,
-                None => cai::h::embedded_cards()?,
-            };
-            let launcher_config = cli
-                .launcher_config
-                .clone()
-                .or_else(cai::h::default_launcher_config);
-            let launcher_dirs = match &launcher_config {
-                Some(path) => cai::h::load_launcher_dirs(path)?,
-                None => std::collections::BTreeMap::new(),
-            };
+            let harnesses = cards(cli.harnesses_dir.as_deref())?;
+            let launcher_dirs = launcher_dirs(cli.launcher_config.as_deref())?;
             let order_id = format!("o-{}-{}", s::now_secs(), std::process::id());
             let args = cai::job::JobArgs {
                 request,
@@ -768,51 +849,65 @@ fn run_cli(cli: Cli) -> Result<ExitCode> {
                 }
             }
         }
-        Cmd::Run {
-            kind,
-            tier,
-            order_type,
-            deadline,
-            zone,
-            price_limit,
-            brief,
-            gate,
-            dir,
-            tools,
-            min_context,
-            exclude_makers,
-            not_maker,
-            wait_timeout,
-            order_id,
-            slice_id,
-            request_id,
-            units,
-            holder,
-            timeout,
-            gate_timeout,
-            quota_timeout,
-            max_age,
-            runs,
-        } => {
-            let cat = Catalog::load(&cli.vendors, &cli.accounts, &cli.profiles)?;
+        Cmd::Run(args) => {
+            let RunArgs {
+                kind,
+                tier,
+                model,
+                order_type,
+                deadline,
+                zone,
+                price_limit,
+                brief,
+                gate,
+                dir,
+                cage,
+                tools,
+                min_context,
+                exclude_makers,
+                not_maker,
+                wait_timeout,
+                order_id,
+                slice_id,
+                request_id,
+                units,
+                holder,
+                timeout,
+                gate_timeout,
+                quota_timeout,
+                max_age,
+                runs,
+            } = *args;
+            let mut cat = Catalog::load(&cli.vendors, &cli.accounts, &cli.profiles)?;
             let runs = runs.unwrap_or_else(|| state_dir.join("runs.jsonl"));
             let ledger = Ledger::new(state_dir);
-            let harnesses = match &cli.harnesses_dir {
-                Some(dir) => cai::h::load_cards(dir)?,
-                None => cai::h::embedded_cards()?,
-            };
+            let harnesses = cards(cli.harnesses_dir.as_deref())?;
             let now = s::now_secs();
             let pid = std::process::id();
             let order_id = order_id.unwrap_or_else(|| format!("o-{now}-{pid}"));
             let slice_id = slice_id.unwrap_or_else(|| order_id.clone());
             let request_id = request_id.unwrap_or_else(|| format!("r-{now}-{pid}"));
-            let launcher_config = cli
-                .launcher_config
-                .clone()
-                .or_else(cai::h::default_launcher_config);
-            let launcher_dirs = match &launcher_config {
-                Some(path) => cai::h::load_launcher_dirs(path)?,
-                None => std::collections::BTreeMap::new(),
+            let launcher_dirs = launcher_dirs(cli.launcher_config.as_deref())?;
+            let price_limit = PriceLimit::parse(&price_limit)?;
+            if !matches!(price_limit, PriceLimit::NothingExtra | PriceLimit::FreeOnly) {
+                bail!(
+                    "`cai run` starts nothing that costs extra (nothing-extra or free-only): paid \
+                     work goes through `cai job`, which asks for approval first"
+                );
+            }
+            if let Some(model) = &model {
+                let Some(profile) = cat.kinds.get_mut(&kind) else {
+                    bail!(run::no_such_kind(&cat, &kind));
+                };
+                run::only_model(profile, model).map_err(anyhow::Error::msg)?;
+            }
+            let cage = start::cage_choice(cage.cage, cage.no_cage)?;
+            // The cage takes an absolute path that no link leads to.
+            let dir = match cage {
+                Some(_) => dir
+                    .canonicalize()
+                    .with_context(|| format!("cannot open {}", dir.display()))?,
+                None => dir,
             };
             let opts = RunOptions {
                 order_id: order_id.clone(),
@@ -827,7 +922,7 @@ fn run_cli(cli: Cli) -> Result<ExitCode> {
                     order_type: order_type.into(),
                     deadline,
                     zone: zone.into(),
-                    price_limit: PriceLimit::parse(&price_limit)?,
+                    price_limit,
                     tools,
                     min_context_tokens: min_context,
                     exclude_makers,
@@ -844,22 +939,14 @@ fn run_cli(cli: Cli) -> Result<ExitCode> {
                 runs_path: runs,
                 quota_timeout,
                 max_age_secs: max_age,
-                cage: None,
+                cage,
                 answer_gate: false,
+                progress: Some("cai run"),
             };
             let records = run::execute(&cat, &ledger, &opts, repo_root)?;
             println!("order {order_id}  slice {slice_id}  request {request_id}");
             for r in &records {
-                let outcome = if r.pass { "PASS" } else { "FAIL" };
-                let detail = match (r.error, r.gate_exit_code) {
-                    (Some(e), _) => e.to_string(),
-                    (None, Some(c)) => format!("gate exit {c}"),
-                    (None, None) => "-".into(),
-                };
-                println!(
-                    "attempt {}  {}  {}  {:.1}s  {}",
-                    r.attempt, r.offer, outcome, r.seconds, detail
-                );
+                println!("attempt {}  {}  {}", r.attempt, r.offer, run::ended(r));
             }
             if !records.last().is_some_and(|r| r.pass) {
                 return Ok(ExitCode::from(1));
@@ -1012,6 +1099,7 @@ fn run_cli(cli: Cli) -> Result<ExitCode> {
             timeout,
             quota_timeout,
             max_age,
+            cage,
             results,
         } => {
             let cat = Catalog::load(&cli.vendors, &cli.accounts, &cli.profiles)?;
@@ -1034,6 +1122,9 @@ fn run_cli(cli: Cli) -> Result<ExitCode> {
                 holder,
                 quota_timeout,
                 max_age_secs: max_age,
+                harnesses: cards(cli.harnesses_dir.as_deref())?,
+                launcher_dirs: launcher_dirs(cli.launcher_config.as_deref())?,
+                cage: start::cage_choice(cage.cage, cage.no_cage)?,
             };
             let ev = run::eval_cases(&cat, &ledger, &cases, &opts, repo_root)?;
             let mut failed = 0usize;
@@ -1114,19 +1205,9 @@ fn run_cli(cli: Cli) -> Result<ExitCode> {
             );
         }
         Cmd::Harnesses { json, check } => {
-            let cards = match &cli.harnesses_dir {
-                Some(dir) => cai::h::load_cards(dir)?,
-                None => cai::h::embedded_cards()?,
-            };
+            let cards = cards(cli.harnesses_dir.as_deref())?;
             if check {
-                let config_path = cli
-                    .launcher_config
-                    .clone()
-                    .or_else(cai::h::default_launcher_config);
-                let launcher_dirs = match &config_path {
-                    Some(path) => cai::h::load_launcher_dirs(path)?,
-                    None => std::collections::BTreeMap::new(),
-                };
+                let launcher_dirs = launcher_dirs(cli.launcher_config.as_deref())?;
                 let missing = cai::h::missing_launchers(&cards, &launcher_dirs, None);
                 if json {
                     let rows: Vec<_> = missing

@@ -11,7 +11,7 @@
 
 use std::collections::BTreeMap;
 use std::io::{Read as _, Write as _};
-use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+use std::os::unix::fs::DirBuilderExt as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -31,6 +31,11 @@ use crate::approval::{
 };
 use crate::job_files::{Folders, Want};
 use crate::run::AttemptOutcome;
+
+/// How old a reading of a quota may be. Every run ends with a fresh one of the plan it drew from,
+/// so jobs that follow each other share it, instead of asking the same plan twice per job at up
+/// to twenty seconds each.
+const READING_SECS: u64 = 60;
 
 /// Settings for `cai job` passed from `main.rs`.
 pub struct JobArgs {
@@ -342,15 +347,8 @@ pub fn run(args: JobArgs) -> Result<ExitCode> {
         order_id,
     } = args;
 
-    // The cage is required and must be an absolute path to an executable file.
-    let cage_ok = cage.is_absolute()
-        && std::fs::metadata(&cage)
-            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0);
-    if !cage_ok {
-        eprintln!(
-            "cai job: --cage must be an absolute path to an executable file: {}",
-            cage.display()
-        );
+    if let Err(e) = crate::start::check_cage(&cage) {
+        eprintln!("cai job: {e:#}");
         return Ok(ExitCode::from(2));
     }
 
@@ -508,9 +506,10 @@ pub fn run(args: JobArgs) -> Result<ExitCode> {
     };
 
     // Unknown kind or tier gives no_offer.
-    let Some(kind) = catalog.kinds.get_mut(&req.kind) else {
-        return finish(&no_offer(&format!("unknown kind {:?}", req.kind)));
-    };
+    if !catalog.kinds.contains_key(&req.kind) {
+        return finish(&no_offer(&crate::run::no_such_kind(&catalog, &req.kind)));
+    }
+    let kind = catalog.kinds.get_mut(&req.kind).expect("looked up above");
     if let Some(tier) = &req.tier
         && !kind.tiers.iter().any(|t| &t.id == tier)
     {
@@ -519,15 +518,10 @@ pub fn run(args: JobArgs) -> Result<ExitCode> {
         return finish(&no_offer(&why));
     }
     let none_left = |kind: &KindProfile| kind.tiers.iter().all(|t| t.candidates.is_empty());
-    // A named model is that model or nothing: the others are not even candidates.
-    if let Some(model) = &req.model {
-        for tier in &mut kind.tiers {
-            tier.candidates.retain(|c| &c.model == model);
-        }
-        if none_left(kind) {
-            let why = format!("model {model:?} is not offered for kind {:?}", req.kind);
-            return finish(&no_offer(&why));
-        }
+    if let Some(model) = &req.model
+        && let Err(why) = crate::run::only_model(kind, model)
+    {
+        return finish(&no_offer(&why));
     }
     // Neither is an offer that cannot make what is wanted. The finished file would show it, but
     // only after a minute and a piece of the quota, and every time again.
@@ -627,7 +621,7 @@ pub fn run(args: JobArgs) -> Result<ExitCode> {
         gate_timeout: 600,
         runs_path: runs,
         quota_timeout: None,
-        max_age_secs: 0,
+        max_age_secs: READING_SECS,
         order_id: req.order_id.clone(),
         slice_id: req.slice_id.clone(),
         request_id: req.request_id.clone(),
@@ -636,6 +630,7 @@ pub fn run(args: JobArgs) -> Result<ExitCode> {
         launcher_dirs,
         cage: Some(cage),
         answer_gate: true,
+        progress: Some("cai job"),
     };
 
     let mut outcomes: Vec<AttemptOutcome> = Vec::new();

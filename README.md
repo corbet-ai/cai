@@ -35,24 +35,25 @@ Global flags: `--vendors DIR` (`v`), `--accounts DIR` (`a`), `--profiles DIR` (`
 Journal flags default to `runs.jsonl`, `results.jsonl`, and `events.jsonl` in the state directory.
 
 ```sh
-cai offers [--kind K] [--tier T] [--json]
+cai offers [--kind K] [--tier T] [--cage PROGRAM] [--json]
 cai observe [--max-age SECS] [--timeout SECS] [--json]
 cai slot take --pool P --units N --holder H [--pid PID] [--json]
 cai slot release (--id ID | --pool P --holder H) [--json]
 cai slot list [--pool P] [--json]
-cai order --kind K [--tier T] [--type now-any-tier|this-tier-wait|deadline-then-upgrade] \
-          [--deadline RFC3339] [--zone public|private|confidential] \
-          [--price-limit free-only|included-only|any|max:N] \
+cai order --kind K --zone public|private|confidential \
+          [--tier T] [--type now-any-tier|this-tier-wait|deadline-then-upgrade] [--deadline RFC3339] \
+          [--price-limit nothing-extra|free-only|included-only|any|max:N] \
           [--tools] [--min-context N] [--exclude-maker M] --dry-run [--json]
-cai run --kind K [--tier T] [--type now|wait|upgrade|now-any-tier|this-tier-wait|deadline-then-upgrade] \
-          [--not-maker M] [--wait-timeout SECS] [--order-id ID] [--slice-id ID] [--request-id ID] \
-          [--price-limit P] --brief FILE --gate 'CMD' [--dir D] [--zone Z] [--runs FILE]
+cai run --kind K --zone Z --brief FILE --gate 'CMD' (--cage PROGRAM | --no-cage) [--dir D] \
+          [--model M] [--tier T] [--price-limit nothing-extra|free-only] [--not-maker M] \
+          [--type now|wait|upgrade|now-any-tier|this-tier-wait|deadline-then-upgrade] \
+          [--wait-timeout SECS] [--order-id ID] [--slice-id ID] [--request-id ID] [--runs FILE]
 cai verdict <order-id> LAND|FIX --by <login@host> --slice-id ID --request-id ID \
             [--base SHA --tip SHA --maker M --session-id SID] [--events FILE]
 cai outcome [--from FILE] [--events FILE]
 cai report [--runs FILE] [--results FILE] [--events FILE]
 cai cases
-cai eval --account A --model M [--access ID] [--case ID] [--results FILE]
+cai eval --account A --model M (--cage PROGRAM | --no-cage) [--access ID] [--case ID] [--results FILE]
 cai job --request FILE --out DIR --cage PROGRAM [--runs FILE] [--wanted FILE]
 cai prompt rules [MODEL] [--kind K] [--json]
 ```
@@ -107,10 +108,33 @@ recognised, the answer is `no_offer`. `seed` is put into the brief, but no harne
 yet, so no result claims it. The failure class `refused` is not produced yet: no harness answer
 is recognised as a content filter's.
 
+### The cage
+
+A harness is a program with the rights of the account that starts it, and the model behind it may
+belong to anybody. The cage is a program that starts it with nothing but its folder and its own
+login: `PROGRAM <work folder> <harness argv...>`, as the `cage` of `caih` does. `cai job` always
+needs one. `cai run` and `cai eval` take it from `--cage` or `CAI_CAGE`, and start without one only
+when told `--no-cage`. The gate goes through it too (as `sh -c CMD`): it runs what the model wrote.
+A harness that takes the brief as a file finds a copy in its folder while it runs, fresh for each
+attempt and gone before the gate looks; no file of the caller's is written over for it.
+
+An offer that cannot be started on this machine is passed over before it gets a slot or a reading
+of its quota: its harness has no card for the model, its launcher is not installed, or the cage has
+no settings for it (`PROGRAM --list` names those it knows; a cage that does not answer speaks
+against nobody). `cai offers` shows the reason under "why not", and `cai run` and `cai job` say it on
+standard error. Where a cage starts nothing after all, it writes why into the file `CAGE_REFUSAL`
+names. That is journaled as `start_failed`, which counts against no model.
+
+### Orders with a gate
+
+`cai run` starts nothing that costs extra. While it runs it says on standard error which offers it
+passes over and why, and how each attempt starts and ends.
+
 `cai run` starts every worker from a harness card, matching offers in declared order
 (as `p/order.toml` declares it; a review-only account is never used for builds).
 Each offer declares parallel lanes as data; a busy offer is skipped, never queued behind (except
-order type `wait`, which polls its named tier). Every attempt reserves its slot(s) and lane through
+order type `wait`, which polls its named tier). The quota of an offer is read when its turn comes,
+not those of all accounts beforehand. Every attempt reserves its slot(s) and lane through
 the slot ledger before the harness starts and settles them when it ends; gate failure, harness
 death, or timeout steps up to the next candidate. One JSON line per attempt lands in the journal
 (`--runs`/`--journal`, default `runs.jsonl` in the state directory): order id, slice id (default:
@@ -149,7 +173,10 @@ Google plan's two separate quota pools (`Gemini Models` and `Claude and GPT mode
 ## Security invariants
 
 - **No briefs in argv:** `{brief}` is rejected at load time. Prompts are written to a mode-0600
-  temp file outside the working directory and delivered via stdin or `{brief_file}`.
+  temp file outside the working directory and delivered via stdin or `{brief_file}`. In a cage
+  `{brief_file}` is a copy in the working directory, which is all the harness sees.
+- **Who may see it is said each time:** `--zone` has no default. An order whose zone was only
+  assumed could hand private text to a free service that keeps what it is sent.
 - **Minimal environment and clean `PATH`:** subprocesses start with `env_clear()`, a small allowlist
   of non-secret variables, and a `PATH` with every empty or relative component stripped.
 - **No free text in records, cache, or stdout:** errors are structured enums (`kind` plus optional

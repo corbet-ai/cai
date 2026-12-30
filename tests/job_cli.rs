@@ -136,7 +136,7 @@ fn fixture(form: &str, harness_script: &str, launch_extra: &str) -> Fixture {
     write_exe(
         &cage,
         &format!(
-            "#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" > \"{}\"\nprintf '%s\\n' \"$(pwd)\" >> \"{}\"\nshift\nexec \"$@\"\n",
+            "#!/usr/bin/env bash\n[ \"$1\" = --list ] && exit 2\nprintf '%s\\n' \"$*\" > \"{}\"\nprintf '%s\\n' \"$(pwd)\" >> \"{}\"\nshift\nexec \"$@\"\n",
             cage_log.display(),
             cage_log.display()
         ),
@@ -991,7 +991,10 @@ fn an_offer_that_cannot_run_is_named_with_what_speaks_against_it() {
     fs::remove_file(fx.bin.join("stubbin")).unwrap();
     let (_, result, _) = order(&fx, "");
     let reason = result["reason"].as_str().unwrap();
-    assert!(reason.ends_with("; did not start: acc1/m1/a1"), "{reason}");
+    assert!(
+        reason.ends_with("(acc1/m1: its launcher stubbin is not installed)"),
+        "{reason}"
+    );
 }
 
 /// The sheet of `m1` with these limits, and a candidate that names its access.
@@ -1184,7 +1187,7 @@ fn a_named_model_is_that_model_or_no_offer() {
     assert_eq!(result["execution"], "no_offer");
     assert_eq!(
         result["reason"],
-        "model \"m9\" is not offered for kind \"rote\""
+        "model \"m9\" is not offered for kind \"rote\", which has m1"
     );
     assert!(!fx.harness_log.exists());
 }

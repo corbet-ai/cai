@@ -215,6 +215,9 @@ fn run_args(
         .args(["--state-dir", state.to_str().unwrap()])
         .args([
             "run",
+            "--zone",
+            "public",
+            "--no-cage",
             "--kind",
             "rote",
             "--brief",
@@ -355,14 +358,17 @@ fn fifty_concurrent_default_runs_never_exceed_offer_lanes() {
 }
 
 #[test]
-fn missing_launcher_is_start_failed_and_next_candidate_runs() {
-    // Lead ruling 3: launcher not found -> start_failed journal line, never counted as
+fn a_failed_start_is_no_attempt_and_the_next_candidate_runs() {
+    // Lead ruling 3: a start that fails -> start_failed journal line, never counted as
     // the offer's failed attempt in the report, AND matching moves on and runs the next candidate.
     let dir = tempfile::tempdir().unwrap();
     let script = "#!/usr/bin/env bash\ncat > /dev/null\nprintf '%s' '{\"result\":\"ok\",\"usage\":{\"input_tokens\":2,\"output_tokens\":1}}'\n";
     let (v, a, p, cards) = lane_catalog(dir.path(), 1, script);
-    // Remove candidate 1's launcher binary: card `stub` names `stubbin`, missing on disk.
-    fs::remove_file(dir.path().join("bin/stubbin")).unwrap();
+    // Candidate 1's launcher is there and cannot be executed.
+    write_exe(
+        &dir.path().join("bin/stubbin"),
+        "#!/nonexistent/interpreter\n",
+    );
     // Add candidate 2 (`stub2` -> `stub2bin`) that IS present and passes the gate.
     write_exe(&dir.path().join("bin/stub2bin"), script);
     let stub_card = fs::read_to_string(cards.join("stub.toml")).unwrap();
@@ -469,7 +475,7 @@ model = "m2"
     .unwrap();
     assert!(
         out.status.success(),
-        "matching must move past missing launcher and pass on candidate 2: {}",
+        "matching must move past the failed start and pass on candidate 2: {}",
         String::from_utf8_lossy(&out.stderr)
     );
     let raw = fs::read_to_string(&runs).unwrap_or_default();
@@ -481,13 +487,7 @@ model = "m2"
     assert!(
         rows.iter()
             .any(|r| r["offer"] == "acc1/m1/a1" && r["error"]["kind"] == "start_failed"),
-        "expected start_failed journal line for missing candidate 1: {rows:?}"
-    );
-    assert!(
-        rows.iter()
-            .filter(|r| r["offer"] == "acc1/m1/a1")
-            .all(|r| r["inflight"] != true),
-        "missing launcher must not leave an intent line: {rows:?}"
+        "expected start_failed journal line for candidate 1: {rows:?}"
     );
     assert!(
         rows.iter()

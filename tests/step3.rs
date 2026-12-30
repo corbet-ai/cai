@@ -337,6 +337,9 @@ model = "m1"
             .args(["--state-dir", state.to_str().unwrap()])
             .args([
                 "run",
+                "--zone",
+                "public",
+                "--no-cage",
                 "--kind",
                 "rote",
                 "--brief",
@@ -418,6 +421,9 @@ fn opencode_provider_quota_marks_exhausted_and_skips_without_spending_attempt() 
             .args(["--state-dir", state.to_str().unwrap()])
             .args([
                 "run",
+                "--zone",
+                "public",
+                "--no-cage",
                 "--kind",
                 "rote",
                 "--brief",
@@ -450,6 +456,9 @@ fn opencode_provider_quota_marks_exhausted_and_skips_without_spending_attempt() 
             .args(["--state-dir", state.to_str().unwrap()])
             .args([
                 "run",
+                "--zone",
+                "public",
+                "--no-cage",
                 "--kind",
                 "rote",
                 "--brief",
@@ -523,6 +532,9 @@ fn launcher_immediate_refusal_marks_exhausted_and_recovers_after_expiry() {
         .args(["--state-dir", state.to_str().unwrap()])
         .args([
             "run",
+            "--zone",
+            "public",
+            "--no-cage",
             "--kind",
             "rote",
             "--brief",
@@ -551,6 +563,9 @@ fn launcher_immediate_refusal_marks_exhausted_and_recovers_after_expiry() {
         .args(["--state-dir", state.to_str().unwrap()])
         .args([
             "run",
+            "--zone",
+            "public",
+            "--no-cage",
             "--kind",
             "rote",
             "--brief",
@@ -590,6 +605,9 @@ fn launcher_immediate_refusal_marks_exhausted_and_recovers_after_expiry() {
         .args(["--state-dir", state.to_str().unwrap()])
         .args([
             "run",
+            "--zone",
+            "public",
+            "--no-cage",
             "--kind",
             "rote",
             "--brief",

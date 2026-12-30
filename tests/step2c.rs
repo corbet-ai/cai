@@ -390,6 +390,9 @@ fn defect1_sigterm_and_sigint_mid_gate_stop_gate_release_slot_and_journal() {
             .args(["--state-dir", state.to_str().unwrap()])
             .args([
                 "run",
+                "--zone",
+                "public",
+                "--no-cage",
                 "--kind",
                 "rote",
                 "--brief",
@@ -507,6 +510,9 @@ fn defect1_harness_sigterm_journals_killed_by_signal() {
         .args(["--state-dir", state.to_str().unwrap()])
         .args([
             "run",
+            "--zone",
+            "public",
+            "--no-cage",
             "--kind",
             "rote",
             "--brief",
@@ -551,7 +557,7 @@ fn defect1_harness_sigterm_journals_killed_by_signal() {
 
 #[test]
 fn defect2_sigkill_mid_run_after_start_failed_is_counted_once_in_report() {
-    // Candidate 1 has missing launcher -> start_failed (attempt 1, rewound).
+    // Candidate 1 has a launcher that cannot be executed -> start_failed (attempt 1, rewound).
     // Candidate 2 starts and sleeps -> SIGKILL cai mid-run -> leaves inflight:true (attempt 1).
     // `cai report` MUST count candidate 2's attempt ONCE (not drop it due to candidate 1's start_failed).
     let dir = tempfile::tempdir().unwrap();
@@ -574,7 +580,7 @@ fn defect2_sigkill_mid_run_after_start_failed_is_counted_once_in_report() {
             pid_file.display()
         ),
     );
-    // cand1bin intentionally missing!
+    write_exe(&bin.join("cand1bin"), "#!/nonexistent/interpreter\n");
     fs::write(
         cards.join("cand1.toml"),
         minimal_card("cand1", "cand1bin", "cand1-run", Some("mk1")),
@@ -679,6 +685,9 @@ model = "m2"
         .args(["--state-dir", state.to_str().unwrap()])
         .args([
             "run",
+            "--zone",
+            "public",
+            "--no-cage",
             "--kind",
             "rote",
             "--brief",
@@ -736,7 +745,7 @@ model = "m2"
 }
 
 #[test]
-fn defect5_missing_launcher_steps_up_and_runs_next_candidate() {
+fn a_candidate_without_its_launcher_is_passed_over_and_the_next_runs() {
     let dir = tempfile::tempdir().unwrap();
     let v = dir.path().join("v");
     let a = dir.path().join("a");
@@ -857,6 +866,9 @@ model = "m2"
         .args(["--state-dir", state.to_str().unwrap()])
         .args([
             "run",
+            "--zone",
+            "public",
+            "--no-cage",
             "--kind",
             "rote",
             "--brief",
@@ -886,9 +898,13 @@ model = "m2"
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
     assert!(
-        rows.iter()
-            .any(|r| r["offer"] == "acc1/m1/a1" && r["error"]["kind"] == "start_failed"),
-        "expected start_failed for cand1: {rows:?}"
+        rows.iter().all(|r| r["offer"] != "acc1/m1/a1"),
+        "what was never started leaves no line: {rows:?}"
+    );
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        said.contains("passed over: acc1/m1: its launcher cand1bin is not installed"),
+        "{said}"
     );
     assert!(
         rows.iter()
@@ -1074,6 +1090,9 @@ model = "sonnet"
         .args(["--state-dir", state.to_str().unwrap()])
         .args([
             "run",
+            "--zone",
+            "public",
+            "--no-cage",
             "--kind",
             "review",
             "--not-maker",
@@ -1137,6 +1156,9 @@ model = "sonnet"
         .args(["--state-dir", state.to_str().unwrap()])
         .args([
             "run",
+            "--zone",
+            "public",
+            "--no-cage",
             "--kind",
             "review",
             "--not-maker",
@@ -1284,6 +1306,9 @@ model = "deepseek-ai/DeepSeek-V4.1-Flash-1017"
         .args(["--state-dir", state.to_str().unwrap()])
         .args([
             "run",
+            "--zone",
+            "public",
+            "--no-cage",
             "--kind",
             "agentic-coding",
             "--not-maker",
@@ -1439,6 +1464,9 @@ model = "sonnet"
         .args(["--state-dir", state.to_str().unwrap()])
         .args([
             "run",
+            "--zone",
+            "public",
+            "--no-cage",
             "--kind",
             "review",
             "--not-maker",
