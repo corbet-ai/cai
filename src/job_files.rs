@@ -49,11 +49,23 @@ pub(crate) fn known_types() -> String {
     TYPES.map(|(name, _)| name).join(", ")
 }
 
-/// Those of them that are pictures, sound or films, for a kind that makes these.
+/// Those of them that a kind of work makes, given its `modalities_out`.
 pub(crate) fn types_of(made: &[String]) -> String {
-    let fits = |name: &&str| made.iter().any(|what| name.starts_with(what.as_str()));
-    let names = TYPES.into_iter().map(|(name, _)| name).filter(fits);
-    names.collect::<Vec<_>>().join(", ")
+    let names = TYPES.into_iter().map(|(name, _)| name);
+    names
+        .filter(|name| is_one_of(name, made))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Whether a media type is one of the modalities, as the kinds of work call them.
+fn is_one_of(name: &str, modalities: &[String]) -> bool {
+    let class = name.split('/').next().unwrap_or_default();
+    modalities.iter().any(|what| match what.as_str() {
+        // The one that is called otherwise there.
+        "3d" => class == "model",
+        what => class == what,
+    })
 }
 
 /// The media type of a file somebody hands in: what its bytes say, and where they only say that
@@ -159,6 +171,11 @@ impl Want {
         self.media_types
             .iter()
             .any(|t| TYPES.iter().any(|(known, _)| known == t))
+    }
+
+    /// Whether what is wanted, or part of it, is what a kind of work makes.
+    pub(crate) fn is_of(&self, made: &[String]) -> bool {
+        self.media_types.iter().any(|name| is_one_of(name, made))
     }
 
     /// Whether the answer of a model can be the wanted file: one file, of a type that is text.

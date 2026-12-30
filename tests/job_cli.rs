@@ -991,36 +991,58 @@ fn a_failed_service_behind_a_model_is_no_bad_work() {
     }
 }
 
-/// Its model would talk about the picture, and the talk would pass for the work.
+/// A model answers all the same, and its words would pass for the work.
 #[test]
-fn a_kind_that_makes_files_is_ordered_with_their_type() {
+fn what_a_kind_lives_on_cannot_be_left_out() {
     let fx = file_fixture("");
     let act = fs::read_to_string(fx.p.join("kinds/act.toml")).unwrap();
-    let kind = act.replace("\"act\"", "\"text-to-image\"");
-    fs::write(fx.p.join("kinds/text-to-image.toml"), kind).unwrap();
-    fs::write(fx.work_req.join("order.md"), "Draw a hat.\n").unwrap();
-    let in_flags = bare_job_command(&fx)
-        .args(["--kind", "text-to-image", "--zone", "public"])
-        .args(["--brief", "order.md"])
-        .output()
-        .unwrap();
+    for kind in ["text-to-image", "image-text-to-image", "image-text-to-text"] {
+        let file = fx.p.join(format!("kinds/{kind}.toml"));
+        fs::write(file, act.replace("\"act\"", &format!("\"{kind}\""))).unwrap();
+    }
+    fs::write(fx.work_req.join("order.md"), "A red hat.\n").unwrap();
+    fs::write(fx.work_req.join("hat.png"), png(640, 480)).unwrap();
+    fs::write(fx.work_req.join("empty.png"), "").unwrap();
+    let ask = |kind: &str, more: &[&str]| {
+        let mut command = bare_job_command(&fx);
+        command.args(["--kind", kind, "--zone", "public", "--brief", "order.md"]);
+        command.args(["--out", "o"]).args(more).output().unwrap()
+    };
+    let makes = |kind: &str| {
+        format!(
+            "\n  want: {kind:?} makes files; say of which type with --want (image/png, image/jpeg, \
+             image/webp, image/svg+xml) and where they go with --out"
+        )
+    };
+    let works_on = |kind: &str| {
+        format!("\n  inputs: {kind:?} works on a file (image); hand it over with --input")
+    };
+    let (draw, change, look) = ("text-to-image", "image-text-to-image", "image-text-to-text");
+
+    // The same from a request file.
     let req = request_json(&fx, &sha256_hex(b"do the work\n"), "");
     let text = fs::read_to_string(&req).unwrap();
-    fs::write(&req, text.replace("\"act\"", "\"text-to-image\"")).unwrap();
-    let out = fx.work_req.join("o");
-    let in_a_file = run_job(&fx, &req, &out);
-    for refused in [in_flags, in_a_file] {
+    fs::write(&req, text.replace("\"act\"", &format!("{draw:?}"))).unwrap();
+
+    for (refused, why) in [
+        (ask(draw, &[]), makes(draw)),
+        (ask(draw, &["--want", "text/markdown"]), makes(draw)),
+        (run_job(&fx, &req, &fx.work_req.join("o")), makes(draw)),
+        (ask(change, &[]), makes(change) + &works_on(change)),
+        (ask(change, &["--want", "image/png"]), works_on(change)),
+        (ask(look, &[]), works_on(look)),
+        (ask(look, &["--input", "empty.png"]), works_on(look)),
+    ] {
         let said = String::from_utf8_lossy(&refused.stderr);
         assert_eq!(refused.status.code(), Some(2), "{said}");
-        assert!(
-            said.contains(
-                "want: \"text-to-image\" makes files; say of which type with --want \
-                 (image/png, image/jpeg, image/webp, image/svg+xml) and where they go with --out"
-            ),
-            "{said}"
-        );
+        assert_eq!(said, format!("cai job: the order is not valid:{why}\n"));
     }
-    assert!(!out.exists() && !fx.harness_log.exists());
+    assert!(!fx.work_req.join("o").exists() && !fx.harness_log.exists());
+
+    // With the picture it is an order and gets a result, here that no model of the test reads one.
+    let taken = ask(look, &["--input", "hat.png"]);
+    assert_eq!(taken.status.code(), Some(1), "{taken:?}");
+    assert_eq!(read_result(&fx.work_req.join("o"))["execution"], "no_offer");
 }
 
 #[test]

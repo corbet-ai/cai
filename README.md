@@ -100,10 +100,11 @@ cai job --kind text-to-image --zone public --brief hat.md --want image/png --asp
 ```
 
 `--zone` says who may see the brief and the files that go with it; nobody guesses it. `--input
-FILE=ROLE` adds files for the model. `--model` asks for that model or nothing, `--tier` for a tier
-of the kind. Without `--out` the answer is printed and nothing stays but the lines in the journal;
-standard error then ends with the model and the id of the request, which is what a quality gate
-names when it judges the answer.
+FILE=ROLE` adds files for the model; work on a picture (`image-text-to-text`, `image-text-to-image`)
+is refused without one. `--model` asks for that model or nothing, `--tier` for a tier of the kind.
+Without `--out` the answer is printed and nothing stays but the lines in the journal; standard error
+then ends with the model and the id of the request, which is what a quality gate names when it
+judges the answer.
 
 A program that keeps ids and hashes of its own sends a job request of the work contract instead
 (`cai job schema`). Flags are made into the same request, so both forms pass the same checks. A

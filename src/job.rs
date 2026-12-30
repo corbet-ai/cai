@@ -496,21 +496,37 @@ pub fn run(args: JobArgs) -> Result<ExitCode> {
         }
     };
 
-    // Such a kind says nothing in words. Ordered without a file, the talk of its model ("I have
-    // started a picture") would pass for the work. Where nobody offers the kind, that is said
-    // further down and comes first.
+    // What a kind lives on cannot be left out. Its model answers all the same ("I have started a
+    // picture", "I see none"), and these words would pass for the work. Where nobody offers the
+    // kind, that is said further down and comes first.
     let served = catalog.kinds.contains_key(&req.kind);
-    let made = catalog.kinds_vocab.iter().find(|k| k.id == req.kind);
-    let made = made.map_or(&[][..], |k| &k.modalities_out);
-    let in_files = |what: &String| matches!(what.as_str(), "image" | "video" | "audio" | "3d");
-    if served && req.want.is_none() && !made.is_empty() && made.iter().all(in_files) {
-        eprintln!(
-            "cai job: the order is not valid:\n  want: {:?} makes files; say of which type with \
-             --want ({}) and where they go with --out",
-            req.kind,
-            types_of(made)
-        );
-        return Ok(ExitCode::from(2));
+    let kinds = &catalog.kinds_vocab;
+    if let Some(kind) = kinds.iter().find(|k| served && k.id == req.kind) {
+        let mut missing = Vec::new();
+        let made = &kind.modalities_out;
+        if kind.makes_only_media() && !req.want.as_ref().is_some_and(|want| want.is_of(made)) {
+            missing.push(format!(
+                "want: {:?} makes files; say of which type with --want ({}) and where they go with \
+                 --out",
+                kind.id,
+                types_of(made)
+            ));
+        }
+        if let Some(what) = kind.works_on()
+            && files.inputs.iter().all(|(.., bytes)| bytes.is_empty())
+        {
+            missing.push(format!(
+                "inputs: {:?} works on a file ({what}); hand it over with --input",
+                kind.id
+            ));
+        }
+        if !missing.is_empty() {
+            eprintln!(
+                "cai job: the order is not valid:\n  {}",
+                missing.join("\n  ")
+            );
+            return Ok(ExitCode::from(2));
+        }
     }
 
     // Validate optional --wanted FILE and deadline before creating the output directory.
