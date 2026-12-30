@@ -832,7 +832,7 @@ for r in all_rows:
     assert r["order_id"] == "o-proof-1" and r["slice_id"] == "o-proof-1" and r["request_id"] == req_id, r
 rows = [r for r in all_rows if not r.get("inflight")]
 assert len(rows) == 4, rows
-assert rows[0]["attempt"] == 1 and rows[0]["pass"] is False and rows[0]["error"] == {"kind": "rate_limit"}, rows[0]
+assert rows[0]["attempt"] == 1 and rows[0]["pass"] is False and rows[0]["error"] == {"kind": "rate_limit", "http_status": 429}, rows[0]
 assert rows[1]["gate"] == "fail" and rows[1]["pass"] is False, rows[1]
 assert rows[2]["error"] == {"kind": "timed_out"} and rows[2]["pass"] is False, rows[2]
 assert rows[3]["attempt"] == 4 and rows[3]["pass"] is True and rows[3]["account"] == "priv-acc", rows[3]

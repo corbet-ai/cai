@@ -2045,7 +2045,11 @@ fn eval_cases_with(
             && opts.access.as_deref().is_none_or(|a| o.access_id == a)
     });
     if !has_offer {
-        bail!("no derived offer for {}/{}", opts.account, opts.model);
+        bail!(
+            "account {:?} offers no model {:?} this way; `cai offers` lists what there is",
+            opts.account,
+            opts.model
+        );
     }
 
     let starter = Starter::new(&opts.harnesses, &opts.launcher_dirs, opts.cage.as_deref());
@@ -2595,7 +2599,10 @@ model = "m3"
         assert_eq!(recs.len(), 2);
         assert_eq!(recs[0].model, "m1");
         assert!(!recs[0].pass);
-        assert_eq!(recs[0].error, Some(ErrorInfo::new(ErrorKind::RateLimit)));
+        // The number stays, for it tells later why nothing came. The words around it do not.
+        let error = recs[0].error.as_ref().expect("the attempt failed");
+        assert_eq!(error.kind, ErrorKind::RateLimit);
+        assert_eq!(error.http_status, Some(429));
         let raw_jsonl = std::fs::read_to_string(&runs).unwrap();
         assert!(!raw_jsonl.contains("SECRET_BRIEF_XYZ"));
         assert!(!raw_jsonl.contains("dXNlcjpwYXNz"));

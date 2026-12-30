@@ -17,7 +17,7 @@ use std::process::ExitCode;
 
 use anyhow::{Context, Result, bail};
 use cai_m::{Catalog, Order, OrderType, PriceLimit, Zone};
-use caih::error::ErrorKind;
+use caih::error::{ErrorInfo, ErrorKind};
 use caip::KindProfile;
 use caip::prompt::{PromptLimits, PromptSheet};
 use cais::Ledger;
@@ -30,7 +30,7 @@ use crate::approval::{
     parse_usd_to_microusd,
 };
 use crate::ask::{Ask, Files, InputFile};
-use crate::job_files::{Folders, InputNeeds, Want, needs_of, tokens_of_text};
+use crate::job_files::{Folders, InputNeeds, Want, needs_of, tokens_of_text, types_of};
 use crate::run::AttemptOutcome;
 
 /// Room for the answer in the context of a model. Few answers are longer; one that does not fit
@@ -112,11 +112,17 @@ fn read_no_link(base: &Path, rel: &Path) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn failure_class(kind: ErrorKind) -> &'static str {
-    match kind {
+fn failure_class(error: &ErrorInfo) -> &'static str {
+    match error.kind {
         ErrorKind::QuotaExceeded | ErrorKind::RateLimit | ErrorKind::PaymentRequired => "quota",
         ErrorKind::AuthError => "auth",
         ErrorKind::NetworkError => "transport",
+        // It broke down, and a later try may get through. What it turned down (a 4xx), it will
+        // turn down again.
+        ErrorKind::ProviderError if error.http_status.is_none_or(|status| status >= 500) => {
+            "transport"
+        }
+        ErrorKind::Refused => "refused",
         _ => "harness",
     }
 }
@@ -303,6 +309,17 @@ fn why_failed(outcome: &AttemptOutcome) -> String {
         (None, ErrorKind::NonZeroExit, Some(125)) => {
             format!("{error}, the code of a cage that refuses to start")
         }
+        (None, ErrorKind::ProviderError, _) => match error.http_status {
+            Some(status) => format!("the provider failed or turned it down (HTTP {status})"),
+            None => "the provider failed or turned it down".to_owned(),
+        },
+        (None, ErrorKind::CutOff, _) => {
+            "the answer was cut off: it grew longer than this model may write at once".to_owned()
+        }
+        (None, ErrorKind::Refused, _) => {
+            "a filter of the provider refused the question or the answer".to_owned()
+        }
+        (None, ErrorKind::Empty, _) => "the answer came without a word".to_owned(),
         _ => error.to_string(),
     }
 }
@@ -478,6 +495,23 @@ pub fn run(args: JobArgs) -> Result<ExitCode> {
             return Ok(ExitCode::from(2));
         }
     };
+
+    // Such a kind says nothing in words. Ordered without a file, the talk of its model ("I have
+    // started a picture") would pass for the work. Where nobody offers the kind, that is said
+    // further down and comes first.
+    let served = catalog.kinds.contains_key(&req.kind);
+    let made = catalog.kinds_vocab.iter().find(|k| k.id == req.kind);
+    let made = made.map_or(&[][..], |k| &k.modalities_out);
+    let in_files = |what: &String| matches!(what.as_str(), "image" | "video" | "audio" | "3d");
+    if served && req.want.is_none() && !made.is_empty() && made.iter().all(in_files) {
+        eprintln!(
+            "cai job: the order is not valid:\n  want: {:?} makes files; say of which type with \
+             --want ({}) and where they go with --out",
+            req.kind,
+            types_of(made)
+        );
+        return Ok(ExitCode::from(2));
+    }
 
     // Validate optional --wanted FILE and deadline before creating the output directory.
     let wanted_file = match wanted {
@@ -836,7 +870,10 @@ pub fn run(args: JobArgs) -> Result<ExitCode> {
     } else if kind == Some(ErrorKind::TimedOut) {
         ("timed_out", "harness")
     } else {
-        ("failed", kind.map_or("harness", failure_class))
+        (
+            "failed",
+            rec.error.as_ref().map_or("harness", failure_class),
+        )
     };
     let mut result = if done {
         for line in &trouble {

@@ -6,7 +6,7 @@ exclude = ["cases"]
 resolver = "3"
 
 [workspace.package]
-version = "0.9.0"
+version = "0.10.0"
 edition = "2024"
 publish = false
 
@@ -16,17 +16,17 @@ clap = { version = "4.6.10", features = ["derive", "env"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 tempfile = "3.27.0"
-caib = { git = "https://git.corbet.ch/corbet-ai/caib.git", rev = "f0bb3629fdda4f01ff1a4bc0a381907e9c0099ce" }
+caib = { git = "https://git.corbet.ch/corbet-ai/caib.git", rev = "3b7bd3558c6044122e2abfb8ee906dba65c8c037" }
 caie = { git = "https://git.corbet.ch/corbet-ai/caie.git", rev = "6af6be561992a745b1e8344b3d5c8f1a57b21e1f", default-features = false }
-caih = { git = "https://git.corbet.ch/corbet-ai/caih.git", rev = "42dcfb3f78bbd83e4e2cdebed8d2bdcdb656e94b" }
+caih = { git = "https://git.corbet.ch/corbet-ai/caih.git", rev = "1c73fa971358a054318877ad1a796ce348075f28" }
 caii = { git = "https://git.corbet.ch/corbet-ai/caii.git", rev = "1bd644ebe5a5b2170cd2c1803e675219b11f544d" }
-cai-m = { git = "https://git.corbet.ch/corbet-ai/caim.git", rev = "6a5df5390b6d9864cf07a802efc81191d558d570" }
-caio = { git = "https://git.corbet.ch/corbet-ai/caio.git", rev = "9a1cc9a532cd7c9fea1ea08359f7f8d789bacf23" }
-caip = { git = "https://git.corbet.ch/corbet-ai/caip.git", rev = "11ba58f0ed57b1273f6ab5c74cf76ed2565f3a98" }
-cais = { git = "https://git.corbet.ch/corbet-ai/cais.git", rev = "a932721a1ec4fbe986a6fcb3c39eae49069363d9" }
-caiu = { git = "https://git.corbet.ch/corbet-ai/caiu.git", rev = "f2bc51ebd64ed698471a350849e7ede5909f0c51" }
+cai-m = { git = "https://git.corbet.ch/corbet-ai/caim.git", rev = "a9fe0ad7ed68a78e733e6ffc610d47b725c397b9" }
+caio = { git = "https://git.corbet.ch/corbet-ai/caio.git", rev = "260cda9a4824c63501774a145c0b4995da70433b" }
+caip = { git = "https://git.corbet.ch/corbet-ai/caip.git", rev = "56bcd3575d7936658616be1f6bf4e7cb85759cf1" }
+cais = { git = "https://git.corbet.ch/corbet-ai/cais.git", rev = "de2bd11e2375eace26ba8ea015e1a5a5418ab0ea" }
+caiu = { git = "https://git.corbet.ch/corbet-ai/caiu.git", rev = "0ae2f7a735c726a72c4911bcb5927f19cac3d8ca" }
 caif = { git = "https://forge.corbet.ch/corbet-ai/caif.git", rev = "8e0b45e7d7bfcaa8cb097b627cdf29e2a7a013eb" }
-caic = { git = "https://git.corbet.ch/corbet-ai/caic.git", rev = "6efc0c39a3dde521d6a418285e182cfe4505c6e2" }
+caic = { git = "https://git.corbet.ch/corbet-ai/caic.git", rev = "5f587f7606fa937bbf071813a405cb1a756a6213" }
 sha2 = "0.11"
 rustix = { version = "1", features = ["fs"] }
 data-encoding = "2.11.1"

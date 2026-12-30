@@ -86,7 +86,17 @@ pub fn query(
                 .values()
                 .any(|s| named(&s.reader) || s.answers.iter().any(|a| named(&a.model)));
         if want.is_empty() || !known {
-            bail!("unknown model {want:?}");
+            let mut names: Vec<&str> = Vec::new();
+            for sheet in sheets.values() {
+                names.push(&sheet.reader);
+                names.extend(sheet.answers.iter().map(|a| a.model.as_str()));
+            }
+            names.sort_unstable();
+            names.dedup();
+            bail!(
+                "no model is called {want:?}; there are rules for {}",
+                names.join(", ")
+            );
         }
     }
 

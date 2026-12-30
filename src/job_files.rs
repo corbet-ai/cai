@@ -49,6 +49,13 @@ pub(crate) fn known_types() -> String {
     TYPES.map(|(name, _)| name).join(", ")
 }
 
+/// Those of them that are pictures, sound or films, for a kind that makes these.
+pub(crate) fn types_of(made: &[String]) -> String {
+    let fits = |name: &&str| made.iter().any(|what| name.starts_with(what.as_str()));
+    let names = TYPES.into_iter().map(|(name, _)| name).filter(fits);
+    names.collect::<Vec<_>>().join(", ")
+}
+
 /// The media type of a file somebody hands in: what its bytes say, and where they only say that
 /// it is text, what the ending of its name says.
 pub(crate) fn media_type_of(path: &Path, bytes: &[u8]) -> &'static str {
@@ -564,6 +571,18 @@ impl From<&str> for Missed {
     }
 }
 
+/// Whether a model that left no file says that the service behind its tool failed, as one does
+/// that has its pictures drawn by another: "reported a 503 (no capacity available) error". Its
+/// words are looked at for these signs and never repeated.
+fn tells_of_a_failed_service(said: &str) -> bool {
+    let said = said.to_ascii_lowercase();
+    let signs = ["no capacity", "overloaded", "unavailable", "exhausted"];
+    signs.iter().any(|sign| said.contains(sign))
+        || said
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|word| matches!(word, "429" | "500" | "502" | "503" | "504" | "529"))
+}
+
 /// Read what lies in `work/files`.
 fn collect(work: &Path, want: &Want) -> std::result::Result<Vec<Found>, Missed> {
     const GONE: &str = "the folder files/ is missing, a link, or cannot be read";
@@ -893,16 +912,23 @@ impl crate::run::AttemptHooks for Folders {
         };
         // Where files are wanted the files are the answer, so words or no words decide nothing.
         let said = answer.take();
-        let verdict = match said {
+        let verdict = match said.as_deref() {
             _ if self.tools => collect(&self.current, want).map(Accepted),
-            Some(said) => accept_answer(&said, want).map_err(Missed::Other),
+            Some(said) => accept_answer(said, want).map_err(Missed::Other),
             None => Err("the answer was empty".into()),
         };
         let pass = verdict.is_ok();
+        let no_service = matches!(verdict, Err(Missed::Count(0)))
+            && said.as_deref().is_some_and(tells_of_a_failed_service);
         record.pass = pass;
         record.winner = pass;
         record.gate = Some(if pass { "pass" } else { "fail" }.to_owned());
-        record.error = (!pass).then(|| ErrorInfo::new(ErrorKind::GateFailed));
+        record.error = (!pass).then(|| {
+            ErrorInfo::new(match no_service {
+                true => ErrorKind::ProviderError,
+                false => ErrorKind::GateFailed,
+            })
+        });
         match verdict {
             Ok(found) => {
                 self.accepted = Some(found);
@@ -910,6 +936,11 @@ impl crate::run::AttemptHooks for Folders {
             }
             Err(missed) => {
                 let mut why = missed.told(want);
+                if no_service {
+                    why.push_str(
+                        ", and its model says that the provider failed or had no capacity",
+                    );
+                }
                 if let Missed::Count(got) = missed {
                     self.counts.push(got);
                 }

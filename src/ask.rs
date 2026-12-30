@@ -8,7 +8,7 @@
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use cai_m::Zone;
 use serde_json::{Value, json};
 
@@ -47,7 +47,9 @@ pub(crate) struct Files {
 impl Ask {
     /// The request these flags stand for, with its files. All ids come from the id of the job.
     pub(crate) fn request(self, job_id: &str) -> Result<(Value, Files)> {
-        let brief = read(&self.brief)?;
+        // The most natural slip is to give the text itself.
+        let brief = read(&self.brief)
+            .map_err(|e| anyhow!("{e:#}; --brief names a file, and \"-\" is standard input"))?;
         if brief.iter().all(u8::is_ascii_whitespace) {
             bail!("the brief is empty");
         }
@@ -254,6 +256,8 @@ mod tests {
         let mut folder = ask(brief);
         folder.inputs = vec![dir.path().join("more").display().to_string()];
         assert!(why(folder).ends_with("more is a folder: name the files in it"));
-        assert!(why(ask(dir.path().join("none.md"))).starts_with("cannot read "));
+        let slip = why(ask("Write a line.".into()));
+        assert!(slip.starts_with("cannot read Write a line.: "), "{slip}");
+        assert!(slip.contains("--brief names a file"), "{slip}");
     }
 }

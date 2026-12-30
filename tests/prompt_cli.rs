@@ -619,6 +619,15 @@ fn a_beginning_of_a_name_and_no_kind_show_every_sheet_that_fits() {
         text.starts_with("other-1 (text-to-image; not offered;"),
         "{text}"
     );
+
+    // A slip of the pen is answered with the names there are.
+    let slip = fx.run(&["prompt", "rules", "exmaple"]);
+    assert_eq!(slip.status.code(), Some(2));
+    assert_eq!(
+        String::from_utf8_lossy(&slip.stderr),
+        "cai: no model is called \"exmaple\"; there are rules for example-driver-1, \
+         example-image-1, other-1, other-2\n"
+    );
 }
 
 #[test]

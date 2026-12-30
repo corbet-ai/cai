@@ -127,6 +127,9 @@ attempts what each of them missed, with the measured value and the wanted one
 (`aspect: 864x1152, wanted 4:5; min_width: 864, wanted 1080`). Nothing a model or its harness
 wrote is repeated there. Standard error has more for the person who reads it: after a failed
 attempt the last words of the harness (`it said: ...`), without what looks like a key.
+`failure_class` says what helps: `quota` (a limit is reached) and `transport` (the line or the
+provider is down) go away with time, `auth` needs a login, `refused` (a filter turned it down)
+needs another order, and `harness` is everything else.
 
 Paid work: a request with a `price_limit` for which no free or plan offer is left becomes a
 question to an approval service (`CAI_APPROVAL_URL`, this computer only; the caller's secret in
@@ -156,13 +159,14 @@ Where a provider cannot be reached, its other models are passed over in this ord
 
 ### Files instead of an answer
 
-A request with `want` (`--want`) orders files. The brief gets a short section saying what is
-wanted (and `seed`, when given; for text jobs `seed` is appended on its own) and where it goes. A
-model with tools puts the finished files into `files/`; those are the answer, with or without
-words. A model that is asked directly gives the file as its answer; a code fence around it, or
-talk before and after a single block that fits, is left out. An attempt fails, and the next offer
-is tried, unless `files/` holds exactly `count` plain files (no links, no folders), or the answer
-is one, that are of one of the `media_types`:
+A request with `want` (`--want`) orders files. A kind that makes nothing but pictures, sound or
+films is refused without it: the words of its model would pass for the picture. The brief gets a
+short section saying what is wanted (and `seed`, when given; for text jobs `seed` is appended on its
+own) and where it goes. A model with tools puts the finished files into `files/`; those are the
+answer, with or without words. A model that is asked directly gives the file as its answer; a code
+fence around it, or talk before and after a single block that fits, is left out. An attempt fails,
+and the next offer is tried, unless `files/` holds exactly `count` plain files (no links, no
+folders), or the answer is one, that are of one of the `media_types`:
 
 | Told by | Types |
 |---|---|
@@ -183,8 +187,9 @@ models that leave the same wrong number of files did what the brief says, agains
 order ends there with that reason, instead of asking everybody. Accepted files land in
 `DIR/files/` under plain names and are listed in `outputs` with what was measured. If none of
 `media_types` can be recognised, the answer is `no_offer`. `seed` is put into the brief,
-but no harness reports one yet, so no result claims it. The failure class `refused` is not produced
-yet: no harness answer is recognised as a content filter's.
+but no harness reports one yet, so no result claims it. Where a model has its pictures drawn by
+another service, left no file and says that this service failed, the attempt is journaled as the
+failure of a provider (`provider_error`) and not as bad work of the model.
 
 ### The cage
 

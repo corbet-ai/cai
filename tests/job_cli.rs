@@ -703,6 +703,66 @@ fn quota_is_reported_also_when_the_order_waits() {
     assert_eq!(result["reason"], "rate_limit (exit 1)");
 }
 
+/// Why there is no answer reaches the sender and the journal: it decides what to do next, and
+/// whether the attempt says anything about the model.
+#[test]
+fn the_sender_learns_why_no_answer_came() {
+    let from_claude = |status: u16| {
+        format!(r#"{{"type":"result","is_error":true,"api_error_status":{status},"result":"no"}}"#)
+    };
+    let from_caig = |kind: &str| {
+        format!(r#"{{"type":"result","is_error":true,"result":"","error":{{"type":"{kind}"}}}}"#)
+    };
+    let failed = "the provider failed or turned it down";
+    for (line, class, reason, kind) in [
+        (
+            from_claude(503),
+            "transport",
+            format!("{failed} (HTTP 503)"),
+            "provider_error",
+        ),
+        (
+            from_claude(404),
+            "harness",
+            format!("{failed} (HTTP 404)"),
+            "provider_error",
+        ),
+        (
+            from_caig("cut_off"),
+            "harness",
+            "the answer was cut off: it grew longer than this model may write at once".into(),
+            "cut_off",
+        ),
+        (
+            from_caig("refused"),
+            "refused",
+            "a filter of the provider refused the question or the answer".into(),
+            "refused",
+        ),
+        (
+            from_caig("empty"),
+            "harness",
+            "the answer came without a word".into(),
+            "empty",
+        ),
+    ] {
+        let script = format!("#!/usr/bin/env bash\ncat > /dev/null\necho '{line}'\nexit 1\n");
+        let fx = fixture("subscription", &script, "");
+        let req = request_json(&fx, &sha256_hex(b"do the work\n"), "");
+        let out = fx.dir.path().join("out");
+        let output = run_job(&fx, &req, &out);
+        assert_eq!(output.status.code(), Some(1), "{kind}");
+        let result = read_result(&out);
+        assert_eq!(result["execution"], "failed", "{kind}");
+        assert_eq!(result["failure_class"], class, "{kind}");
+        assert_eq!(result["reason"], reason, "{kind}");
+        let journal = fs::read_to_string(fx.dir.path().join("runs.jsonl")).unwrap();
+        let ended: serde_json::Value =
+            serde_json::from_str(journal.lines().last().unwrap()).unwrap();
+        assert_eq!(ended["error"]["kind"], kind, "{ended}");
+    }
+}
+
 /// A harness that is given the name of the brief finds it in its working directory: the cage shows
 /// it no other place.
 #[test]
@@ -897,6 +957,70 @@ fn wanted_files_come_back_measured_and_the_brief_says_what_was_wanted() {
         assert!(brief.contains(line), "{line:?} in {brief}");
     }
     assert!(!brief.contains("seconds") && !brief.contains("voice"));
+}
+
+/// A model that lets another service draw is not to blame when that service is down: the attempt
+/// failed, but it says nothing about the work of the model.
+#[test]
+fn a_failed_service_behind_a_model_is_no_bad_work() {
+    const NONE: &str = "count: 0 in the folder files/, wanted 1";
+    for (said, kind, class, more) in [
+        (
+            "The image-generator reported a 503 (no capacity available) error.",
+            "provider_error",
+            "transport",
+            ", and its model says that the provider failed or had no capacity",
+        ),
+        ("I drew 1503 lines of rain.", "gate_failed", "harness", ""),
+    ] {
+        let fx = file_fixture("");
+        let script = format!(
+            "#!/usr/bin/env bash\ncat > /dev/null\necho '{}'\n",
+            serde_json::json!({"result": said, "session_id": "s", "usage": {"input_tokens": 1}})
+        );
+        write_exe(&fx.bin.join("stubbin"), &script);
+        let (code, result, _) = order(&fx, ONE_PNG);
+        assert_eq!(code, 1);
+        assert_eq!(result["failure_class"], class, "{result}");
+        assert_eq!(result["reason"], format!("{NONE}{more}"));
+        let journal = fs::read_to_string(fx.dir.path().join("runs.jsonl")).unwrap();
+        let ended: serde_json::Value =
+            serde_json::from_str(journal.lines().last().unwrap()).unwrap();
+        assert_eq!(ended["error"]["kind"], kind, "{ended}");
+        assert_eq!(ended["gate"], "fail", "{ended}");
+    }
+}
+
+/// Its model would talk about the picture, and the talk would pass for the work.
+#[test]
+fn a_kind_that_makes_files_is_ordered_with_their_type() {
+    let fx = file_fixture("");
+    let act = fs::read_to_string(fx.p.join("kinds/act.toml")).unwrap();
+    let kind = act.replace("\"act\"", "\"text-to-image\"");
+    fs::write(fx.p.join("kinds/text-to-image.toml"), kind).unwrap();
+    fs::write(fx.work_req.join("order.md"), "Draw a hat.\n").unwrap();
+    let in_flags = bare_job_command(&fx)
+        .args(["--kind", "text-to-image", "--zone", "public"])
+        .args(["--brief", "order.md"])
+        .output()
+        .unwrap();
+    let req = request_json(&fx, &sha256_hex(b"do the work\n"), "");
+    let text = fs::read_to_string(&req).unwrap();
+    fs::write(&req, text.replace("\"act\"", "\"text-to-image\"")).unwrap();
+    let out = fx.work_req.join("o");
+    let in_a_file = run_job(&fx, &req, &out);
+    for refused in [in_flags, in_a_file] {
+        let said = String::from_utf8_lossy(&refused.stderr);
+        assert_eq!(refused.status.code(), Some(2), "{said}");
+        assert!(
+            said.contains(
+                "want: \"text-to-image\" makes files; say of which type with --want \
+                 (image/png, image/jpeg, image/webp, image/svg+xml) and where they go with --out"
+            ),
+            "{said}"
+        );
+    }
+    assert!(!out.exists() && !fx.harness_log.exists());
 }
 
 #[test]
