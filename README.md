@@ -69,8 +69,8 @@ cai admin harnesses [--check]
 cai admin import MODELS_DEV LITELLM TIME
 ```
 
-The journals `runs.jsonl`, `results.jsonl` and `events.jsonl` lie in the state directory
-(`--state-dir`, usually `$XDG_STATE_HOME/cai`).
+The journals `runs.jsonl`, `results.jsonl`, `events.jsonl` and `quota.jsonl` (every reading of a
+quota that was taken) lie in the state directory (`--state-dir`, usually `$XDG_STATE_HOME/cai`).
 
 ### The market
 

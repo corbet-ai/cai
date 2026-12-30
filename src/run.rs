@@ -174,6 +174,8 @@ pub(crate) struct RunRecordInput<'a> {
     pub(crate) offer: String,
     pub(crate) harness: String,
     pub(crate) maker: &'a str,
+    pub(crate) zone: Zone,
+    pub(crate) named_model: bool,
     pub(crate) started_at: String,
     pub(crate) exit_code: Option<i32>,
     pub(crate) gate: Option<String>,
@@ -207,6 +209,8 @@ pub(crate) fn build_run_record(input: RunRecordInput<'_>) -> RunRecord {
         offer: input.offer,
         harness: input.harness,
         maker: input.maker.to_owned(),
+        zone: input.zone.as_str().to_owned(),
+        named: input.named_model,
         started_at: input.started_at,
         exit_code: input.exit_code,
         gate: input.gate,
@@ -232,6 +236,8 @@ pub(crate) fn append_run_record(runs_path: &Path, rec: &RunRecord) -> Result<()>
 #[derive(Debug, Clone)]
 pub struct RunOptions {
     pub order: Order,
+    /// The order names its model, and the catalogue was cut down to it ([`only_model`]).
+    pub named_model: bool,
     pub brief_path: PathBuf,
     pub gate: String,
     pub dir: PathBuf,
@@ -477,10 +483,9 @@ impl<'a> Readings<'a> {
         ledger: &'a Ledger,
         max_age_secs: u64,
         quota_timeout: Option<u64>,
-        repo_root: Option<&'a Path>,
     ) -> Self {
         let look = move |targets: &[PoolTarget], max_age_secs| {
-            let seen = ledger.observe_all(targets, max_age_secs, quota_timeout, repo_root)?;
+            let seen = ledger.observe_all(targets, max_age_secs, quota_timeout)?;
             Ok(seen.pools)
         };
         Self::new(catalog, max_age_secs, Box::new(look))
@@ -1143,6 +1148,8 @@ fn run_attempt<'a>(
             offer: offer_key_of(offer),
             harness: harness_id.clone(),
             maker: &offer.maker,
+            zone: opts.order.zone,
+            named_model: opts.named_model,
             started_at: started_at.clone(),
             exit_code: outcome.code,
             gate,
@@ -1975,19 +1982,8 @@ fn execute_with(
 }
 
 /// Carry out one order.
-pub fn execute(
-    catalog: &Catalog,
-    ledger: &Ledger,
-    opts: &RunOptions,
-    repo_root: Option<&Path>,
-) -> Result<Vec<RunRecord>> {
-    let mut readings = Readings::live(
-        catalog,
-        ledger,
-        opts.max_age_secs,
-        opts.quota_timeout,
-        repo_root,
-    );
+pub fn execute(catalog: &Catalog, ledger: &Ledger, opts: &RunOptions) -> Result<Vec<RunRecord>> {
+    let mut readings = Readings::live(catalog, ledger, opts.max_age_secs, opts.quota_timeout);
     execute_with(catalog, ledger, opts, &mut readings, None, None)
 }
 
@@ -1997,17 +1993,10 @@ pub fn execute_with_outcomes(
     catalog: &Catalog,
     ledger: &Ledger,
     opts: &RunOptions,
-    repo_root: Option<&Path>,
     outcomes: &mut Vec<AttemptOutcome>,
     hooks: &mut dyn AttemptHooks,
 ) -> Result<Vec<RunRecord>> {
-    let mut readings = Readings::live(
-        catalog,
-        ledger,
-        opts.max_age_secs,
-        opts.quota_timeout,
-        repo_root,
-    );
+    let mut readings = Readings::live(catalog, ledger, opts.max_age_secs, opts.quota_timeout);
     execute_with(
         catalog,
         ledger,
@@ -2265,15 +2254,8 @@ pub fn eval_cases(
     ledger: &Ledger,
     cases: &[Case],
     opts: &EvalOptions,
-    repo_root: Option<&Path>,
 ) -> Result<EvalOutcome> {
-    let mut readings = Readings::live(
-        catalog,
-        ledger,
-        opts.max_age_secs,
-        opts.quota_timeout,
-        repo_root,
-    );
+    let mut readings = Readings::live(catalog, ledger, opts.max_age_secs, opts.quota_timeout);
     eval_cases_with(catalog, ledger, cases, opts, &mut readings)
 }
 
@@ -2512,6 +2494,7 @@ model = "m3"
 
     fn base_opts(dir: &Path, brief: PathBuf, runs: PathBuf, gate: &str) -> RunOptions {
         RunOptions {
+            named_model: false,
             order: Order {
                 kind: "act".into(),
                 tier: Some("fast".into()),
@@ -3594,7 +3577,7 @@ model = "m1"
             .publish_observations(&[fresh_obs("acc1/g1", 0.0, None)])
             .unwrap();
         // The plan itself says that 77 are left by now.
-        let mut readings = Readings::live(&cat, &ledger, READING_SECS, Some(5), None);
+        let mut readings = Readings::live(&cat, &ledger, READING_SECS, Some(5));
         readings.targets.retain(|t| t.pool == "acc1/g1");
         readings.targets[0].observer = caio::ObserverConfig {
             kind: caio::ObserverKind::AgyUsage,

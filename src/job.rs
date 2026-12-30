@@ -65,7 +65,6 @@ pub struct JobArgs {
     /// Folder of the prompt sheets, which say the limits of a model; without one the built-in.
     pub prompt_sheets: Option<PathBuf>,
     pub launcher_dirs: BTreeMap<String, PathBuf>,
-    pub repo_root: Option<PathBuf>,
     pub order_id: String,
 }
 
@@ -443,7 +442,6 @@ pub fn run(args: JobArgs) -> Result<ExitCode> {
         harnesses,
         prompt_sheets,
         launcher_dirs,
-        repo_root,
         order_id,
     } = args;
 
@@ -663,6 +661,7 @@ pub fn run(args: JobArgs) -> Result<ExitCode> {
         _ => OrderType::NowAnyTier,
     };
     let opts = crate::run::RunOptions {
+        named_model: req.model.is_some(),
         order: Order {
             kind: req.kind.clone(),
             tier: req.tier.clone(),
@@ -699,14 +698,8 @@ pub fn run(args: JobArgs) -> Result<ExitCode> {
     };
 
     let mut outcomes: Vec<AttemptOutcome> = Vec::new();
-    let records = crate::run::execute_with_outcomes(
-        &catalog,
-        &ledger,
-        &opts,
-        repo_root.as_deref(),
-        &mut outcomes,
-        &mut folders,
-    );
+    let records =
+        crate::run::execute_with_outcomes(&catalog, &ledger, &opts, &mut outcomes, &mut folders);
     if let Err(e) = &records {
         // A result, not a refusal: the sender has to learn what became of it.
         if let Some(none) = e.downcast_ref::<crate::run::NoOffer>() {
@@ -730,6 +723,7 @@ pub fn run(args: JobArgs) -> Result<ExitCode> {
                     wait: &req.wait,
                     deadline_epoch,
                     zone,
+                    named_model: req.model.is_some(),
                     exclude_makers: &req.exclude_makers,
                     price_limit: req.price_limit,
                     brief_for_model: &folders.brief_for(false),

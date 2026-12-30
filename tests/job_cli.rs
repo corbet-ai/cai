@@ -369,6 +369,9 @@ fn good_path_writes_answer_and_result_and_uses_cage() {
         assert_eq!(row["order_id"], "ord-0001", "{row}");
         assert_eq!(row["slice_id"], "slc-0001", "{row}");
         assert_eq!(row["request_id"], "req-0001", "{row}");
+        // Which work it was, for whoever compares models by their results.
+        assert_eq!(row["zone"], "public", "{row}");
+        assert!(row.get("named").is_none(), "{row}");
     }
     // The brief the model got lists the inputs.
     let brief = fs::read_to_string(out.join("work/brief.md")).unwrap();
@@ -1220,6 +1223,11 @@ fn a_named_model_is_that_model_or_no_offer() {
     assert_eq!(code, 0);
     assert_eq!(result["model"], "m2");
     assert_eq!(fs::read_to_string(&fx.harness_log).unwrap(), "m2\n");
+    let journal = fs::read_to_string(fx.dir.path().join("runs.jsonl")).unwrap();
+    for line in journal.lines() {
+        let row: serde_json::Value = serde_json::from_str(line).unwrap();
+        assert_eq!(row["named"], true, "{row}");
+    }
 
     // Asked for one that fails: no other is tried.
     let fx = file_fixture("");

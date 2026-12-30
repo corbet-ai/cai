@@ -711,6 +711,8 @@ model = "m2"
             "--timeout",
             "30",
         ])
+        // Killed like this it cannot tidy up, so what it leaves goes with our own folder.
+        .env("TMPDIR", dir.path())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()

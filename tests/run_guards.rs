@@ -851,7 +851,7 @@ fn a_signal_during_eval_slot_refusal_stops_instead_of_continuing() {
         f.write_all(b"work\n").unwrap();
     });
 
-    let res = cai::run::eval_cases(&cat, &ledger, &cases, &opts, None);
+    let res = cai::run::eval_cases(&cat, &ledger, &cases, &opts);
     helper.join().unwrap();
     drop(_outer);
 

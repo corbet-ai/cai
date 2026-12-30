@@ -362,6 +362,7 @@ enum JobAction {
     Climb(Box<ClimbArgs>),
     /// The form of a request file, or of another message, as JSON Schema
     Schema {
+        /// The message: what an order asks for (job-request), or what is written about it
         #[arg(
             value_parser = PossibleValuesParser::new(
                 caic::work_contract::SCHEMAS.map(|(name, _)| name)
@@ -456,6 +457,7 @@ struct TestArgs {
     /// Account the model is offered by, as in `cai offers`
     #[arg(long)]
     account: String,
+    /// The model, as in `cai offers`
     #[arg(long)]
     model: String,
     /// Way to the model, where the account has several
@@ -515,11 +517,14 @@ enum QuotaCmd {
     /// Refused when nobody knows what is left, or when it would touch the reserve the account
     /// declares.
     Take {
+        /// The limit it is taken from, as in the column `pool` of `cai quota`
         #[arg(long)]
         pool: String,
-        #[arg(long)]
+        /// How much, in the unit of the pool: most plans count in percent
+        #[arg(long, value_name = "NUMBER")]
         units: f64,
-        #[arg(long)]
+        /// A name of your choice, under which it is listed and given back
+        #[arg(long, value_name = "NAME")]
         holder: String,
         /// Process the part belongs to [default: the one that called cai]
         #[arg(long)]
@@ -530,11 +535,14 @@ enum QuotaCmd {
     },
     /// Give a part back: by its id, or all that ended processes of a holder left behind
     Release {
+        /// The part, by the id that `cai quota take` printed
         #[arg(long)]
         id: Option<String>,
+        /// With --holder: the pool the parts were taken from
         #[arg(long)]
         pool: Option<String>,
-        #[arg(long)]
+        /// With --pool: the name they were taken under
+        #[arg(long, value_name = "NAME")]
         holder: Option<String>,
         /// JSON, for programs
         #[arg(long)]
@@ -542,6 +550,7 @@ enum QuotaCmd {
     },
     /// The parts taken now
     List {
+        /// Only this pool
         #[arg(long)]
         pool: Option<String>,
         /// JSON, for programs
@@ -802,12 +811,6 @@ impl Places {
     /// A journal: the file that was named, or the one of that name in the state directory.
     fn journal(&self, named: Option<PathBuf>, usual: &str) -> PathBuf {
         named.unwrap_or_else(|| self.state_dir().join(usual))
-    }
-
-    /// The folder the vendor declarations lie in, where readers of quotas look for their tools.
-    fn repo_root(&self) -> Option<&Path> {
-        let vendors = self.vendors.as_deref();
-        vendors?.parent().filter(|p| !p.as_os_str().is_empty())
     }
 }
 
@@ -1312,7 +1315,6 @@ fn job(places: &Places, job: JobCmd) -> Result<ExitCode> {
         harnesses: places.cards()?,
         prompt_sheets: places.prompt_sheets(),
         launcher_dirs: places.launcher_dirs()?,
-        repo_root: places.repo_root().map(PathBuf::from),
         order_id: format!("o-{}-{}", s::now_secs(), std::process::id()),
     })
 }
@@ -1326,7 +1328,7 @@ fn plan(places: &Places, args: PlanArgs) -> Result<ExitCode> {
     };
     let targets = catalog.pool_targets();
     let ledger = places.ledger();
-    let snap = ledger.observe_all(&targets, max_age, args.timeout, places.repo_root())?;
+    let snap = ledger.observe_all(&targets, max_age, args.timeout)?;
     let plan = m::match_order(&catalog, &order, &snap.pools, &ledger, s::now_secs())?;
     if args.json {
         return print_json(&plan);
@@ -1431,6 +1433,7 @@ fn climb(places: &Places, args: ClimbArgs) -> Result<ExitCode> {
         harnesses: places.cards()?,
         wait_max_secs: args.wait_timeout,
         launcher_dirs: places.launcher_dirs()?,
+        named_model: args.model.is_some(),
         order,
         brief_path: args.brief,
         gate: args.gate,
@@ -1444,7 +1447,7 @@ fn climb(places: &Places, args: ClimbArgs) -> Result<ExitCode> {
         answer_gate: false,
         progress: Some("cai job climb"),
     };
-    let records = run::execute(&catalog, &ledger, &opts, places.repo_root())?;
+    let records = run::execute(&catalog, &ledger, &opts)?;
     println!("order {order_id}  slice {slice_id}  request {request_id}");
     for r in &records {
         println!("attempt {}  {}  {}", r.attempt, r.offer, run::ended(r));
@@ -1457,9 +1460,7 @@ fn climb(places: &Places, args: ClimbArgs) -> Result<ExitCode> {
 
 fn show_quota(places: &Places, max_age: u64, timeout: Option<u64>, json: bool) -> Result<ExitCode> {
     let targets = places.catalog_with_accounts()?.pool_targets();
-    let snap = places
-        .ledger()
-        .observe_all(&targets, max_age, timeout, places.repo_root())?;
+    let snap = places.ledger().observe_all(&targets, max_age, timeout)?;
     if json {
         return print_json(&snap);
     }
@@ -1784,7 +1785,6 @@ fn run_cases(places: &Places, args: TestArgs) -> Result<ExitCode> {
         &places.ledger(),
         &cases,
         &opts,
-        places.repo_root(),
     )?;
     for rec in &done.records {
         println!(
@@ -1955,5 +1955,33 @@ fn main() -> ExitCode {
             }
             ExitCode::from(2)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Cli;
+    use clap::{Command, CommandFactory};
+
+    /// Whoever reads `--help` knows nothing else about an option.
+    #[test]
+    fn every_command_and_option_says_what_it_is() {
+        fn collect(cmd: &Command, above: &str, silent: &mut Vec<String>) {
+            let path = format!("{above} {}", cmd.get_name());
+            if cmd.get_about().is_none() {
+                silent.push(path.clone());
+            }
+            for arg in cmd.get_arguments() {
+                if arg.get_help().is_none() && arg.get_long_help().is_none() {
+                    silent.push(format!("{path} {}", arg.get_id()));
+                }
+            }
+            for sub in cmd.get_subcommands() {
+                collect(sub, &path, silent);
+            }
+        }
+        let mut silent = Vec::new();
+        collect(&Cli::command(), "", &mut silent);
+        assert!(silent.is_empty(), "without a description: {silent:#?}");
     }
 }
