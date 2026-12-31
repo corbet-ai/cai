@@ -3,6 +3,7 @@
 //! launcher is journaled `start_failed` and never counted; `wait` waits for a lane.
 
 use std::fs;
+use std::io::{BufRead as _, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
@@ -550,9 +551,16 @@ fn wait_order_waits_for_lane_release() {
     // Defect 3: `ThisTierWait` on default flags must wait (poll), and losing the lane
     // race must not permanently skip the offer.
     let dir = tempfile::tempdir().unwrap();
-    let script =
-        "#!/usr/bin/env bash\ncat > /dev/null\nsleep 0.3\nprintf '%s' '{\"result\":\"ok\"}'\n";
-    let (v, a, p, cards) = lane_catalog(dir.path(), 1, script);
+    // The first order keeps the only lane until the second has said that it waits. So it does not
+    // matter how long either takes to start, and on a busy machine that can be seconds.
+    let [began, free] = ["began", "free"].map(|name| dir.path().join(name));
+    let script = format!(
+        "#!/usr/bin/env bash\ncat > /dev/null\n: > '{}'\nuntil [ -e '{}' ]; do sleep 0.02; done\n\
+         printf '%s' '{{\"result\":\"ok\"}}'\n",
+        began.display(),
+        free.display()
+    );
+    let (v, a, p, cards) = lane_catalog(dir.path(), 1, &script);
     let state = dir.path().join("state");
     seed_unmetered_cache(&state);
     let brief = dir.path().join("brief.txt");
@@ -560,7 +568,7 @@ fn wait_order_waits_for_lane_release() {
     let work = dir.path().join("work");
     fs::create_dir_all(&work).unwrap();
     let bin = dir.path().join("bin");
-    // First order holds the single lane briefly.
+    // First order holds the single lane.
     let runs1 = dir.path().join("runs1.jsonl");
     let holder = run_args(
         &v,
@@ -577,11 +585,14 @@ fn wait_order_waits_for_lane_release() {
     )
     .spawn()
     .unwrap();
-    thread::sleep(Duration::from_millis(150));
+    let started = Instant::now();
+    while !began.exists() {
+        assert!(started.elapsed() < Duration::from_secs(60), "no lane taken");
+        thread::sleep(Duration::from_millis(20));
+    }
     // Wait order with DEFAULT wait-timeout (0): must poll until the lane frees, then run.
     let runs2 = dir.path().join("runs2.jsonl");
-    let started = Instant::now();
-    let out = run_args(
+    let mut waiter = run_args(
         &v,
         &a,
         &p,
@@ -594,19 +605,24 @@ fn wait_order_waits_for_lane_release() {
         &["--type", "wait", "--timeout", "20"],
         "o-waiter",
     )
-    .output()
+    .spawn()
     .unwrap();
+    let mut said = String::new();
+    for line in BufReader::new(waiter.stderr.take().unwrap()).lines() {
+        let line = line.unwrap();
+        if line.contains("waiting until") {
+            fs::write(&free, "").unwrap();
+        }
+        said.push_str(&line);
+        said.push('\n');
+    }
+    let done = waiter.wait().unwrap();
     let _ = holder.wait_with_output().unwrap();
-    let said = String::from_utf8_lossy(&out.stderr);
     assert!(
-        out.status.success(),
+        done.success(),
         "wait order must eventually take the freed lane: {said}"
     );
     // It says once what it waits for.
     let waiting = said.matches("waiting until who can do it is free. It goes ahead by itself.");
     assert_eq!(waiting.count(), 1, "{said}");
-    assert!(
-        started.elapsed() >= Duration::from_millis(100),
-        "wait order returned suspiciously fast"
-    );
 }

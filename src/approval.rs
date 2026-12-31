@@ -34,6 +34,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+use crate::ask::InputFile;
 use crate::job::sha256_hex;
 use crate::job_files::{self, Want};
 use crate::run::{RunRecordInput, append_run_record, build_run_record};
@@ -479,6 +480,8 @@ struct CallInputEntry<'a> {
     path: &'a str,
     media_type: &'a str,
     role: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    language: Option<&'a str>,
     content_base64: String,
 }
 
@@ -490,17 +493,15 @@ struct CallContentEnvelope<'a> {
 
 /// Serialize brief and checked input files deterministically so a rerun sends
 /// identical bytes (matching the service's idempotency hash check).
-fn build_call_content(
-    brief: &str,
-    inputs: &[(String, String, String, Vec<u8>)],
-) -> Result<Vec<u8>> {
+fn build_call_content(brief: &str, inputs: &[InputFile]) -> Result<Vec<u8>> {
     let entries = inputs
         .iter()
-        .map(|(path, media_type, role, bytes)| CallInputEntry {
-            path,
-            media_type,
-            role,
-            content_base64: BASE64.encode(bytes),
+        .map(|file| CallInputEntry {
+            path: &file.path,
+            media_type: &file.media_type,
+            role: &file.role,
+            language: file.language.as_deref(),
+            content_base64: BASE64.encode(&file.bytes),
         })
         .collect();
     let envelope = CallContentEnvelope {
@@ -1031,7 +1032,7 @@ pub(crate) struct PaidJobInput<'a> {
     pub(crate) exclude_makers: &'a [String],
     pub(crate) price_limit: JobPriceLimit,
     pub(crate) brief_for_model: &'a str,
-    pub(crate) inputs: &'a [(String, String, String, Vec<u8>)],
+    pub(crate) inputs: &'a [InputFile],
     pub(crate) want: Option<&'a Want>,
     pub(crate) seed: Option<u64>,
     pub(crate) wanted_file: &'a WantedFile,

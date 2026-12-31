@@ -6,7 +6,7 @@ use cai::h::{HarnessCard, embedded_cards, load_cards};
 #[test]
 fn repo_harness_cards_parse_and_have_unique_ids() {
     let cards = embedded_cards().expect("embedded cards must parse and validate");
-    assert_eq!(cards.len(), 9, "expected 9 harness cards");
+    assert_eq!(cards.len(), 10, "expected 10 harness cards");
 
     let ids: HashSet<&str> = cards.iter().map(|c| c.harness.as_str()).collect();
     assert_eq!(ids.len(), cards.len());
@@ -18,6 +18,7 @@ fn repo_harness_cards_parse_and_have_unique_ids() {
         "claude-go",
         "claude-notebook",
         "codex",
+        "cstt-order",
         "opencode",
     ] {
         assert!(ids.contains(expected), "missing harness card {expected}");

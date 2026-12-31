@@ -320,13 +320,18 @@ struct AskArgs {
     /// Who may see the brief and the files that go with it
     #[arg(long, value_enum, required_unless_present = "request")]
     zone: Option<CliZone>,
-    /// File that says what is to be done; "-" is standard input
-    #[arg(long, value_name = "FILE", required_unless_present = "request")]
+    /// File that says what is to be done; "-" is standard input. Not needed where the model takes
+    /// no text, as for automatic-speech-recognition
+    #[arg(long, value_name = "FILE")]
     brief: Option<PathBuf>,
     /// A file the model gets with it, and what for: --input 'photo.png=the face to keep'.
     /// Repeatable
     #[arg(long = "input", value_name = "FILE[=ROLE]")]
     inputs: Vec<String>,
+    /// What is spoken in the recording that comes with it, or in the sound or film of --want, such
+    /// as de or de-CH
+    #[arg(long, value_name = "LANGUAGE")]
+    language: Option<String>,
     /// How good it has to be, one of the tiers in `cai offers` [default: that of the kind]
     #[arg(long)]
     tier: Option<String>,
@@ -1291,7 +1296,7 @@ fn job(places: &Places, job: JobCmd) -> Result<ExitCode> {
             JobOrder::Asked(Box::new(Ask {
                 kind: ask.kind.context(missing)?,
                 zone: ask.zone.context(missing)?.into(),
-                brief: ask.brief.context(missing)?,
+                brief: ask.brief,
                 inputs: ask.inputs,
                 tier: ask.tier,
                 model: ask.model,
@@ -1301,6 +1306,7 @@ fn job(places: &Places, job: JobCmd) -> Result<ExitCode> {
                 count: ask.count,
                 aspect: ask.aspect,
                 min_width: ask.min_width,
+                language: ask.language,
             }))
         }
     };

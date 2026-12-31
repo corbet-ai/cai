@@ -9,19 +9,21 @@ use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
-use cai_m::Zone;
+use cai_m::{InputKind, Zone};
+use caip::KindEntry;
 use serde_json::{Value, json};
 
 use crate::job::sha256_hex;
-use crate::job_files::{known_types, media_type_of};
+use crate::job_files::{known_types, media_type_of, needs_of};
 
 /// What the flags say.
 #[derive(Debug, Clone)]
 pub struct Ask {
     pub kind: String,
     pub zone: Zone,
-    /// The file that says what is to be done; `-` is standard input.
-    pub brief: PathBuf,
+    /// The file that says what is to be done; `-` is standard input. A kind whose model takes no
+    /// text can do without.
+    pub brief: Option<PathBuf>,
     /// Files the model is given besides, each `FILE` or `FILE=what it is for`.
     pub inputs: Vec<String>,
     pub tier: Option<String>,
@@ -33,10 +35,21 @@ pub struct Ask {
     pub count: Option<u64>,
     pub aspect: Option<String>,
     pub min_width: Option<u64>,
+    /// What is spoken: in the sound or film that is wanted, else in the recordings handed over.
+    pub language: Option<String>,
 }
 
-/// A file that goes with an order: its path in the request, media type, role and bytes.
-pub(crate) type InputFile = (String, String, String, Vec<u8>);
+/// A file that goes with an order.
+#[derive(Debug, Clone)]
+pub(crate) struct InputFile {
+    /// In the request; in the folder of the model it lies below `inputs/`.
+    pub(crate) path: String,
+    pub(crate) media_type: String,
+    pub(crate) role: String,
+    /// What is spoken in a recording, where the sender said so.
+    pub(crate) language: Option<String>,
+    pub(crate) bytes: Vec<u8>,
+}
 
 /// The files of an order, read once: what was checked is what the model gets.
 pub(crate) struct Files {
@@ -46,10 +59,17 @@ pub(crate) struct Files {
 
 impl Ask {
     /// The request these flags stand for, with its files. All ids come from the id of the job.
-    pub(crate) fn request(self, job_id: &str) -> Result<(Value, Files)> {
-        // The most natural slip is to give the text itself.
-        let brief = read(&self.brief)
-            .map_err(|e| anyhow!("{e:#}; --brief names a file, and \"-\" is standard input"))?;
+    pub(crate) fn request(self, job_id: &str, kinds: &[KindEntry]) -> Result<(Value, Files)> {
+        let kind = kinds.iter().find(|kind| kind.id == self.kind);
+        let wordless = kind.filter(|kind| kind.modalities_in.iter().all(|what| what != "text"));
+        let brief = match (&self.brief, wordless) {
+            // The most natural slip is to give the text itself.
+            (Some(file), _) => read(file)
+                .map_err(|e| anyhow!("{e:#}; --brief names a file, and \"-\" is standard input"))?,
+            // There is nothing to tell such a model. The contract wants a brief all the same.
+            (None, Some(kind)) => format!("{}\n", kind.label).into_bytes(),
+            (None, None) => bail!("--brief is missing: the file that says what is to be done"),
+        };
         if brief.iter().all(u8::is_ascii_whitespace) {
             bail!("the brief is empty");
         }
@@ -57,10 +77,28 @@ impl Ask {
         for said in &self.inputs {
             let input = input(said)?;
             // They lie side by side in the folder of the model.
-            if inputs.iter().any(|(name, ..)| *name == input.0) {
-                bail!("two inputs are called {}: give one another name", input.0);
+            if inputs.iter().any(|other| other.path == input.path) {
+                bail!(
+                    "two inputs are called {}: give one another name",
+                    input.path
+                );
             }
             inputs.push(input);
+        }
+        let mut wanted_language = None;
+        if let Some(language) = self.language {
+            let speaks = |name: &String| name.starts_with("audio/") || name.starts_with("video/");
+            if self.want.iter().any(speaks) {
+                wanted_language = Some(language);
+            } else {
+                let mut recordings = inputs.iter_mut().filter(|file| is_a_recording(file));
+                let first = recordings.next().context(
+                    "--language says what is spoken: in a recording that comes with --input, or in \
+                     the sound or film of --want",
+                )?;
+                first.language = Some(language.clone());
+                recordings.for_each(|file| file.language = Some(language.clone()));
+            }
         }
         let mut request = json!({
             "version": 1,
@@ -77,12 +115,18 @@ impl Ask {
             "brief": {"path": "brief.md", "sha256": sha256_hex(&brief)},
             "inputs": inputs
                 .iter()
-                .map(|(name, media_type, role, bytes)| json!({
-                    "path": name,
-                    "sha256": sha256_hex(bytes),
-                    "media_type": media_type,
-                    "role": role,
-                }))
+                .map(|file| {
+                    let mut said = json!({
+                        "path": file.path,
+                        "sha256": sha256_hex(&file.bytes),
+                        "media_type": file.media_type,
+                        "role": file.role,
+                    });
+                    if let Some(language) = &file.language {
+                        said["language"] = language.as_str().into();
+                    }
+                    said
+                })
                 .collect::<Vec<_>>(),
         });
         // Only what was said: an empty wish would be a wish.
@@ -113,10 +157,18 @@ impl Ask {
             if let Some(pixels) = self.min_width {
                 want["min_width"] = pixels.into();
             }
+            if let Some(language) = wanted_language {
+                want["language"] = language.into();
+            }
             request["want"] = want;
         }
         Ok((request, Files { brief, inputs }))
     }
+}
+
+/// Whether a file is one for a model that listens: neither a text nor a picture nor a PDF.
+fn is_a_recording(file: &InputFile) -> bool {
+    needs_of([file.bytes.as_slice()], Some(InputKind::Audio)).kinds == [InputKind::Audio]
 }
 
 /// `FILE`, or `FILE=what it is for`. A file whose own name has a `=` in it is found first.
@@ -138,8 +190,13 @@ fn input(said: &str) -> Result<InputFile> {
         .and_then(|name| name.to_str())
         .with_context(|| format!("{} has no name that can be passed on", path.display()))?;
     let bytes = read(path)?;
-    let media_type = media_type_of(path, &bytes).to_owned();
-    Ok((name.to_owned(), media_type, role.to_owned(), bytes))
+    Ok(InputFile {
+        path: name.to_owned(),
+        media_type: media_type_of(path, &bytes).to_owned(),
+        role: role.to_owned(),
+        language: None,
+        bytes,
+    })
 }
 
 fn read(path: &Path) -> Result<Vec<u8>> {
@@ -161,7 +218,7 @@ mod tests {
         Ask {
             kind: "text-generation".into(),
             zone: Zone::Public,
-            brief,
+            brief: Some(brief),
             inputs: Vec::new(),
             tier: None,
             model: None,
@@ -171,7 +228,13 @@ mod tests {
             count: None,
             aspect: None,
             min_width: None,
+            language: None,
         }
+    }
+
+    /// The request of `ask`, with the kinds of work as they are.
+    fn asked(ask: Ask) -> Result<(Value, Files)> {
+        ask.request("o-7-1", &caip::built_in_kinds().unwrap())
     }
 
     #[test]
@@ -185,7 +248,7 @@ mod tests {
         let brief = file("order.md", b"Say hello.\n");
         let faults = |request: &Value| caic::work_contract::faults("job-request", request).unwrap();
 
-        let (request, files) = ask(brief.clone()).request("o-7-1").unwrap();
+        let (request, files) = asked(ask(brief.clone())).unwrap();
         assert_eq!(faults(&request), Vec::<String>::new());
         assert_eq!(request["request_id"], "r-7-1");
         assert_eq!(request["brief"]["sha256"], sha256_hex(b"Say hello.\n"));
@@ -207,7 +270,7 @@ mod tests {
         full.want = vec!["image/png".into(), "image/webp".into()];
         full.aspect = Some("16:9".into());
         full.min_width = Some(1280);
-        let (request, _) = full.request("o-7-1").unwrap();
+        let (request, _) = asked(full).unwrap();
         assert_eq!(faults(&request), Vec::<String>::new());
         assert_eq!(request["inputs"][0]["path"], "logo.svg");
         assert_eq!(request["inputs"][0]["media_type"], "image/svg+xml");
@@ -220,7 +283,7 @@ mod tests {
         let mut slip = ask(brief);
         slip.want = vec!["png".into()];
         slip.aspect = Some("wide".into());
-        let (request, _) = slip.request("o-7-1").unwrap();
+        let (request, _) = asked(slip).unwrap();
         let named = faults(&request);
         assert!(
             named.iter().any(|f| f.starts_with("want.media_types.0: ")),
@@ -237,7 +300,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let brief = dir.path().join("order.md");
         std::fs::write(&brief, " \n").unwrap();
-        let why = |ask: Ask| format!("{:#}", ask.request("o-1").err().unwrap());
+        let why = |ask: Ask| format!("{:#}", asked(ask).err().unwrap());
         assert_eq!(why(ask(brief.clone())), "the brief is empty");
         std::fs::write(&brief, "Draw a hat.").unwrap();
 
@@ -259,5 +322,40 @@ mod tests {
         let slip = why(ask("Write a line.".into()));
         assert!(slip.starts_with("cannot read Write a line.: "), "{slip}");
         assert!(slip.contains("--brief names a file"), "{slip}");
+
+        let mut silent = ask(dir.path().join("order.md"));
+        silent.language = Some("de".into());
+        silent.inputs = vec![dir.path().join("a.txt").display().to_string()];
+        assert!(why(silent.clone()).starts_with("--language says what is spoken: "));
+        silent.brief = None;
+        assert!(why(silent).starts_with("--brief is missing: "));
+    }
+
+    #[test]
+    fn a_recording_needs_no_words_and_may_come_with_its_language() {
+        let dir = tempfile::tempdir().unwrap();
+        // Neither is of a type that is told from its first bytes, and the second has no ending.
+        let files = ["talk.m4a", "talk"].map(|name| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, b"\0\0\0\x18ftypM4A \xff\0").unwrap();
+            path.display().to_string()
+        });
+        let mut order = ask(PathBuf::new());
+        order.kind = "automatic-speech-recognition".into();
+        order.brief = None;
+        order.inputs = files.to_vec();
+        order.language = Some("de-CH".into());
+        let (request, read) = asked(order.clone()).unwrap();
+        let faults = caic::work_contract::faults("job-request", &request).unwrap();
+        assert_eq!(faults, Vec::<String>::new());
+        assert_eq!(read.brief, b"Automatic Speech Recognition\n");
+        for at in 0..2 {
+            assert_eq!(request["inputs"][at]["language"], "de-CH");
+        }
+        // Of a sound that is to be made it is a wish.
+        order.want = vec!["audio/wav".into()];
+        let (request, _) = asked(order).unwrap();
+        assert_eq!(request["want"]["language"], "de-CH");
+        assert_eq!(request["inputs"][0].get("language"), None);
     }
 }

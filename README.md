@@ -97,11 +97,14 @@ the quality gates said of its work for us.
 ```sh
 cai job --kind text-generation --zone public --brief order.md
 cai job --kind text-to-image --zone public --brief hat.md --want image/png --aspect 3:4 --out hat
+cai job --kind automatic-speech-recognition --zone confidential --input talk.mp3 --language de
 ```
 
 `--zone` says who may see the brief and the files that go with it; nobody guesses it. `--input
 FILE=ROLE` adds files for the model; work on a picture (`image-text-to-text`, `image-text-to-image`)
-is refused without one. `--model` asks for that model or nothing, `--tier` for a tier of the kind.
+or a recording is refused without one. `--language` says what is spoken in the recording; a model
+that has to guess it may guess wrong. Where a model takes no text there is no brief to give.
+`--model` asks for that model or nothing, `--tier` for a tier of the kind.
 Without `--out` the answer is printed and nothing stays but the lines in the journal; standard error
 then ends with the model and the id of the request, which is what a quality gate names when it
 judges the answer.
@@ -113,7 +116,9 @@ request that breaks a rule is refused with one line per wrong field.
 Everything runs through `--cage`, or the program `CAI_CAGE` names. The first attempt works in
 `DIR/work`, each further one in a fresh `DIR/work2`, `DIR/work3`, ...: the brief (with a list of
 the inputs added) as `brief.md` and the inputs below `inputs/`, copied after their hashes check
-out, so no attempt sees what an earlier one left. The answer of a completed job lands in
+out, so no attempt sees what an earlier one left. Beside them lies `order.json`, the same as data
+(`kind`, `inputs`, `want`, `seed`), for a program whose model reads no words, such as one that
+writes down speech. The answer of a completed job lands in
 `DIR/answer.txt`, what is to be said about it in `DIR/result.json`. The journal records every
 attempt with the request's `order_id`, `slice_id` and `request_id`, and never the answer. Free and
 plan offers come first; paid work needs a person's yes (below). Work in a repository, an unknown
@@ -130,7 +135,9 @@ against each offer. "Not now" has a `retry_after` and the `failure_class` `quota
 busy) or `transport` (what is left could not be read); `none` means that nobody here can do the
 order as it stands. An order that waits says once what for and until when. Nothing a model or its harness
 wrote is repeated there. Standard error has more for the person who reads it: after a failed
-attempt the last words of the harness (`it said: ...`), without what looks like a key.
+attempt the last words of the harness (`it said: ...`), without what looks like a key. Of one that
+did its work only the lines are passed on that start with `note: `: a part of a recording, say,
+that could not be made out.
 `failure_class` says what helps: `quota` (a limit is reached) and `transport` (the line or the
 provider is down) go away with time, `auth` needs a login, `refused` (a filter turned it down)
 needs another order, and `harness` is everything else.
@@ -153,7 +160,9 @@ the model its own rules, some 12,000 tokens. `cai job` takes a harness where too
 - the kind of work asks for them (`tools = true` in its profile);
 - something else is wanted than words or one file that is text (a page, a drawing in SVG, JSON);
 - a file comes along that no model reads by itself, such as an archive, sound or film, or the
-  files are more than 20 MB or more than any model can read at once.
+  files are more than 20 MB or more than any model can read at once. Where the kind of work is
+  about recordings, every file that is no text, picture or PDF is one, a film too, and goes to a
+  model that listens (`inputs = ["audio"]` in its sheet), however large it is.
 
 The order does not name the way and the result looks the same. A model that can be asked both ways
 has the direct one first in its vendor sheet. A picture or a PDF goes only to a model that reads
@@ -175,7 +184,7 @@ folders), or the answer is one, that are of one of the `media_types`:
 | Told by | Types |
 |---|---|
 | their first bytes | PNG, JPEG, WebP, MP3, WAV, FLAC, OGG, MP4, WebM, PDF |
-| how the text begins | SVG, HTML |
+| how the text begins | SVG, HTML, WebVTT |
 | reading it whole | JSON |
 | the wish, for any other text in UTF-8 | Markdown, CSV, CSS, plain text |
 

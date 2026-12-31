@@ -969,6 +969,14 @@ fn last_words(text: &str) -> Option<String> {
     })
 }
 
+/// What a program says about an answer that is there all the same, such as a part of a recording it
+/// could not make out: its lines that start with `note: `. What else it wrote is of no interest once
+/// the work is done.
+fn noted(text: &str) -> Option<String> {
+    let notes = text.lines().filter(|line| line.starts_with("note: "));
+    last_words(&notes.collect::<Vec<_>>().join("\n"))
+}
+
 enum AttemptResult<'a> {
     Ran(
         Box<RunRecord>,
@@ -1727,7 +1735,11 @@ fn run_attempt<'a>(
             None,
             Some(AttemptExtra {
                 why: (!pass).then(|| "the answer was empty".to_owned()),
-                said: if pass { None } else { last_words(&out.stderr) },
+                said: if pass {
+                    noted(&out.stderr)
+                } else {
+                    last_words(&out.stderr)
+                },
                 answer,
                 session_id: parsed.session_id.clone(),
                 reported_model: parsed.model.clone(),
@@ -2822,6 +2834,10 @@ model = "m3"
             Some("wrong key [...], model nemotron-3-ultra-550b-a55b")
         );
         assert_eq!(last_words(&"long ".repeat(100)).unwrap().len(), 200);
+        // Of work that is done only what is said about it.
+        let said = "loading\nnote: a part is missing\n  note: not this one\ndone\n";
+        assert_eq!(noted(said).as_deref(), Some("note: a part is missing"));
+        assert_eq!(noted("loading\ndone\n"), None);
     }
 
     #[test]

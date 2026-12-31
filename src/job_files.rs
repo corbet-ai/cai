@@ -15,13 +15,14 @@ use caih::error::{ErrorInfo, ErrorKind};
 use caip::prompt::PromptLimits;
 use caiu::RunRecord;
 use rustix::fs::{Dir, Mode, OFlags, open, openat};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::ask::InputFile;
 use crate::job::{create_dir_0700, sha256_hex};
 
 /// The media types a file that comes back can be checked for, each with the ending of its name.
-const TYPES: [(&str, &str); 17] = [
+const TYPES: [(&str, &str); 18] = [
     ("image/png", "png"),
     ("image/jpeg", "jpg"),
     ("image/webp", "webp"),
@@ -38,6 +39,7 @@ const TYPES: [(&str, &str); 17] = [
     ("text/markdown", "md"),
     ("text/csv", "csv"),
     ("text/css", "css"),
+    ("text/vtt", "vtt"),
     ("text/plain", "txt"),
 ];
 
@@ -106,7 +108,15 @@ pub(crate) fn tokens_of_text(bytes: usize) -> u64 {
 
 /// What the files of an order ask of a model. The bytes decide, as they do in `caig ask`; the
 /// media type a request names is the word of its sender.
-pub(crate) fn needs_of<'f>(files: impl Iterator<Item = &'f [u8]>) -> InputNeeds {
+///
+/// `other` is what a file is to the kind of work that is neither text nor a picture nor a PDF:
+/// sound for one that works on recordings, `None` for one that has no use for it. It is not
+/// guessed from the bytes, because the containers of sound and film are many and the program that
+/// opens them knows more of them than we do.
+pub(crate) fn needs_of<'f>(
+    files: impl IntoIterator<Item = &'f [u8]>,
+    other: Option<InputKind>,
+) -> InputNeeds {
     let mut needs = InputNeeds {
         kinds: Vec::new(),
         can_go_along: true,
@@ -114,7 +124,6 @@ pub(crate) fn needs_of<'f>(files: impl Iterator<Item = &'f [u8]>) -> InputNeeds 
     };
     let mut bytes = 0;
     for file in files {
-        bytes += file.len();
         let kind = match binary_type(file) {
             Some("application/pdf") => {
                 // Its pages are read as pictures too, and nothing outside says how many there
@@ -131,16 +140,26 @@ pub(crate) fn needs_of<'f>(files: impl Iterator<Item = &'f [u8]>) -> InputNeeds 
                 InputKind::Image
             }
             None if file.is_empty() || text_type(file, &[]).is_some() => {
+                bytes += file.len();
                 needs.tokens += tokens_of_text(file.len());
                 continue;
             }
-            // Sound, film, office files, archives: no model is asked to take them in. They lie in
-            // the folder, for one that has the tools to open them.
-            _ => {
-                needs.can_go_along = false;
-                continue;
-            }
+            // Sound, film, office files, archives: they lie in the folder, for a model that has the
+            // tools to open them, or for the program that is made for them.
+            _ => match other {
+                Some(kind) => {
+                    if !needs.kinds.contains(&kind) {
+                        needs.kinds.push(kind);
+                    }
+                    continue;
+                }
+                None => {
+                    needs.can_go_along = false;
+                    continue;
+                }
+            },
         };
+        bytes += file.len();
         if !needs.kinds.contains(&kind) {
             needs.kinds.push(kind);
         }
@@ -150,7 +169,7 @@ pub(crate) fn needs_of<'f>(files: impl Iterator<Item = &'f [u8]>) -> InputNeeds 
 }
 
 /// `want` of a request, already checked against its schema.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct Want {
     media_types: Vec<String>,
     count: u64,
@@ -355,6 +374,10 @@ fn text_type(b: &[u8], wanted: &[String]) -> Option<&'static str> {
         "svg" => return Some("image/svg+xml"),
         "html" => return Some("text/html"),
         _ => {}
+    }
+    let head = text.trim_start_matches('\u{feff}').strip_prefix("WEBVTT");
+    if head.is_some_and(|rest| rest.is_empty() || rest.starts_with([' ', '\t', '\n', '\r'])) {
+        return Some("text/vtt");
     }
     let asked = |name: &str| wanted.iter().any(|w| w == name);
     if asked("application/json") && serde_json::from_str::<serde::de::IgnoredAny>(text).is_ok() {
@@ -814,8 +837,8 @@ impl Accepted {
 /// attempt sees what an earlier one left or changed.
 pub(crate) struct Folders {
     pub(crate) out: PathBuf,
-    /// `(path below the input folder, bytes)`.
-    pub(crate) inputs: Vec<(String, Vec<u8>)>,
+    pub(crate) kind: String,
+    pub(crate) inputs: Vec<InputFile>,
     /// What is to be done, without the wishes for files: those are worded for each attempt.
     pub(crate) brief: String,
     pub(crate) seed: Option<u64>,
@@ -834,13 +857,15 @@ pub(crate) struct Folders {
 impl Folders {
     pub(crate) fn new(
         out: PathBuf,
-        inputs: Vec<(String, Vec<u8>)>,
+        kind: String,
+        inputs: Vec<InputFile>,
         brief: String,
         seed: Option<u64>,
         want: Option<Want>,
     ) -> Self {
         Folders {
             out,
+            kind,
             inputs,
             brief,
             seed,
@@ -890,6 +915,25 @@ impl Folders {
         Ok(self.current.clone())
     }
 
+    /// The order as data, beside the brief: for a program that does the work with a model which
+    /// reads no words, and has to know which file, in which language, and what is to come back.
+    fn order(&self) -> Value {
+        let inputs = self.inputs.iter().map(|file| {
+            json!({
+                "path": format!("inputs/{}", file.path),
+                "media_type": file.media_type,
+                "role": file.role,
+                "language": file.language,
+            })
+        });
+        json!({
+            "kind": self.kind,
+            "inputs": inputs.collect::<Vec<_>>(),
+            "want": self.want,
+            "seed": self.seed,
+        })
+    }
+
     fn make(&mut self) -> Result<()> {
         self.made += 1;
         let work = self.out.join(match self.made {
@@ -897,15 +941,18 @@ impl Folders {
             n => format!("work{n}"),
         });
         create_dir_0700(&work)?;
-        for (path, bytes) in &self.inputs {
-            let dest = work.join("inputs").join(path);
+        for file in &self.inputs {
+            let dest = work.join("inputs").join(&file.path);
             if let Some(parent) = dest.parent() {
                 std::fs::create_dir_all(parent)
                     .with_context(|| format!("cannot create {}", parent.display()))?;
             }
-            std::fs::write(&dest, bytes)
+            std::fs::write(&dest, &file.bytes)
                 .with_context(|| format!("cannot write {}", dest.display()))?;
         }
+        let order = work.join("order.json");
+        std::fs::write(&order, format!("{:#}\n", self.order()))
+            .with_context(|| format!("cannot write {}", order.display()))?;
         if self.want.is_some() {
             create_dir_0700(&work.join("files"))?;
         }
@@ -1146,7 +1193,7 @@ mod tests {
 
     #[test]
     fn only_what_a_model_can_read_goes_along_with_a_question() {
-        let of = |files: &[&[u8]]| needs_of(files.iter().copied());
+        let of = |files: &[&[u8]]| needs_of(files.iter().copied(), None);
         let text = of(&[&[b'a'; 300], b"{}", b""]);
         assert_eq!((text.kinds.len(), text.can_go_along), (0, true));
         assert_eq!(text.tokens, 100);
@@ -1166,6 +1213,36 @@ mod tests {
             assert_eq!((needs.kinds.len(), needs.can_go_along), (0, false));
         }
         assert!(!of(&[&vec![b'a'; SENT_ALONG_BYTES], b"b"]).can_go_along);
+    }
+
+    #[test]
+    fn for_work_on_sound_every_other_file_is_a_recording() {
+        // The last is a film, of which the sound is taken. The size is no matter: the program reads
+        // it from the folder.
+        let long = [b"OggS\0".as_slice(), &vec![0; SENT_ALONG_BYTES]].concat();
+        let files: [&[u8]; 4] = [
+            &long,
+            b"\0\0\0\x18ftypM4A ",
+            b"names: Ada",
+            b"\x1a\x45\xdf\xa3\x88",
+        ];
+        let needs = needs_of(files, Some(InputKind::Audio));
+        assert_eq!(needs.kinds, [InputKind::Audio]);
+        assert!(needs.can_go_along);
+        assert_eq!(needs.tokens, 3);
+    }
+
+    #[test]
+    fn subtitles_are_told_by_their_first_word() {
+        for (text, is) in [
+            ("WEBVTT\n\n00:00.000 --> 00:01.000\nHello.\n", "text/vtt"),
+            ("\u{feff}WEBVTT", "text/vtt"),
+            ("WEBVTT is a format.", "text/vtt"),
+            ("WEBVTTs are files.", "text/plain"),
+            ("A WEBVTT file", "text/plain"),
+        ] {
+            assert_eq!(text_type(text.as_bytes(), &[]), Some(is), "{text}");
+        }
     }
 
     #[test]

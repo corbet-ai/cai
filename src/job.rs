@@ -16,12 +16,12 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use anyhow::{Context, Result, bail};
-use cai_m::{Catalog, Hurdle, Order, OrderType, PriceLimit, Zone};
+use cai_m::{Catalog, Hurdle, InputKind, Order, OrderType, PriceLimit, Zone};
 use caih::error::{ErrorInfo, ErrorKind};
-use caip::KindProfile;
 use caip::prompt::{PromptLimits, PromptSheet};
+use caip::{KindEntry, KindProfile};
 use cais::Ledger;
-use serde::Deserialize as _;
+use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -174,14 +174,24 @@ struct JobRequest {
     exclude_makers: Vec<String>,
     brief_path: String,
     brief_sha256: String,
-    /// Path, hash, media type and role of each.
-    inputs: Vec<(String, String, String, String)>,
+    inputs: Vec<NamedInput>,
     has_workspace: bool,
     has_repository: bool,
     price_limit: JobPriceLimit,
     model: Option<String>,
     seed: Option<u64>,
     want: Option<Want>,
+}
+
+/// A file as a request names it, before it is read.
+#[derive(Debug, Clone, Deserialize)]
+struct NamedInput {
+    path: String,
+    sha256: String,
+    media_type: String,
+    role: String,
+    #[serde(default)]
+    language: Option<String>,
 }
 
 fn parse_request(value: &Value) -> Result<JobRequest> {
@@ -192,22 +202,11 @@ fn parse_request(value: &Value) -> Result<JobRequest> {
             .map(str::to_owned)
             .with_context(|| format!("request field {k:?} is missing or not a string"))
     };
-    let inputs: Vec<(String, String, String, String)> = match get("inputs") {
-        Some(Value::Array(items)) => {
-            let mut out = Vec::new();
-            for it in items {
-                let f = |k: &str| {
-                    it.get(k)
-                        .and_then(Value::as_str)
-                        .map(str::to_owned)
-                        .unwrap_or_default()
-                };
-                out.push((f("path"), f("sha256"), f("media_type"), f("role")));
-            }
-            out
-        }
-        _ => Vec::new(),
-    };
+    let inputs = get("inputs")
+        .map(Vec::<NamedInput>::deserialize)
+        .transpose()
+        .context("request field \"inputs\" cannot be read")?
+        .unwrap_or_default();
     let price_limit = match get("price_limit") {
         None | Some(Value::Null) => JobPriceLimit::None,
         Some(Value::String(w)) if w == "any" => JobPriceLimit::Any,
@@ -368,6 +367,15 @@ fn failed_attempts(outcomes: &[AttemptOutcome]) -> Vec<String> {
         .collect()
 }
 
+/// What a file is to this kind of work that is neither text nor a picture nor a PDF: a recording,
+/// where its models listen or watch. From a film a model that listens is given the sound.
+fn listens(kind: &KindEntry) -> Option<InputKind> {
+    let takes = |what: InputKind| kind.modalities_in.iter().any(|m| m == what.as_str());
+    [InputKind::Audio, InputKind::Video]
+        .into_iter()
+        .find(|what| takes(*what))
+}
+
 /// Whether an order needs a model with tools, and how much a model has to be able to read.
 ///
 /// Without tools a model is asked directly, where it can be: seconds and a few hundred tokens
@@ -418,7 +426,7 @@ fn limits_of<'s>(
 /// The order with its files, checked against the contract. Files are read once and what was
 /// checked is what the model gets. A refusal leaves nothing behind, so the same order can be given
 /// again.
-fn take(order: JobOrder, job_id: &str) -> Result<(JobRequest, Files)> {
+fn take(order: JobOrder, job_id: &str, kinds: &[KindEntry]) -> Result<(JobRequest, Files)> {
     let (request, asked) = match order {
         JobOrder::File(path) => {
             let raw =
@@ -427,7 +435,7 @@ fn take(order: JobOrder, job_id: &str) -> Result<(JobRequest, Files)> {
             (request, Err(path))
         }
         JobOrder::Asked(ask) => {
-            let (request, files) = ask.request(job_id)?;
+            let (request, files) = ask.request(job_id, kinds)?;
             (request, Ok(files))
         }
     };
@@ -464,9 +472,14 @@ fn files_of(request: &JobRequest, file: &Path) -> Result<Files> {
     let inputs = request
         .inputs
         .iter()
-        .map(|(path, sha, media, role)| {
-            let bytes = checked(&beside.join(path), sha)?;
-            Ok((path.clone(), media.clone(), role.clone(), bytes))
+        .map(|named| {
+            Ok(InputFile {
+                bytes: checked(&beside.join(&named.path), &named.sha256)?,
+                path: named.path.clone(),
+                media_type: named.media_type.clone(),
+                role: named.role.clone(),
+                language: named.language.clone(),
+            })
         })
         .collect::<Result<Vec<InputFile>>>()?;
     Ok(Files { brief, inputs })
@@ -515,7 +528,7 @@ pub fn run(args: JobArgs) -> Result<ExitCode> {
     };
 
     let job_id = order_id;
-    let (req, files) = match take(order, &job_id) {
+    let (req, files) = match take(order, &job_id, &catalog.kinds_vocab) {
         Ok(taken) => taken,
         Err(e) => {
             eprintln!("cai job: {e:#}");
@@ -540,7 +553,7 @@ pub fn run(args: JobArgs) -> Result<ExitCode> {
             ));
         }
         if let Some(what) = kind.works_on()
-            && files.inputs.iter().all(|(.., bytes)| bytes.is_empty())
+            && files.inputs.iter().all(|file| file.bytes.is_empty())
         {
             missing.push(format!(
                 "inputs: {:?} works on a file ({what}); hand it over with --input",
@@ -706,21 +719,24 @@ pub fn run(args: JobArgs) -> Result<ExitCode> {
     let mut brief = String::from_utf8_lossy(&files.brief).into_owned();
     if !files.inputs.is_empty() {
         brief.push_str("\n\nInputs:\n");
-        for (path, _media, role, _bytes) in &files.inputs {
-            brief.push_str(&format!("- inputs/{path} ({role})\n"));
+        for file in &files.inputs {
+            brief.push_str(&format!("- inputs/{} ({}", file.path, file.role));
+            if let Some(language) = &file.language {
+                brief.push_str(&format!("; spoken language: {language}"));
+            }
+            brief.push_str(")\n");
         }
     }
-    let needs = needs_of(files.inputs.iter().map(|(_, _, _, bytes)| bytes.as_slice()));
+    let kinds = &catalog.kinds_vocab;
+    let recordings = kinds.iter().find(|k| k.id == req.kind).and_then(listens);
+    let needs = needs_of(files.inputs.iter().map(|f| f.bytes.as_slice()), recordings);
     let kind = &catalog.kinds[&req.kind];
     let (tools, context_tokens) = way_of(&catalog, kind, req.want.as_ref(), &brief, &needs);
     let paid_inputs = approval_url.is_some().then(|| files.inputs.clone());
     let mut folders = Folders::new(
         out.clone(),
-        files
-            .inputs
-            .into_iter()
-            .map(|(path, _media, _role, bytes)| (path, bytes))
-            .collect(),
+        req.kind.clone(),
+        files.inputs,
         brief,
         req.seed,
         req.want.clone(),

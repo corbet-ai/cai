@@ -1801,17 +1801,18 @@ fn what_a_failed_harness_said_is_on_standard_error_only() {
     assert!(!kept.contains("no such model"), "{kept}");
 }
 
+fn edit(file: PathBuf, changes: &[(&str, &str)]) {
+    let mut text = fs::read_to_string(&file).unwrap();
+    for (old, new) in changes {
+        assert!(text.contains(old), "{old:?} in {text}");
+        text = text.replace(old, new);
+    }
+    fs::write(file, text).unwrap();
+}
+
 /// Opens a second way to every model of `fx`: `ask`, a question without tools, stands first, and
 /// behind it `a1`, the harness. The kind asks for no tools.
 fn open_both_ways(fx: &Fixture) {
-    let edit = |file: PathBuf, changes: &[(&str, &str)]| {
-        let mut text = fs::read_to_string(&file).unwrap();
-        for (old, new) in changes {
-            assert!(text.contains(old), "{old:?} in {text}");
-            text = text.replace(old, new);
-        }
-        fs::write(file, text).unwrap();
-    };
     edit(
         fx.v.join("vend.toml"),
         &[
@@ -2032,4 +2033,119 @@ fn more_than_a_model_can_read_at_once_is_not_sent_to_it() {
     let (code, said) = ask(&"far too long ".repeat(1000));
     assert_eq!(code, 1, "{said}");
     assert!(said.contains("it reads 9000 tokens at once"), "{said}");
+}
+
+#[test]
+fn a_recording_goes_to_a_program_that_reads_the_order_as_data() {
+    // Besides the model that reads there is one that listens, and its program takes no brief.
+    let fx = logging_fixture("subscription");
+    edit(
+        fx.v.join("vend.toml"),
+        &[
+            (
+                "[[access]]\nid = \"a1\"\n",
+                "[[access]]\nid = \"hear\"\nharness = \"hear\"\npath = \"r\"\ntools = false\n\
+                 [[access]]\nid = \"a1\"\n",
+            ),
+            (
+                "[[models]]\n",
+                "[[models]]\nid = \"ear\"\nmaker = \"mk2\"\ninputs = [\"audio\"]\n\
+                 access = [\"hear\"]\nquota_group = \"g1\"\n[[models]]\n",
+            ),
+        ],
+    );
+    edit(
+        fx.a.join("acc1.toml"),
+        &[("[\"a1\"]", "[\"hear\", \"a1\"]")],
+    );
+    let kind = "automatic-speech-recognition";
+    let profile = fx.p.join(format!("kinds/{kind}.toml"));
+    fs::copy(fx.p.join("kinds/act.toml"), &profile).unwrap();
+    // The one that reads stands first and cannot do it.
+    let ear = "model = \"m1\"\n[[tiers.candidates]]\naccount = \"acc1\"\nmodel = \"ear\"";
+    edit(
+        profile,
+        &[
+            ("\"act\"", &format!("{kind:?}")),
+            ("tools = true", "tools = false"),
+            ("model = \"m1\"", ear),
+        ],
+    );
+    let card = minimal_card("hear", "hearbin", "hear", "mk2", "");
+    let card = card.replace("output = \"claude-json\"", "output = \"text\"");
+    fs::write(fx.cards.join("hear.toml"), card).unwrap();
+    let seen = fx.dir.path().join("seen.json");
+    let subtitles = "WEBVTT\n\n00:00.000 --> 00:01.000\nGuten Tag.\n";
+    fs::write(fx.dir.path().join("subtitles"), subtitles).unwrap();
+    write_exe(
+        &fx.bin.join("hearbin"),
+        &format!(
+            "#!/usr/bin/env bash\ncat > /dev/null\ncp order.json '{}'\necho loading >&2\n\
+             echo 'note: a part is missing' >&2\ncat '{}'\n",
+            seen.display(),
+            fx.dir.path().join("subtitles").display()
+        ),
+    );
+    let talk = b"\0\0\0\x18ftypM4A \xff\0";
+    fs::write(fx.work_req.join("talk.m4a"), talk).unwrap();
+
+    let out = bare_job_command(&fx)
+        .args(["--kind", kind, "--zone", "public", "--input", "talk.m4a"])
+        .args(["--language", "de", "--want", "text/vtt", "--out", "o"])
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{said}");
+    let order = || -> serde_json::Value {
+        let text = fs::read_to_string(&seen).unwrap();
+        fs::remove_file(&seen).unwrap();
+        serde_json::from_str(&text).unwrap()
+    };
+    let read = order();
+    let input = serde_json::json!({
+        "path": "inputs/talk.m4a",
+        "media_type": "application/octet-stream",
+        "role": "input",
+        "language": "de",
+    });
+    assert_eq!(read["kind"], kind);
+    assert_eq!(read["inputs"], serde_json::json!([input]));
+    assert_eq!(read["want"]["media_types"], serde_json::json!(["text/vtt"]));
+    assert_eq!(read["want"]["language"], serde_json::Value::Null);
+    let folder = fx.work_req.join("o");
+    let result = read_result(&folder);
+    assert_eq!(result["model"], "ear");
+    let file = &result["outputs"][0];
+    assert_eq!(file["media_type"], "text/vtt");
+    let made = fs::read_to_string(folder.join(file["path"].as_str().unwrap())).unwrap();
+    assert_eq!(made, subtitles);
+    // What the program has to say about its work reaches the sender, the rest of its talk does not.
+    assert!(
+        said.contains("it said: note: a part is missing\n"),
+        "{said}"
+    );
+    assert!(!said.contains("loading"), "{said}");
+    assert!(!fx.harness_log.exists(), "{said}");
+
+    // The same from a program of ours, which writes the request itself.
+    let req = request_json(&fx, &sha256_hex(b"do the work\n"), "");
+    let mut request: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&req).unwrap()).unwrap();
+    request["kind"] = kind.into();
+    request["inputs"] = serde_json::json!([{
+        "path": "talk.m4a",
+        "sha256": sha256_hex(talk),
+        "media_type": "audio/mp4",
+        "role": "a talk",
+        "language": "de-CH",
+    }]);
+    fs::write(&req, request.to_string()).unwrap();
+    let folder = fx.dir.path().join("out");
+    let out = run_job(&fx, &req, &folder);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(order()["inputs"][0]["language"], "de-CH");
+    assert_eq!(
+        fs::read_to_string(folder.join("answer.txt")).unwrap(),
+        subtitles
+    );
 }
