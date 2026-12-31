@@ -155,7 +155,7 @@ checksum = "175812e0be2bccb6abe50bb8d566126198344f707e304f45c648fd8f2cc0365e"
 
 [[package]]
 name = "cai"
-version = "0.10.1"
+version = "0.10.2"
 dependencies = [
  "anyhow",
  "cai-m",
@@ -181,7 +181,7 @@ dependencies = [
 [[package]]
 name = "cai-m"
 version = "0.5.0"
-source = "git+https://git.corbet.ch/corbet-ai/caim.git?rev=40758edc36ebe178e2c395e74b0448cdeeae4d1d#40758edc36ebe178e2c395e74b0448cdeeae4d1d"
+source = "git+https://git.corbet.ch/corbet-ai/caim.git?rev=63d0cdba098249b180f7354517f079846c904430#63d0cdba098249b180f7354517f079846c904430"
 dependencies = [
  "anyhow",
  "caih",
@@ -236,7 +236,7 @@ dependencies = [
 [[package]]
 name = "caif"
 version = "0.1.0"
-source = "git+https://forge.corbet.ch/corbet-ai/caif.git?rev=8e0b45e7d7bfcaa8cb097b627cdf29e2a7a013eb#8e0b45e7d7bfcaa8cb097b627cdf29e2a7a013eb"
+source = "git+https://forge.corbet.ch/corbet-ai/caif.git?rev=39b1253e8d3e8be734b45143c26f8fbd04901135#39b1253e8d3e8be734b45143c26f8fbd04901135"
 dependencies = [
  "anyhow",
  "clap",
@@ -273,8 +273,8 @@ dependencies = [
 
 [[package]]
 name = "caio"
-version = "0.3.0"
-source = "git+https://git.corbet.ch/corbet-ai/caio.git?rev=260cda9a4824c63501774a145c0b4995da70433b#260cda9a4824c63501774a145c0b4995da70433b"
+version = "0.3.1"
+source = "git+https://git.corbet.ch/corbet-ai/caio.git?rev=099e86091f5f596f693ecf6e1ba5bd2600f09999#099e86091f5f596f693ecf6e1ba5bd2600f09999"
 dependencies = [
  "anyhow",
  "caih",
@@ -287,7 +287,7 @@ dependencies = [
 [[package]]
 name = "caip"
 version = "0.2.2"
-source = "git+https://git.corbet.ch/corbet-ai/caip.git?rev=6d3b37b494cf027fab0bbaab0d5390ca386894b8#6d3b37b494cf027fab0bbaab0d5390ca386894b8"
+source = "git+https://git.corbet.ch/corbet-ai/caip.git?rev=07362379f2db87b9162b9c22505e2f8a6c6abd1d#07362379f2db87b9162b9c22505e2f8a6c6abd1d"
 dependencies = [
  "anyhow",
  "caiv",
@@ -301,7 +301,7 @@ dependencies = [
 [[package]]
 name = "cais"
 version = "0.3.0"
-source = "git+https://git.corbet.ch/corbet-ai/cais.git?rev=de2bd11e2375eace26ba8ea015e1a5a5418ab0ea#de2bd11e2375eace26ba8ea015e1a5a5418ab0ea"
+source = "git+https://git.corbet.ch/corbet-ai/cais.git?rev=ae050d4975058edf70dab7cb03ef08f4ea7c6e64#ae050d4975058edf70dab7cb03ef08f4ea7c6e64"
 dependencies = [
  "anyhow",
  "caih",
@@ -326,7 +326,7 @@ dependencies = [
 [[package]]
 name = "caiv"
 version = "0.3.1"
-source = "git+https://git.corbet.ch/corbet-ai/caiv.git?rev=7381654957b63ea3d33b3d5048ab00d358606552#7381654957b63ea3d33b3d5048ab00d358606552"
+source = "git+https://git.corbet.ch/corbet-ai/caiv.git?rev=983312a9fa8c2467fb9847ae9e2a0a998d45e039#983312a9fa8c2467fb9847ae9e2a0a998d45e039"
 dependencies = [
  "anyhow",
  "caio",

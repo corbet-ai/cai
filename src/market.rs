@@ -29,8 +29,9 @@ const FILE: &str = "market.json";
 const VERSION: u32 = 1;
 /// How old the copy may be. Prices change by the week, not by the hour.
 const RENEW_SECS: u64 = 24 * 3600;
-/// Longest time one list may take.
-const FETCH_SECS: u64 = 120;
+/// How long nothing at all may come of a list before it is given up. One that only comes slowly is
+/// waited for: over a telephone the lists take minutes.
+const SILENT_SECS: u64 = 60;
 
 /// What can be made besides words. Numbers, labels and plans are words to a model.
 const MADE: [&str; 3] = ["image", "video", "audio"];
@@ -164,20 +165,21 @@ fn fetch_list(address: &str, file: &Path) -> Result<String> {
     let mut argv: Vec<String> = ["curl", "--fail", "--silent", "--show-error", "--location"]
         .map(String::from)
         .into();
+    argv.extend(["--connect-timeout".into(), SILENT_SECS.to_string()]);
+    argv.extend(["--speed-limit".into(), "1".into()]);
+    argv.extend(["--speed-time".into(), SILENT_SECS.to_string()]);
     argv.extend(["--compressed".into(), "--output".into()]);
     argv.extend([file.to_string_lossy().into_owned(), address.to_owned()]);
     let ended = proc::run(&Spec {
         argv: &argv,
         cwd: None,
-        timeout: Duration::from_secs(FETCH_SECS),
+        // `curl` ends by itself, by the limits above.
+        timeout: Duration::MAX,
         env: &[],
         env_unset: &[],
         stdin_file: None,
     })
     .with_context(|| format!("cannot fetch {address}: is curl installed?"))?;
-    if ended.timed_out {
-        bail!("cannot fetch {address}: not there after {FETCH_SECS} seconds");
-    }
     if ended.code != Some(0) {
         bail!("cannot fetch {address}: {}", ended.stderr.trim());
     }

@@ -264,11 +264,14 @@ the two differ where a driver hands the text on. `offered` says whether an offer
 
 No timer runs inside `cai`. A plan is asked by `cai quota`, and by an order that has to know what is
 left when the last reading no longer tells: it is older than five minutes (`--max-age`), or what
-ended since might have used up a tenth of what was free. Asking takes 3 to 23 seconds, longer than
-many an answer. So nobody asks when a run has ended: what it may have drawn is taken off until the
-next reading. Readings are kept with their age in `<state_dir>/observe-cache.json`. The JSON schema
-is defined by `caio` and is the single interface for desktop bars, web dashboards, and the separate
-optimiser.
+ended since might have used up a tenth of what was free. Asking takes 3 to 23 seconds and more on a
+busy machine; the order waits for it. After an error the plan is asked once more. If that fails too,
+nobody knows what is left, and for a minute no order goes to this plan.
+
+Many an answer takes less time than asking the plan. So nobody asks when a run has ended: what it
+may have drawn is taken off until the next reading. Readings are kept with their age in
+`<state_dir>/observe-cache.json`. The JSON schema is defined by `caio` and is the single interface
+for desktop bars, web dashboards, and the separate optimiser.
 
 How a plan is read is said in its account file, under `[pools.observer]`. The README of `caio` tells
 which ways there are.
