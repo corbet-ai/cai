@@ -1280,23 +1280,46 @@ fn wanted(wishes: &str) -> String {
 
 #[test]
 fn an_order_no_offer_can_meet_is_turned_down_before_anything_runs() {
-    for (wishes, why) in [
-        (r#""aspect": "4:5""#, "no shape 4:5, only 1:1, 3:4, 16:9"),
+    for (limits, wishes, why) in [
         (
+            SHAPES,
+            r#""aspect": "4:5""#,
+            "no shape 4:5, only 1:1, 3:4, 16:9",
+        ),
+        (
+            SHAPES,
             r#""width": 1080, "height": 1350"#,
             "no shape 1080x1350, only 1:1, 3:4, 16:9",
         ),
         (
+            SHAPES,
             r#""aspect": "3:4", "min_width": 1080"#,
             "3:4 comes as 864x1152: min_width: 864, wanted 1080",
         ),
         (
+            SHAPES,
             r#""width": 768, "height": 1024"#,
             "3:4 comes as 864x1152: width: 864, wanted 768; height: 1152, wanted 1024",
         ),
+        (
+            "prompt_chars = 11",
+            r#""min_width": 1"#,
+            "the brief has 12 characters, and 11 is the most it takes: give it in parts",
+        ),
+        (
+            "[cannot]",
+            r#""seconds": 4"#,
+            "how long it gets cannot be set",
+        ),
     ] {
         let fx = file_fixture("");
-        add_limits(&fx, SHAPES);
+        if limits == "[cannot]" {
+            add_limits(&fx, "");
+            let cannot = ("[limits]\n", "cannot = [\"seconds\"]\n[limits]\n");
+            edit(fx.p.join("prompt/draws.toml"), &[cannot]);
+        } else {
+            add_limits(&fx, limits);
+        }
         let (code, result, _) = order(&fx, &wanted(wishes));
         assert_eq!(code, 1, "{wishes}");
         assert_eq!(result["execution"], "no_offer", "{wishes}");
@@ -1319,6 +1342,7 @@ fn an_order_that_may_be_met_is_tried() {
         (SHAPES, r#""aspect": "1:1", "min_width": 2000"#, &square),
         (SHAPES, r#""min_width": 2000"#, &square),
         ("inputs = 3", r#""aspect": "3:4""#, &tall),
+        ("prompt_chars = 12", r#""aspect": "3:4""#, &tall),
         ("aspects = 5", r#""aspect": "3:4""#, &tall),
     ] {
         let fx = file_fixture(body);
@@ -1698,7 +1722,7 @@ fn a_slip_in_an_order_is_named_and_starts_nothing() {
     for (args, why) in [
         (
             &["--aspect", "1:1"][..],
-            "--count, --aspect and --min-width describe files",
+            "--manner describe files: say with --want of which type",
         ),
         (
             &["--want", "image/png", "--aspect", "wide", "--out", "o"],
@@ -2033,6 +2057,74 @@ fn more_than_a_model_can_read_at_once_is_not_sent_to_it() {
     let (code, said) = ask(&"far too long ".repeat(1000));
     assert_eq!(code, 1, "{said}");
     assert!(said.contains("it reads 9000 tokens at once"), "{said}");
+}
+
+/// The brief is the text to speak, so nothing may be added to it, and how it should sound stands
+/// beside it.
+#[test]
+fn a_text_to_speak_reaches_its_program_word_for_word() {
+    let fx = logging_fixture("subscription");
+    edit(
+        fx.v.join("vend.toml"),
+        &[
+            (
+                "[[access]]\nid = \"a1\"\n",
+                "[[access]]\nid = \"say\"\nharness = \"say\"\npath = \"g\"\ntools = true\n\
+                 [[access]]\nid = \"a1\"\n",
+            ),
+            (
+                "[[models]]\n",
+                "[[models]]\nid = \"mouth\"\nmaker = \"mk2\"\naccess = [\"say\"]\n\
+                 quota_group = \"g1\"\n[[models]]\n",
+            ),
+        ],
+    );
+    edit(fx.a.join("acc1.toml"), &[("[\"a1\"]", "[\"say\", \"a1\"]")]);
+    let kind = "text-to-speech";
+    let profile = fx.p.join(format!("kinds/{kind}.toml"));
+    fs::copy(fx.p.join("kinds/act.toml"), &profile).unwrap();
+    edit(
+        profile,
+        &[
+            ("\"act\"", &format!("{kind:?}")),
+            ("model = \"m1\"", "model = \"mouth\""),
+        ],
+    );
+    let card = minimal_card("say", "saybin", "say", "mk2", "");
+    fs::write(fx.cards.join("say.toml"), card).unwrap();
+    let seen = fx.dir.path().join("seen.json");
+    let sound = put("files/speech.ogg", b"OggS\0\0\0\0");
+    write_exe(
+        &fx.bin.join("saybin"),
+        &format!(
+            "#!/usr/bin/env bash\ncat > /dev/null\ncp order.json '{}'\n{sound}\n\
+             printf '%s' '{{\"result\":\"kore, puck\"}}'\n",
+            seen.display()
+        ),
+    );
+    let text = "Anna: Gr\u{fc}ezi!\nBen: Guten Tag.\n";
+    fs::write(fx.work_req.join("talk.txt"), text).unwrap();
+
+    let out = bare_job_command(&fx)
+        .args(["--kind", kind, "--zone", "public", "--brief", "talk.txt"])
+        .args(["--want", "audio/ogg", "--language", "de", "--out", "o"])
+        .args(["--voice", "Ben=puck", "--voice", "Anna=kore"])
+        .args(["--manner", "calm"])
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{said}");
+    let order: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&seen).unwrap()).unwrap();
+    assert_eq!(order["brief"], text);
+    let voices = serde_json::json!({"Anna": "kore", "Ben": "puck"});
+    assert_eq!(order["want"]["speakers"], voices);
+    assert_eq!(order["want"]["manner"], "calm");
+    assert_eq!(order["want"]["voice"], serde_json::Value::Null);
+    let result = read_result(&fx.work_req.join("o"));
+    assert_eq!(result["model"], "mouth");
+    assert_eq!(result["outputs"][0]["media_type"], "audio/ogg");
+    assert_eq!(unchecked_lines(&said), ["language", "speakers", "manner"]);
 }
 
 #[test]

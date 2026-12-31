@@ -5,6 +5,7 @@
 //! worked on. Here a few flags are made into the same request, so both forms pass the same checks
 //! and leave the same lines in the journal and the same result.
 
+use std::collections::BTreeMap;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
@@ -37,6 +38,10 @@ pub struct Ask {
     pub min_width: Option<u64>,
     /// What is spoken: in the sound or film that is wanted, else in the recordings handed over.
     pub language: Option<String>,
+    /// Who speaks: one name, or in a talk `SPEAKER=NAME` for each.
+    pub voice: Vec<String>,
+    /// How a text is spoken.
+    pub manner: Option<String>,
 }
 
 /// A file that goes with an order.
@@ -139,10 +144,11 @@ impl Ask {
         say("model", self.model.map(Value::from));
         say("seed", self.seed.map(Value::from));
         if self.want.is_empty() {
-            if self.count.is_some() || self.aspect.is_some() || self.min_width.is_some() {
+            let looks = self.count.is_some() || self.aspect.is_some() || self.min_width.is_some();
+            if looks || !self.voice.is_empty() || self.manner.is_some() {
                 bail!(
-                    "--count, --aspect and --min-width describe files: say with --want of which \
-                     type ({})",
+                    "--count, --aspect, --min-width, --voice and --manner describe files: say with \
+                     --want of which type ({})",
                     known_types()
                 );
             }
@@ -160,9 +166,31 @@ impl Ask {
             if let Some(language) = wanted_language {
                 want["language"] = language.into();
             }
+            if let Some((field, who)) = voices(&self.voice)? {
+                want[field] = who;
+            }
+            if let Some(manner) = self.manner {
+                want["manner"] = manner.into();
+            }
             request["want"] = want;
         }
         Ok((request, Files { brief, inputs }))
+    }
+}
+
+/// What `--voice` says, and the field of `want` it belongs to: `voice` for one, `speakers` for a
+/// talk.
+fn voices(said: &[String]) -> Result<Option<(&'static str, Value)>> {
+    let pairs: Vec<Option<(&str, &str)>> = said.iter().map(|one| one.split_once('=')).collect();
+    let speakers: BTreeMap<&str, &str> = pairs.iter().flatten().copied().collect();
+    match said {
+        [] => Ok(None),
+        [one] if pairs == [None] => Ok(Some(("voice", one.as_str().into()))),
+        // Nobody twice, and nobody without a name among the others.
+        all if all.len() > 1 && speakers.len() == all.len() => {
+            Ok(Some(("speakers", json!(speakers))))
+        }
+        _ => bail!("--voice is one NAME, or for a talk SPEAKER=NAME for each"),
     }
 }
 
@@ -229,6 +257,8 @@ mod tests {
             aspect: None,
             min_width: None,
             language: None,
+            voice: Vec::new(),
+            manner: None,
         }
     }
 
@@ -329,6 +359,48 @@ mod tests {
         assert!(why(silent.clone()).starts_with("--language says what is spoken: "));
         silent.brief = None;
         assert!(why(silent).starts_with("--brief is missing: "));
+    }
+
+    #[test]
+    fn a_text_is_spoken_by_one_voice_or_by_everybody_with_their_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let brief = dir.path().join("talk.txt");
+        std::fs::write(&brief, "Anna: Hello.\nBen: Hello.\n").unwrap();
+        let spoken = |voices: &[&str]| {
+            let mut order = ask(brief.clone());
+            order.kind = "text-to-speech".into();
+            order.want = vec!["audio/flac".into()];
+            order.voice = voices.iter().map(|voice| (*voice).to_owned()).collect();
+            order.manner = Some("calm".into());
+            let (request, _) = asked(order)?;
+            let faults = caic::work_contract::faults("job-request", &request).unwrap();
+            assert_eq!(faults, Vec::<String>::new());
+            assert_eq!(request["want"]["manner"], "calm");
+            anyhow::Ok([
+                request["want"]["voice"].clone(),
+                request["want"]["speakers"].clone(),
+            ])
+        };
+        assert_eq!(spoken(&[]).unwrap(), [Value::Null, Value::Null]);
+        assert_eq!(spoken(&["kore"]).unwrap(), [json!("kore"), Value::Null]);
+        assert_eq!(
+            spoken(&["Ben=puck", "Anna=kore"]).unwrap(),
+            [Value::Null, json!({"Anna": "kore", "Ben": "puck"})]
+        );
+        for slip in [
+            &["Ben=puck"][..],
+            &["kore", "puck"],
+            &["Ben=puck", "kore"],
+            &["Ben=puck", "Ben=kore"],
+        ] {
+            let why = spoken(slip).unwrap_err().to_string();
+            assert!(why.starts_with("--voice is one NAME, or "), "{slip:?}");
+        }
+
+        let mut words = ask(brief);
+        words.manner = Some("calm".into());
+        let why = asked(words).err().unwrap().to_string();
+        assert!(why.contains("--manner describe files: say with --want"));
     }
 
     #[test]

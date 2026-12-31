@@ -223,6 +223,25 @@ pub fn ours(catalog: &Catalog) -> BTreeMap<String, Vec<Held>> {
     held
 }
 
+/// What a model of ours that no list knows reads and makes: what the kinds of work do that our
+/// profiles give it.
+pub fn by_its_work(catalog: &Catalog, ours: &[Held]) -> Result<(Vec<String>, Vec<String>)> {
+    let (mut reads, mut makes) = (BTreeSet::new(), BTreeSet::new());
+    let kinds = catalog.kinds_vocab.iter();
+    for kind in kinds.filter(|kind| catalog.kinds.contains_key(&kind.id)) {
+        let offers = catalog.offers_for_profile(Some(&kind.id), None)?;
+        let does = |held: &Held| {
+            let mut offers = offers.iter();
+            offers.any(|offer| offer.account == held.account && offer.model == held.model)
+        };
+        if ours.iter().any(does) {
+            reads.extend(kind.modalities_in.iter().cloned());
+            makes.extend(kind.modalities_out.iter().cloned());
+        }
+    }
+    Ok((Vec::from_iter(reads), Vec::from_iter(makes)))
+}
+
 /// Who gives each model away, by the end of the model's name as [`i::tail`] makes it.
 ///
 /// The farm names its models in prose: `openai/gpt-oss-120b, Gemini 3.8 Flash (no video)`. A name

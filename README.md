@@ -98,12 +98,18 @@ the quality gates said of its work for us.
 cai job --kind text-generation --zone public --brief order.md
 cai job --kind text-to-image --zone public --brief hat.md --want image/png --aspect 3:4 --out hat
 cai job --kind automatic-speech-recognition --zone confidential --input talk.mp3 --language de
+cai job --kind text-to-speech --zone public --brief tale.txt --want audio/flac --voice kore --out tale
 ```
 
 `--zone` says who may see the brief and the files that go with it; nobody guesses it. `--input
 FILE=ROLE` adds files for the model; work on a picture (`image-text-to-text`, `image-text-to-image`)
 or a recording is refused without one. `--language` says what is spoken in the recording; a model
 that has to guess it may guess wrong. Where a model takes no text there is no brief to give.
+Of a text that is to be spoken the brief is that text, and every word in it is heard: how it should
+sound goes into `--manner`, in a few words. `--voice` names who speaks (`caig voices` lists the
+names); for a talk it is given for each as `SPEAKER=NAME`, and every turn of the text begins with
+its speaker and a colon. A text longer than the model can speak in one go is refused before
+anything runs, since the model would leave out sentences without a word about it: give it in parts.
 `--model` asks for that model or nothing, `--tier` for a tier of the kind.
 Without `--out` the answer is printed and nothing stays but the lines in the journal; standard error
 then ends with the model and the id of the request, which is what a quality gate names when it
@@ -117,8 +123,9 @@ Everything runs through `--cage`, or the program `CAI_CAGE` names. The first att
 `DIR/work`, each further one in a fresh `DIR/work2`, `DIR/work3`, ...: the brief (with a list of
 the inputs added) as `brief.md` and the inputs below `inputs/`, copied after their hashes check
 out, so no attempt sees what an earlier one left. Beside them lies `order.json`, the same as data
-(`kind`, `inputs`, `want`, `seed`), for a program whose model reads no words, such as one that
-writes down speech. The answer of a completed job lands in
+(`kind`, `brief`, `inputs`, `want`, `seed`), for a program whose model takes no instructions, such
+as one that writes down speech or speaks a text: there the brief stands as it came, with nothing
+added. The answer of a completed job lands in
 `DIR/answer.txt`, what is to be said about it in `DIR/result.json`. The journal records every
 attempt with the request's `order_id`, `slice_id` and `request_id`, and never the answer. Free and
 plan offers come first; paid work needs a person's yes (below). Work in a repository, an unknown
@@ -190,12 +197,13 @@ folders), or the answer is one, that are of one of the `media_types`:
 
 Checked besides: for pictures `aspect` (within 1%), `min_width`, `width` and `height` from the
 file's header; for WAV and FLAC `seconds` (within 5%). `seed`, `tempo`, `sound`, `language`,
-`voice`, the size of a drawing or a film and the length of MP3, OGG, MP4 and WebM are asked for in
-words only and not checked. On a completed job, every wish that was not checked is named on
+`voice`, `speakers`, `manner`, the size of a drawing or a film and the length of MP3, OGG, MP4 and
+WebM are asked for in words only and not checked. On a completed job, every wish that was not checked is named on
 standard error, one line each (`cai job: not checked: <name>`), as the result contract has no
 field for it. What a model can never make is not tried: where its prompt sheet lists the shapes it
 makes, and their sizes, an order for another shape or for other pixels passes that offer over, and
-is `no_offer` at once when none is left. A limit that is not known holds nobody back. Three
+is `no_offer` at once when none is left. The same holds for a brief of more characters than the
+sheet allows, and for `seconds` where the sheet says that a length cannot be set. A limit that is not known holds nobody back. Three
 models that leave the same wrong number of files did what the brief says, against the wish: the
 order ends there with that reason, instead of asking everybody. Accepted files land in
 `DIR/files/` under plain names and are listed in `outputs` with what was measured. If none of

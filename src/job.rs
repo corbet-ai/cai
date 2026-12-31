@@ -18,7 +18,7 @@ use std::process::ExitCode;
 use anyhow::{Context, Result, bail};
 use cai_m::{Catalog, Hurdle, InputKind, Order, OrderType, PriceLimit, Zone};
 use caih::error::{ErrorInfo, ErrorKind};
-use caip::prompt::{PromptLimits, PromptSheet};
+use caip::prompt::PromptSheet;
 use caip::{KindEntry, KindProfile};
 use cais::Ledger;
 use serde::Deserialize;
@@ -405,22 +405,19 @@ fn way_of(
     (tools, context)
 }
 
-/// The limits in the sheet that answers for this kind, model and access, if there is one.
-fn limits_of<'s>(
+/// The sheet that answers for this kind, model and access, if there is one.
+fn sheet_of<'s>(
     sheets: &'s BTreeMap<String, PromptSheet>,
     kind: &str,
     model: &str,
     access: &str,
-) -> Option<&'s PromptLimits> {
-    sheets
-        .values()
-        .find(|s| {
-            s.kinds.iter().any(|k| k == kind)
-                && s.answers
-                    .iter()
-                    .any(|a| a.model == model && a.access == access)
-        })
-        .map(|s| &s.limits)
+) -> Option<&'s PromptSheet> {
+    sheets.values().find(|s| {
+        s.kinds.iter().any(|k| k == kind)
+            && s.answers
+                .iter()
+                .any(|a| a.model == model && a.access == access)
+    })
 }
 
 /// The order with its files, checked against the contract. Files are read once and what was
@@ -679,6 +676,7 @@ pub fn run(args: JobArgs) -> Result<ExitCode> {
     {
         return finish(&no_offer(&why));
     }
+    let text = String::from_utf8_lossy(&files.brief).into_owned();
     // Neither is an offer that cannot make what is wanted. The finished file would show it, but
     // only after a minute and a piece of the quota, and every time again.
     let mut out_of_reach: Vec<String> = Vec::new();
@@ -696,8 +694,8 @@ pub fn run(args: JobArgs) -> Result<ExitCode> {
             tier.candidates.retain(|c| {
                 // A candidate that names no access is left to the check of the finished file.
                 let access = c.access.as_deref().unwrap_or_default();
-                let why = limits_of(&sheets, &req.kind, &c.model, access)
-                    .and_then(|limits| want.out_of_reach(limits));
+                let why = sheet_of(&sheets, &req.kind, &c.model, access)
+                    .and_then(|sheet| want.out_of_reach(sheet, text.chars().count()));
                 match why {
                     None => true,
                     Some(why) => {
@@ -716,7 +714,7 @@ pub fn run(args: JobArgs) -> Result<ExitCode> {
         }
     }
 
-    let mut brief = String::from_utf8_lossy(&files.brief).into_owned();
+    let mut brief = text.clone();
     if !files.inputs.is_empty() {
         brief.push_str("\n\nInputs:\n");
         for file in &files.inputs {
@@ -737,6 +735,7 @@ pub fn run(args: JobArgs) -> Result<ExitCode> {
         out.clone(),
         req.kind.clone(),
         files.inputs,
+        text,
         brief,
         req.seed,
         req.want.clone(),

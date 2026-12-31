@@ -42,7 +42,8 @@ struct Fx {
 
 impl Fx {
     /// One plan with `big-2` (known as `acme/big-2`), a router that is no model, and a model no
-    /// list knows. `big-2` also writes our texts, and calls a tool that makes our pictures.
+    /// list knows. `big-2` also writes our texts, and calls a tool that makes our pictures. The
+    /// unknown one writes down our recordings.
     fn new() -> Self {
         let fx = Self {
             dir: tempfile::tempdir().unwrap(),
@@ -65,13 +66,17 @@ impl Fx {
             "title = \"A\"\nvendor = \"plan\"\nform = \"subscription\"\nzones = [\"public\"]\n\
              enabled_access = [\"cli\"]\n",
         );
-        for kind in ["text-generation", "text-to-image"] {
+        for (kind, model) in [
+            ("text-generation", "big-2-high"),
+            ("text-to-image", "big-2-high"),
+            ("automatic-speech-recognition", "home-made"),
+        ] {
             fx.write(
                 &format!("p/kinds/{kind}.toml"),
                 &format!(
                     "kind = \"{kind}\"\ndefault_tier = \"fast\"\n[[tiers]]\nid = \"fast\"\n\
                      [tiers.settings]\n[[tiers.candidates]]\naccount = \"main\"\n\
-                     model = \"big-2-high\"\n"
+                     model = \"{model}\"\n"
                 ),
             );
         }
@@ -167,8 +172,9 @@ fn without_a_question_it_shows_what_we_have() {
         "-",
         ours,
     ];
-    // No list knows it, and it is ours all the same. The router is no model.
-    let unknown = ["home-made", "-", "-", "-", "-", "-", "0", "-", ours];
+    // No list knows it, and it is ours all the same: what it reads and makes is what it does for
+    // us. The router is no model.
+    let unknown = ["home-made", "audio", "text", "-", "-", "-", "0", "-", ours];
     assert_eq!(rows[1..], [known, unknown], "{text}");
     assert!(
         text.contains("These are ours. 5 are on the market"),
@@ -199,8 +205,8 @@ fn the_market_is_searched_by_what_a_model_can_do_and_by_name() {
     let writers = fx.named(&["models", "--writes", "text", "--json"]);
     assert_eq!(
         writers,
-        ["acme/big-2", "open/small", "acme/big-2-fast"],
-        "the cheaper first"
+        ["acme/big-2", "home-made", "open/small", "acme/big-2-fast"],
+        "ours first, then the cheaper"
     );
     assert_eq!(
         fx.named(&["models", "--reads", "image,text", "--json"]),

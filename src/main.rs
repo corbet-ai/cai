@@ -357,6 +357,14 @@ struct AskArgs {
     /// Fewest pixels a picture has to be wide
     #[arg(long, value_name = "PIXELS")]
     min_width: Option<u64>,
+    /// Who speaks, by a name in `caig voices`. For a talk give it for each as SPEAKER=NAME; every
+    /// turn of the brief then begins with its speaker and a colon
+    #[arg(long, value_name = "NAME")]
+    voice: Vec<String>,
+    /// How a text is spoken, in a few words. Not in the brief: that is the text, and every word of
+    /// it is heard
+    #[arg(long, value_name = "WORDS")]
+    manner: Option<String>,
 }
 
 #[derive(Subcommand)]
@@ -943,19 +951,20 @@ fn show_models(places: &Places, wanted: &ModelsArgs) -> Result<ExitCode> {
         })
         .collect();
     // What we have and no list knows, such as a model of our own.
-    models.extend(held.into_iter().map(|(name, ours)| {
+    for (name, ours) in held {
+        let (reads, writes) = market::by_its_work(&catalog, &ours)?;
         let unknown = cai::i::Model {
             name,
-            reads: Vec::new(),
-            writes: Vec::new(),
+            reads,
+            writes,
             tools: None,
             context_tokens: None,
             price: None,
             price_by_maker: false,
             sellers: Vec::new(),
         };
-        ShownModel::new(unknown, ours)
-    }));
+        models.push(ShownModel::new(unknown, ours));
+    }
 
     let words: Vec<String> = wanted.name.iter().map(|w| cai::i::squeezed(w)).collect();
     let nothing_asked = words.is_empty()
@@ -1307,6 +1316,8 @@ fn job(places: &Places, job: JobCmd) -> Result<ExitCode> {
                 aspect: ask.aspect,
                 min_width: ask.min_width,
                 language: ask.language,
+                voice: ask.voice,
+                manner: ask.manner,
             }))
         }
     };
@@ -1490,10 +1501,17 @@ fn show_quota(places: &Places, max_age: u64, timeout: Option<u64>, json: bool) -
             ]
         })
         .collect();
-    print_table(
+    let done = print_table(
         &["account", "pool", "left", "resets", "age", "source"],
         &rows,
-    )
+    )?;
+    if !snap.said.is_empty() {
+        println!();
+    }
+    for (pool, why) in &snap.said {
+        println!("{pool}: {why}");
+    }
+    Ok(done)
 }
 
 /// A part of a plan kept for work outside `cai`.

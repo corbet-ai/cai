@@ -2,7 +2,7 @@
 //! attempt, the wishes of `want`, and the look at what the harness left in
 //! `files/`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::io::{Read as _, Write as _};
 use std::os::unix::ffi::OsStringExt as _;
@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use cai_m::{InputKind, Offer};
 use caih::error::{ErrorInfo, ErrorKind};
-use caip::prompt::PromptLimits;
+use caip::prompt::{PromptLimits, PromptSheet};
 use caiu::RunRecord;
 use rustix::fs::{Dir, Mode, OFlags, open, openat};
 use serde::{Deserialize, Serialize};
@@ -182,6 +182,10 @@ pub(crate) struct Want {
     sound: Option<bool>,
     language: Option<String>,
     voice: Option<String>,
+    /// In a talk: everybody by the name the text calls them, with their voice.
+    speakers: Option<BTreeMap<String, String>>,
+    /// How a text is spoken. It cannot stand in the brief, which is the text itself.
+    manner: Option<String>,
 }
 
 impl Want {
@@ -231,6 +235,14 @@ impl Want {
         }));
         add(self.language.as_ref().map(|l| format!("language: {l}")));
         add(self.voice.as_ref().map(|v| format!("voice: {v}")));
+        add(self.speakers.as_ref().map(|all| {
+            let all = all.iter().map(|(who, voice)| format!("{who} = {voice}"));
+            format!("voices: {}", all.collect::<Vec<_>>().join(", "))
+        }));
+        add(self
+            .manner
+            .as_ref()
+            .map(|m| format!("manner of speaking: {m}")));
         add(seed.map(|n| format!("seed: {n}")));
         let mut out = String::from("\n\nFiles to hand back:\n");
         for line in lines {
@@ -292,10 +304,27 @@ impl Want {
         missed
     }
 
-    /// Why a model with these limits can never hand back what is wanted; `None` where it can, or
-    /// where nobody knows. Only shape and size are weighed: they are fixed by the tool that draws.
-    /// The media types in a sheet are only what came back so far, so they turn nobody down.
-    pub(crate) fn out_of_reach(&self, limits: &PromptLimits) -> Option<String> {
+    /// Why the model of this sheet can never hand back what is wanted for a brief of so many
+    /// characters; `None` where it can, or where nobody knows. Weighed is what is fixed before it
+    /// starts. The media types in a sheet are only what came back so far, so they turn nobody down.
+    pub(crate) fn out_of_reach(&self, sheet: &PromptSheet, characters: usize) -> Option<String> {
+        // A brief that is spoken aloud is the length of the sound, and a model that comes to its
+        // end leaves out sentences without a word about it.
+        if let Some(most) = sheet.limits.prompt_chars
+            && characters as u64 > most
+        {
+            return Some(format!(
+                "the brief has {characters} characters, and {most} is the most it takes: give it in parts"
+            ));
+        }
+        if self.seconds.is_some() && sheet.cannot.iter().any(|what| what == "seconds") {
+            return Some("how long it gets cannot be set".to_owned());
+        }
+        self.no_such_shape(&sheet.limits)
+    }
+
+    /// The part of [`Want::out_of_reach`] about shape and size: the tool that draws fixes them.
+    fn no_such_shape(&self, limits: &PromptLimits) -> Option<String> {
         let makes = limits.aspects.as_deref()?;
         let (shape, said) = match (&self.aspect, self.width, self.height) {
             (Some(a), _, _) => (ratio(a)?, a.clone()),
@@ -800,6 +829,12 @@ impl Accepted {
         if want.voice.is_some() {
             out.push("voice");
         }
+        if want.speakers.is_some() {
+            out.push("speakers");
+        }
+        if want.manner.is_some() {
+            out.push("manner");
+        }
         out
     }
 
@@ -839,6 +874,9 @@ pub(crate) struct Folders {
     pub(crate) out: PathBuf,
     pub(crate) kind: String,
     pub(crate) inputs: Vec<InputFile>,
+    /// The brief as it came. Where a text is to be spoken it is that text, and nothing may be
+    /// added to it.
+    text: String,
     /// What is to be done, without the wishes for files: those are worded for each attempt.
     pub(crate) brief: String,
     pub(crate) seed: Option<u64>,
@@ -859,6 +897,7 @@ impl Folders {
         out: PathBuf,
         kind: String,
         inputs: Vec<InputFile>,
+        text: String,
         brief: String,
         seed: Option<u64>,
         want: Option<Want>,
@@ -867,6 +906,7 @@ impl Folders {
             out,
             kind,
             inputs,
+            text,
             brief,
             seed,
             want,
@@ -916,7 +956,8 @@ impl Folders {
     }
 
     /// The order as data, beside the brief: for a program that does the work with a model which
-    /// reads no words, and has to know which file, in which language, and what is to come back.
+    /// takes no instructions, and has to know which text or file, in which language, and what is to
+    /// come back.
     fn order(&self) -> Value {
         let inputs = self.inputs.iter().map(|file| {
             json!({
@@ -928,6 +969,7 @@ impl Folders {
         });
         json!({
             "kind": self.kind,
+            "brief": self.text,
             "inputs": inputs.collect::<Vec<_>>(),
             "want": self.want,
             "seed": self.seed,
