@@ -123,9 +123,12 @@ Exit 0 when completed, 1 when a result was written with anything else, 2 when no
 there is no result.
 
 A result that is not `completed` says why in `reason`: one line in our own words, the same that
-goes to standard error. Without an offer it names what speaks against each one, after failed
-attempts what each of them missed, with the measured value and the wanted one
-(`aspect: 864x1152, wanted 4:5; min_width: 864, wanted 1080`). Nothing a model or its harness
+goes to standard error. After failed attempts it names what each of them missed, with the measured
+value and the wanted one (`aspect: 864x1152, wanted 4:5; min_width: 864, wanted 1080`). When
+nobody took the order it says first whether that is about now or about the order, then what speaks
+against each offer. "Not now" has a `retry_after` and the `failure_class` `quota` (used up, or
+busy) or `transport` (what is left could not be read); `none` means that nobody here can do the
+order as it stands. An order that waits says once what for and until when. Nothing a model or its harness
 wrote is repeated there. Standard error has more for the person who reads it: after a failed
 attempt the last words of the harness (`it said: ...`), without what looks like a key.
 `failure_class` says what helps: `quota` (a limit is reached) and `transport` (the line or the

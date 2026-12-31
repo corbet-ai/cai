@@ -597,11 +597,14 @@ fn wait_order_waits_for_lane_release() {
     .output()
     .unwrap();
     let _ = holder.wait_with_output().unwrap();
+    let said = String::from_utf8_lossy(&out.stderr);
     assert!(
         out.status.success(),
-        "wait order must eventually take the freed lane: {}",
-        String::from_utf8_lossy(&out.stderr)
+        "wait order must eventually take the freed lane: {said}"
     );
+    // It says once what it waits for.
+    let waiting = said.matches("waiting until who can do it is free. It goes ahead by itself.");
+    assert_eq!(waiting.count(), 1, "{said}");
     assert!(
         started.elapsed() >= Duration::from_millis(100),
         "wait order returned suspiciously fast"

@@ -19,12 +19,13 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use cai_m::{
-    BriefVia, Catalog, Decision, KindProfile, Offer, Order, OrderType, PriceLimit, Site,
-    SkippedOffer, Zone, match_first, match_target, offer_key_of,
+    BriefVia, Catalog, Decision, Hurdle, KindProfile, Offer, Order, OrderType, PriceLimit, Site,
+    SkippedOffer, Zone, about, match_first, match_target, offer_key_of,
 };
 use caib::case::Case;
 use caib::eval::{self, Record as EvalRecord, write_brief_file};
@@ -273,9 +274,14 @@ pub struct RunOptions {
 
 impl RunOptions {
     fn say(&self, line: &str) {
-        if let Some(who) = self.progress {
-            eprintln!("{who}: {line}");
-        }
+        say(self.progress, line);
+    }
+}
+
+/// A line on standard error for whoever ordered, if somebody listens.
+fn say(who: Option<&str>, line: &str) {
+    if let Some(who) = who {
+        eprintln!("{who}: {line}");
     }
 }
 
@@ -391,18 +397,144 @@ pub fn ended(rec: &RunRecord) -> String {
     }
 }
 
-/// Returned when an order ends before any harness started: no eligible offer, or the time an
-/// order may wait ran out.
+/// Returned when an order ends before any harness started: nobody took it, or the time it may
+/// wait ran out.
 #[derive(Debug, Clone)]
 pub struct NoOffer {
+    /// What it comes to and what helps, in whole sentences.
     pub said: String,
-    /// When the first of the exhausted offers is free again, where one says so.
+    /// What speaks against each offer.
+    pub offers: Vec<String>,
+    /// What stands in the way where that passes by itself, so that the same order may be taken
+    /// later; of several, what passes first. `None`: nobody here can do it.
+    pub later: Option<Hurdle>,
+    /// When to give the order again, where that is known.
     pub retry_at: Option<String>,
 }
 
+/// The sentences, and below them a line for each offer.
 impl fmt::Display for NoOffer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.said)
+        f.write_str(&self.said)?;
+        self.offers
+            .iter()
+            .try_for_each(|line| write!(f, "\n  {line}"))
+    }
+}
+
+/// How soon it is worth giving an order again when a model was busy or a plan could not be read.
+const AGAIN_SECS: u64 = 60;
+
+/// What is said when nobody takes an order: whether it is about now or about the order itself, and
+/// what helps. "No offer" alone sounds as if nobody could do it, also where we only failed to look.
+fn nobody(
+    kind: &str,
+    skipped: &[SkippedOffer],
+    free_again_at: Option<String>,
+    not_started: &[String],
+    now: u64,
+) -> NoOffer {
+    let mut skipped: Vec<SkippedOffer> =
+        skipped.iter().filter(|o| !was_tried(o)).cloned().collect();
+    // First what it takes to be taken after all.
+    skipped.sort_by_key(|offer| !offer.hurdle.passes());
+    let later = waits_for(&skipped);
+    let said = match later {
+        Some(Hurdle::UsedUp) => {
+            let when = match free_again_at.as_deref() {
+                Some(at) => format!("after {}", at_and_in(at, now)),
+                None => "later; `cai quota` shows what is left".to_owned(),
+            };
+            format!("not now: the plan for it is used up. Order it again {when}.")
+        }
+        Some(Hurdle::Unread) => "not now: what is left of the plan could not be read, so nobody \
+                                 was asked. Order it again in a minute."
+            .to_owned(),
+        Some(_) => "not now: who could do it is busy. Order it again in a minute.".to_owned(),
+        None if skipped.is_empty() && not_started.is_empty() => {
+            format!("nobody is named for {kind} in the settings.")
+        }
+        None => format!(
+            "nobody here can take this order. `cai offers --kind {kind}` shows who does such work."
+        ),
+    };
+    let mut offers = by_reason(&skipped);
+    offers.extend(
+        not_started
+            .iter()
+            .map(|line| format!("did not start: {line}")),
+    );
+    NoOffer {
+        said,
+        offers,
+        later,
+        retry_at: match later {
+            Some(Hurdle::UsedUp) => free_again_at,
+            Some(_) => Some(caio::time::format_rfc3339(now + AGAIN_SECS)),
+            None => None,
+        },
+    }
+}
+
+/// The offers a waiting order waits for, and what stands in the way of each.
+fn waiting_for(skipped: &[SkippedOffer]) -> Vec<(String, Hurdle)> {
+    let passing = skipped.iter().filter(|o| o.hurdle.passes());
+    let mut offers: Vec<(String, Hurdle)> = passing
+        .map(|o| (format!("{}/{}", o.account, o.model), o.hurdle))
+        .collect();
+    offers.sort();
+    offers.dedup();
+    offers
+}
+
+/// What a waiting order says of itself: what it waits for, until when, and that nobody has to do
+/// anything.
+fn waiting(
+    skipped: &[SkippedOffer],
+    free_again_at: Option<&str>,
+    end: Option<u64>,
+    now: u64,
+) -> String {
+    let mut line = match (waits_for(skipped), free_again_at) {
+        (Some(Hurdle::UsedUp), Some(at)) => {
+            format!(
+                "waiting for the plan to fill up, after {}",
+                at_and_in(at, now)
+            )
+        }
+        (Some(Hurdle::UsedUp), None) => {
+            "waiting for the plan to fill up; it does not say when".to_owned()
+        }
+        _ => "waiting until who can do it is free".to_owned(),
+    };
+    line.push_str(". It goes ahead by itself");
+    if let Some(end) = end {
+        let end = caio::time::format_rfc3339(end);
+        line.push_str(&format!(", or gives up at {}", at_and_in(&end, now)));
+    }
+    line.push('.');
+    let passing: Vec<SkippedOffer> = skipped
+        .iter()
+        .filter(|o| o.hurdle.passes())
+        .cloned()
+        .collect();
+    for reason in by_reason(&passing) {
+        line.push_str(&format!("\n  {reason}"));
+    }
+    line
+}
+
+/// What an order would have to wait for: of all that passes by itself, what passes first.
+fn waits_for(skipped: &[SkippedOffer]) -> Option<Hurdle> {
+    let passing = skipped.iter().map(|o| o.hurdle).filter(|h| h.passes());
+    passing.min()
+}
+
+/// `2027-01-03T15:00:00Z, in 3 days`: the time for a program or a calendar, and what it means.
+fn at_and_in(at: &str, now: u64) -> String {
+    match caio::time::parse_rfc3339(at).and_then(|epoch| epoch.checked_sub(now)) {
+        Some(secs) => format!("{at}, in {}", about(secs)),
+        None => at.to_owned(),
     }
 }
 
@@ -445,8 +577,33 @@ fn end_interrupted(guard: SlotGuard<'_>, signal: i32) -> anyhow::Error {
     }
 }
 
-/// Sleep between two polls of a waiting order.
+/// Sleep between two looks of an order that waits for a model to be free: our own ledger tells,
+/// which costs next to nothing.
 const POLL_SECS: u64 = 5;
+
+/// The same for an order that waits for a plan to fill up. Each look asks the plan's own program,
+/// seconds of work for the machine, and a plan fills up after hours.
+const PLAN_POLL_SECS: u64 = 60;
+
+/// How long a plan is asked in silence. Most answer within seconds; on a machine under load it
+/// takes minutes, and whoever ordered would believe that nothing happens.
+const SILENT_SECS: u64 = 10;
+
+/// Do `work`, and `late` as well if it is not done after so many seconds.
+fn with_word<T>(secs: u64, late: impl FnOnce() + Send, work: impl FnOnce() -> T) -> T {
+    let (done, end) = mpsc::channel::<()>();
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            // The other end is dropped, never written to: that ends the wait at once.
+            if end.recv_timeout(Duration::from_secs(secs)) == Err(RecvTimeoutError::Timeout) {
+                late();
+            }
+        });
+        let result = work();
+        drop(done);
+        result
+    })
+}
 
 /// How old the last reading of a plan may be for an order, in seconds, as long as what ended since
 /// cannot have used up much of what was free (`cais` keeps count). Asking takes 3 seconds
@@ -463,6 +620,8 @@ struct Readings<'a> {
     /// How old a reading may be; 0 = none is good enough.
     max_age_secs: u64,
     look: Look<'a>,
+    /// How long a waiting order pauses between two looks at a plan.
+    pause_secs: u64,
     /// What was read for the attempt that is being chosen, by pool.
     read: HashMap<String, PoolObservation>,
 }
@@ -473,6 +632,7 @@ impl<'a> Readings<'a> {
             targets: catalog.pool_targets(),
             max_age_secs,
             look,
+            pause_secs: PLAN_POLL_SECS,
             read: HashMap::new(),
         }
     }
@@ -541,6 +701,8 @@ struct Here<'h, 'c, 'r> {
     order: &'h Order,
     readings: &'h mut Readings<'r>,
     away: &'h Away,
+    /// Who speaks on standard error; `None` keeps silent.
+    who: Option<&'static str>,
 }
 
 impl Site for Here<'_, '_, '_> {
@@ -556,7 +718,17 @@ impl Site for Here<'_, '_, '_> {
     }
 
     fn readings(&mut self, pools: &[String]) -> Result<Vec<PoolObservation>> {
-        self.readings.of(pools)
+        let who = self.who;
+        let late = || {
+            say(
+                who,
+                &format!(
+                    "still asking what is left of {}; it takes longer than usual",
+                    pools.join(", ")
+                ),
+            );
+        };
+        with_word(SILENT_SECS, late, || self.readings.of(pools))
     }
 }
 
@@ -639,12 +811,14 @@ enum SelectedDecision {
         passed_over: Vec<SkippedOffer>,
     },
     Wait {
-        tier: String,
         earliest_reset_at: Option<String>,
-        reason: String,
+        /// What stands in the way of each offer.
+        skipped: Vec<SkippedOffer>,
     },
     NoEligible {
-        reason: String,
+        skipped: Vec<SkippedOffer>,
+        /// When the first of those whose plan is used up is back, where one says so.
+        free_again_at: Option<String>,
     },
 }
 
@@ -677,54 +851,60 @@ fn select_offer(
             })
         }
         Decision::Wait {
-            tier,
-            earliest_reset_at,
-            reason,
+            earliest_reset_at, ..
         } => Ok(SelectedDecision::Wait {
-            tier,
             earliest_reset_at,
-            reason: with_skipped(reason, plan.skipped),
+            skipped: plan.skipped,
         }),
-        Decision::NoEligible { reason } => Ok(SelectedDecision::NoEligible {
-            reason: with_skipped(reason, plan.skipped),
+        Decision::NoEligible { .. } => Ok(SelectedDecision::NoEligible {
+            skipped: plan.skipped,
+            free_again_at: plan.free_again_at,
         }),
-    }
-}
-
-/// `reason` and what spoke against each offer: without it "no eligible offer" leaves open whether
-/// a quota is used up, an account is switched off or nothing was ever declared.
-fn with_skipped(reason: String, mut skipped: Vec<SkippedOffer>) -> String {
-    skipped.retain(|offer| !was_tried(offer));
-    let each = by_reason(&skipped);
-    if each.is_empty() {
-        reason
-    } else {
-        format!("{reason} ({})", each.join("; "))
     }
 }
 
 /// Whether the matcher left an offer out because this order has tried it. What came of that is
 /// said elsewhere.
 fn was_tried(offer: &SkippedOffer) -> bool {
-    offer.reason.starts_with("already attempted")
+    offer.hurdle == Hurdle::Tried
 }
 
+/// An account and those of its models that one reason is about.
+type OfAccount<'a> = (&'a str, Vec<&'a str>);
+
 /// What spoke against the offers, each reason once and behind the offers it is about: a kind has
-/// a dozen candidates, and often one reason for half of them.
-pub(crate) fn by_reason(skipped: &[SkippedOffer]) -> Vec<String> {
-    let mut reasons: Vec<(&str, Vec<String>)> = Vec::new();
+/// a dozen candidates, and often one reason for half of them. An account that is named with more
+/// than two models stands for all of them, or the reason would end up behind a page of names.
+pub fn by_reason(skipped: &[SkippedOffer]) -> Vec<String> {
+    let mut reasons: Vec<(&str, Vec<OfAccount>)> = Vec::new();
     for offer in skipped {
-        let name = format!("{}/{}", offer.account, offer.model);
-        match reasons.iter_mut().find(|(why, _)| *why == offer.reason) {
+        let at = reasons.iter().position(|(why, _)| *why == offer.reason);
+        let at = at.unwrap_or_else(|| {
+            reasons.push((&offer.reason, Vec::new()));
+            reasons.len() - 1
+        });
+        let accounts = &mut reasons[at].1;
+        match accounts.iter_mut().find(|(name, _)| *name == offer.account) {
             // The same offer may stand on two tiers.
-            Some((_, names)) if names.contains(&name) => {}
-            Some((_, names)) => names.push(name),
-            None => reasons.push((&offer.reason, vec![name])),
+            Some((_, models)) if models.contains(&offer.model.as_str()) => {}
+            Some((_, models)) => models.push(&offer.model),
+            None => accounts.push((&offer.account, vec![&offer.model])),
         }
     }
+    let of_account = |(account, models): OfAccount| match models.len() {
+        1 | 2 => models
+            .iter()
+            .map(|model| format!("{account}/{model}"))
+            .collect::<Vec<_>>()
+            .join(", "),
+        n => format!("{account} ({n} models)"),
+    };
     reasons
         .into_iter()
-        .map(|(why, names)| format!("{}: {why}", names.join(", ")))
+        .map(|(why, accounts)| {
+            let names: Vec<String> = accounts.into_iter().map(of_account).collect();
+            format!("{}: {why}", names.join(", "))
+        })
         .collect()
 }
 
@@ -1711,6 +1891,8 @@ fn execute_with(
     let mut away = Away::new();
     let mut attempt: u8 = 0;
     let wait_started = now_secs();
+    // What a waiting order was last said to wait for.
+    let mut waits: Vec<(String, Hurdle)> = Vec::new();
 
     loop {
         let mut here = Here {
@@ -1718,6 +1900,7 @@ fn execute_with(
             order: &opts.order,
             readings: &mut *readings,
             away: &away,
+            who: opts.progress,
         };
         match select_offer(catalog, &opts.order, &mut here, ledger, &skip, &skip_access)? {
             SelectedDecision::Run {
@@ -1876,13 +2059,18 @@ fn execute_with(
                                 && now >= end
                             {
                                 let said = format!(
-                                    "wait order lost the lane race on tier {tier} and the wait budget expired (waited {}s)",
-                                    now.saturating_sub(wait_started)
+                                    "waited {} in vain; not now: others were faster each time. \
+                                     Order it again in a minute.",
+                                    about(now.saturating_sub(wait_started))
                                 );
                                 if records.is_empty() {
                                     return Err(NoOffer {
                                         said,
-                                        retry_at: None,
+                                        offers: Vec::new(),
+                                        later: Some(Hurdle::Busy),
+                                        retry_at: Some(caio::time::format_rfc3339(
+                                            now + AGAIN_SECS,
+                                        )),
                                     }
                                     .into());
                                 }
@@ -1893,7 +2081,7 @@ fn execute_with(
                                 None => POLL_SECS,
                             };
                             std::thread::sleep(Duration::from_secs(sleep_s));
-                            readings.look_again();
+                            readings.next_attempt();
                         } else {
                             skip_access.push((
                                 offer.account.clone(),
@@ -1911,9 +2099,8 @@ fn execute_with(
                 }
             }
             SelectedDecision::Wait {
-                tier,
                 earliest_reset_at,
-                reason,
+                skipped,
             } => {
                 // `wait` waits: with no explicit budget it polls until the deadline, or
                 // (no deadline) until the earliest reset, or indefinitely when neither is
@@ -1940,40 +2127,44 @@ fn execute_with(
                 if let Some(end) = end
                     && now >= end
                 {
-                    let said = format!(
-                        "order decision is wait on tier {tier}: {reason} (earliest_reset_at={}, waited {}s)",
-                        earliest_reset_at.as_deref().unwrap_or("unknown"),
-                        now.saturating_sub(wait_started)
-                    );
+                    let kind = &opts.order.kind;
+                    let mut none = nobody(kind, &skipped, earliest_reset_at, &not_started, now);
+                    let waited = about(now.saturating_sub(wait_started));
+                    none.said = format!("waited {waited} in vain; {}", none.said);
                     if records.is_empty() {
-                        return Err(NoOffer {
-                            said,
-                            retry_at: earliest_reset_at,
-                        }
-                        .into());
+                        return Err(none.into());
                     }
-                    bail!(said);
+                    bail!("{none}");
                 }
-                let sleep_s = match end {
-                    Some(end) => (end - now).clamp(1, POLL_SECS),
-                    None => POLL_SECS,
+                // Said once, and again only when something else stands in the way: the numbers in
+                // the reasons move with every look.
+                let for_what = waiting_for(&skipped);
+                if for_what != waits {
+                    opts.say(&waiting(&skipped, earliest_reset_at.as_deref(), end, now));
+                    waits = for_what;
+                }
+                let fills_up = waits_for(&skipped) == Some(Hurdle::UsedUp);
+                let pause = if fills_up {
+                    readings.pause_secs
+                } else {
+                    POLL_SECS
                 };
+                let sleep_s = end.map_or(pause, |end| (end - now).clamp(1, pause));
                 std::thread::sleep(Duration::from_secs(sleep_s));
-                readings.look_again();
+                if fills_up {
+                    readings.look_again();
+                } else {
+                    readings.next_attempt();
+                }
             }
-            SelectedDecision::NoEligible { reason } => {
+            SelectedDecision::NoEligible {
+                skipped,
+                free_again_at,
+            } => {
                 if records.is_empty() {
-                    let mut said =
-                        format!("no eligible offer for kind {}: {reason}", opts.order.kind);
-                    if !not_started.is_empty() {
-                        said.push_str("; did not start: ");
-                        said.push_str(&not_started.join("; "));
-                    }
-                    return Err(NoOffer {
-                        said,
-                        retry_at: None,
-                    }
-                    .into());
+                    let kind = &opts.order.kind;
+                    let none = nobody(kind, &skipped, free_again_at, &not_started, now_secs());
+                    return Err(none.into());
                 }
                 return Ok(records);
             }
@@ -2102,6 +2293,7 @@ fn eval_cases_with(
                 order: &case_order,
                 readings: &mut *readings,
                 away: &Away::new(),
+                who: None,
             },
             ledger,
             &now_secs,
@@ -2393,7 +2585,86 @@ model = "m3"
             ledger.publish_observations(&read)?;
             Ok(read)
         };
-        Readings::new(catalog, 0, Box::new(look))
+        Readings {
+            // A plan of the tests fills up at once.
+            pause_secs: 1,
+            ..Readings::new(catalog, 0, Box::new(look))
+        }
+    }
+
+    #[test]
+    fn a_word_comes_only_where_the_work_takes_long() {
+        let quick = with_word(3600, || panic!("said though it was quick"), || 7);
+        assert_eq!(quick, 7);
+        // The work ends only once the word was said.
+        let (said, heard) = mpsc::channel();
+        let slow = with_word(
+            0,
+            || said.send(()).unwrap(),
+            || heard.recv_timeout(Duration::from_secs(60)),
+        );
+        assert_eq!(slow, Ok(()));
+    }
+
+    #[test]
+    fn a_reason_is_said_once_and_an_account_with_many_models_named_once() {
+        let offer = |account: &str, model: &str, reason: &str| SkippedOffer {
+            account: account.into(),
+            model: model.into(),
+            tier: "fast".into(),
+            hurdle: Hurdle::Unfit,
+            reason: reason.into(),
+        };
+        let skipped = [
+            offer("free", "a", "may not see it"),
+            offer("free", "b", "may not see it"),
+            offer("own", "x", "reads no pdf"),
+            offer("free", "c", "may not see it"),
+            offer("plan", "y", "may not see it"),
+            offer("plan", "z", "may not see it"),
+            // On another tier as well.
+            offer("plan", "y", "may not see it"),
+        ];
+        assert_eq!(
+            by_reason(&skipped),
+            [
+                "free (3 models), plan/y, plan/z: may not see it",
+                "own/x: reads no pdf"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_waiting_order_says_what_it_waits_for_and_until_when() {
+        let offer = |model: &str, hurdle, reason: &str| SkippedOffer {
+            account: "acc1".into(),
+            model: model.into(),
+            tier: "fast".into(),
+            hurdle,
+            reason: reason.into(),
+        };
+        let (now, hour) = (1_800_000_000, 3600);
+        let at = |secs| caio::time::format_rfc3339(now + secs);
+        let mut offers = vec![
+            offer("m1", Hurdle::UsedUp, "used up"),
+            offer("m2", Hurdle::Unfit, "may not see it"),
+        ];
+        assert_eq!(
+            waiting(&offers, Some(&at(3 * hour)), Some(now + 5 * hour), now),
+            format!(
+                "waiting for the plan to fill up, after {}, in 3 hours. It goes ahead by itself, \
+                 or gives up at {}, in 5 hours.\n  acc1/m1: used up",
+                at(3 * hour),
+                at(5 * hour)
+            )
+        );
+        // Of several what is over first counts, and that is a model that is busy.
+        offers.push(offer("m3", Hurdle::Busy, "busy"));
+        assert_eq!(
+            waiting(&offers, None, None, now),
+            "waiting until who can do it is free. It goes ahead by itself.\n  acc1/m1: used up\n  \
+             acc1/m3: busy"
+        );
     }
 
     fn execute_seen_by<'a, F1, F2>(

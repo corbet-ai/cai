@@ -1375,15 +1375,10 @@ fn plan(places: &Places, args: PlanArgs) -> Result<ExitCode> {
         let header = ["tier", "account", "model", "path", "price", "pools"];
         print!("{}", table::render(&header, &rows));
     }
-    let unknown: Vec<_> = plan
-        .skipped
-        .iter()
-        .filter(|s| s.reason.contains("capacity unknown"))
-        .collect();
-    if !unknown.is_empty() {
-        println!("blocked (unknown capacity):");
-        for s in unknown {
-            println!("  {}/{}/{}  {}", s.tier, s.account, s.model, s.reason);
+    if !plan.skipped.is_empty() {
+        println!("passed over:");
+        for line in run::by_reason(&plan.skipped) {
+            println!("  {line}");
         }
     }
     Ok(ExitCode::SUCCESS)

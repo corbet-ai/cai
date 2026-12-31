@@ -1180,18 +1180,72 @@ fn an_offer_that_cannot_run_is_named_with_what_speaks_against_it() {
     let (_, result, _) = order(&fx, "");
     let reason = result["reason"].as_str().unwrap();
     assert!(
-        reason.starts_with("no eligible offer for kind act: ") && reason.contains("(acc1/m1: "),
+        reason.starts_with("nobody here can take this order.")
+            && reason.ends_with(" acc1/m1: it costs extra (credits)"),
         "{reason}"
     );
+    assert_eq!(result["failure_class"], "none");
+    assert!(result.get("retry_after").is_none(), "{result}");
 
     let fx = logging_fixture("subscription");
     fs::remove_file(fx.bin.join("stubbin")).unwrap();
     let (_, result, _) = order(&fx, "");
     let reason = result["reason"].as_str().unwrap();
     assert!(
-        reason.ends_with("(acc1/m1: its launcher stubbin is not installed)"),
+        reason.ends_with(" acc1/m1: its launcher stubbin is not installed"),
         "{reason}"
     );
+}
+
+/// A plan nobody could read, or one that is used up, does not mean that nobody can do the work:
+/// the same order may be taken later. The result says so to a program, and the words to a person.
+#[test]
+fn a_refusal_says_whether_the_same_order_may_be_taken_later() {
+    for (tells, class, said, because) in [
+        (
+            "exit 3",
+            "transport",
+            "not now: what is left of the plan could not be read, so nobody was asked. Order it \
+             again in a minute.",
+            "what is left of acc1/g1 could not be read: its program failed (non_zero_exit (exit 3))",
+        ),
+        (
+            "printf 'G1\\tW\\t0%%\\t2099-01-01T00:00:00Z\\n'",
+            "quota",
+            "not now: the plan for it is used up. Order it again after 2099-01-01T00:00:00Z, in ",
+            "acc1/g1 is used up until 2099-01-01T00:00:00Z",
+        ),
+    ] {
+        let fx = logging_fixture("subscription");
+        let program = fx.bin.join("tells");
+        write_exe(&program, &format!("#!/usr/bin/env bash\n{tells}\n"));
+        let account = fx.a.join("acc1.toml");
+        let metered = fs::read_to_string(&account)
+            .unwrap()
+            .replace("unmetered = true", "unmetered = false")
+            + &format!(
+                "[pools.observer]\nkind = \"agy-usage\"\ngroup = \"G1\"\nargv = [{program:?}]\n"
+            );
+        fs::write(account, metered).unwrap();
+        let (code, result, _, stderr) = order_with_stderr(&fx, "");
+        assert_eq!(code, 1, "{stderr}");
+        assert_eq!(result["execution"], "no_offer");
+        assert_eq!(result["failure_class"], class, "{stderr}");
+        let again = result["retry_after"].as_str().unwrap();
+        assert!(cai::o::time::parse_rfc3339(again).is_some(), "{again}");
+        let reason = result["reason"].as_str().unwrap();
+        assert!(
+            reason.starts_with(said) && reason.ends_with(&format!(" acc1/m1: {because}")),
+            "{reason}"
+        );
+        // A person gets the offers in lines of their own.
+        assert!(
+            stderr.contains(&format!("cai job: {said}"))
+                && stderr.contains(&format!("\n  acc1/m1: {because}\n")),
+            "{stderr}"
+        );
+        assert!(!fx.harness_log.exists());
+    }
 }
 
 /// The sheet of `m1` with these limits, and a candidate that names its access.
@@ -1248,7 +1302,7 @@ fn an_order_no_offer_can_meet_is_turned_down_before_anything_runs() {
         assert_eq!(result["execution"], "no_offer", "{wishes}");
         assert_eq!(
             result["reason"],
-            format!("no offer can make it: m1 by a1: {why}")
+            format!("nobody here can make what is wanted. m1 by a1: {why}")
         );
         assert!(!fx.harness_log.exists(), "{wishes}");
     }
@@ -1977,5 +2031,5 @@ fn more_than_a_model_can_read_at_once_is_not_sent_to_it() {
     assert_eq!(ask("Short.").0, 0);
     let (code, said) = ask(&"far too long ".repeat(1000));
     assert_eq!(code, 1, "{said}");
-    assert!(said.contains("context 9000 < required"), "{said}");
+    assert!(said.contains("it reads 9000 tokens at once"), "{said}");
 }

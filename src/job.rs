@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use anyhow::{Context, Result, bail};
-use cai_m::{Catalog, Order, OrderType, PriceLimit, Zone};
+use cai_m::{Catalog, Hurdle, Order, OrderType, PriceLimit, Zone};
 use caih::error::{ErrorInfo, ErrorKind};
 use caip::KindProfile;
 use caip::prompt::{PromptLimits, PromptSheet};
@@ -278,7 +278,8 @@ fn base_result(req: &JobRequest, job_id: &str, execution: &str, failure: &str) -
     })
 }
 
-/// The result of a job that did not complete, with its `reason`: one line, whatever `why` holds.
+/// The result of a job that did not complete, with its `reason`. Whoever reads standard error gets
+/// `why` in its lines; the contract wants one line, whatever `why` holds.
 fn not_completed(
     req: &JobRequest,
     job_id: &str,
@@ -286,11 +287,37 @@ fn not_completed(
     failure: &str,
     why: &str,
 ) -> Value {
-    let reason = why.split_whitespace().collect::<Vec<_>>().join(" ");
-    eprintln!("cai job: {reason}");
+    eprintln!("cai job: {why}");
     let mut result = base_result(req, job_id, execution, failure);
-    result["reason"] = json!(reason);
+    result["reason"] = json!(one_line(why));
     result
+}
+
+/// Several lines as one. What is no whole sentence is set off by a semicolon.
+fn one_line(text: &str) -> String {
+    let mut out = String::new();
+    for line in text.lines() {
+        let line = line.split_whitespace().collect::<Vec<_>>().join(" ");
+        if line.is_empty() {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push_str(if out.ends_with('.') { " " } else { "; " });
+        }
+        out.push_str(&line);
+    }
+    out
+}
+
+/// The failure class of an order nobody took. A program has to tell what passes from what does
+/// not: `quota` where it is a question of how much is left or free, `transport` where nobody
+/// could look, `none` where the order is one that nobody here can do.
+fn class_of(none: &crate::run::NoOffer) -> &'static str {
+    match none.later {
+        Some(Hurdle::Busy | Hurdle::UsedUp) => "quota",
+        Some(_) => "transport",
+        None => "none",
+    }
 }
 
 /// Why one attempt failed, in words of our own: what a harness wrote never gets here.
@@ -668,7 +695,10 @@ pub fn run(args: JobArgs) -> Result<ExitCode> {
             });
         }
         if none_left(kind) && !out_of_reach.is_empty() {
-            let why = format!("no offer can make it: {}", out_of_reach.join("; "));
+            let why = format!(
+                "nobody here can make what is wanted.\n  {}",
+                out_of_reach.join("\n  ")
+            );
             return finish(&no_offer(&why));
         }
     }
@@ -817,11 +847,11 @@ pub fn run(args: JobArgs) -> Result<ExitCode> {
                 }
                 return finish(&result);
             }
-            let mut why = format!("{e:#}");
-            if !out_of_reach.is_empty() {
-                why.push_str(&format!("; cannot make it: {}", out_of_reach.join("; ")));
+            let mut why = none.to_string();
+            for line in &out_of_reach {
+                why.push_str(&format!("\n  {line}"));
             }
-            let mut result = no_offer(&why);
+            let mut result = not_completed(&req, &job_id, "no_offer", class_of(none), &why);
             if let Some(at) = &none.retry_at {
                 result["retry_after"] = json!(at);
             }

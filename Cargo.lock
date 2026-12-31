@@ -155,7 +155,7 @@ checksum = "175812e0be2bccb6abe50bb8d566126198344f707e304f45c648fd8f2cc0365e"
 
 [[package]]
 name = "cai"
-version = "0.10.2"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "cai-m",
@@ -180,8 +180,8 @@ dependencies = [
 
 [[package]]
 name = "cai-m"
-version = "0.5.0"
-source = "git+https://git.corbet.ch/corbet-ai/caim.git?rev=63d0cdba098249b180f7354517f079846c904430#63d0cdba098249b180f7354517f079846c904430"
+version = "0.6.0"
+source = "git+https://git.corbet.ch/corbet-ai/caim.git?rev=ed179353cb823f379dd4c6f198642fec8b6f4558#ed179353cb823f379dd4c6f198642fec8b6f4558"
 dependencies = [
  "anyhow",
  "caih",
@@ -201,7 +201,7 @@ source = "git+https://git.corbet.ch/corbet-ai/caib.git?rev=3b7bd3558c6044122e2ab
 dependencies = [
  "anyhow",
  "caih",
- "caiz",
+ "caiz 0.1.0 (git+https://git.corbet.ch/corbet-ai/caiz.git?rev=5f9fb220a82d9f6022be50e94272ab8482ca261b)",
  "serde",
  "serde_json",
  "tempfile",
@@ -212,10 +212,10 @@ dependencies = [
 [[package]]
 name = "caic"
 version = "0.2.0"
-source = "git+https://git.corbet.ch/corbet-ai/caic.git?rev=a1a21044d0551d7fbbcc74afc2b36f507ac3c566#a1a21044d0551d7fbbcc74afc2b36f507ac3c566"
+source = "git+https://git.corbet.ch/corbet-ai/caic.git?rev=74bddaa7c64a6523472b20bedb84c98be68befef#74bddaa7c64a6523472b20bedb84c98be68befef"
 dependencies = [
  "anyhow",
- "caiz",
+ "caiz 0.1.0 (git+https://git.corbet.ch/corbet-ai/caiz.git?rev=28369f87ff17aae1a62d4c4ef5c8d13fc88c6806)",
  "jsonschema",
  "regex",
  "serde",
@@ -332,6 +332,18 @@ dependencies = [
  "caio",
  "serde",
  "serde_ignored",
+ "toml",
+]
+
+[[package]]
+name = "caiz"
+version = "0.1.0"
+source = "git+https://git.corbet.ch/corbet-ai/caiz.git?rev=28369f87ff17aae1a62d4c4ef5c8d13fc88c6806#28369f87ff17aae1a62d4c4ef5c8d13fc88c6806"
+dependencies = [
+ "anyhow",
+ "clap",
+ "serde",
+ "serde_json",
  "toml",
 ]
 
