@@ -222,6 +222,16 @@ one only when told `--no-cage`. The gate goes through it too (as `sh -c CMD`): i
 A harness that takes the brief as a file finds a copy in its folder while it runs, fresh for each
 attempt and gone before the gate looks; no file of the caller's is written over for it.
 
+What `cai` keeps only while it works lies in one folder of the temporary directory, closed to other
+accounts: copies of the brief and, without `--out`, the whole work. It goes when the command is
+over, and also when the command is killed: a second process waits for its end and clears the
+folder. A folder named with `--out` is the caller's. The brief stays in it, as `work/brief.md` and in
+`work/order.json`, also where nothing was done; whoever sends confidential text removes it.
+
+`SIGINT` and `SIGTERM` are passed on to the harness with all that belongs to it. What has not ended
+after two seconds is killed, and the order is written down as `cancelled`. Before an attempt has
+begun the command simply ends.
+
 An offer that cannot be started on this machine is passed over before it gets a slot or a reading
 of its quota: its harness has no card for the model, its launcher is not installed, or the cage has
 no settings for it (`PROGRAM --list` names those it knows; a cage that does not answer speaks

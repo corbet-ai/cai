@@ -14,6 +14,7 @@ use cai::job::JobOrder;
 use cai::m::{self, Catalog, Order, OrderType, PriceLimit, Zone};
 use cai::market::{self, Held, Market};
 use cai::o;
+use cai::passing::Passing;
 use cai::run::{self, DeclaredTakeOutcome, EvalOptions, RunOptions};
 use cai::s::{self, Ledger};
 use cai::start::{self, Starter};
@@ -1323,6 +1324,7 @@ fn job(places: &Places, job: JobCmd) -> Result<ExitCode> {
     };
     cai::job::run(cai::job::JobArgs {
         order,
+        passing: Passing::new()?,
         out: job.out,
         cage: job.cage.context("--cage or CAI_CAGE is missing")?,
         runs: places.journal(job.runs, "runs.jsonl"),
@@ -1343,7 +1345,19 @@ fn plan(places: &Places, args: PlanArgs) -> Result<ExitCode> {
         runnable_only: !args.include_unrunnable,
         ..args.wish.order()?
     };
-    let targets = catalog.pool_targets();
+    // Only the plans this order could draw on are asked: some take a minute to answer.
+    let mut targets = catalog.pool_targets();
+    targets.retain(|target| {
+        let tiers = catalog.kinds.get(&order.kind).map(|kind| &kind.tiers);
+        let mut candidates = tiers
+            .into_iter()
+            .flatten()
+            .flat_map(|tier| &tier.candidates);
+        candidates.any(|candidate| candidate.account == target.account)
+            && catalog.accounts[&target.account]
+                .zones
+                .contains(&order.zone)
+    });
     let ledger = places.ledger();
     let snap = ledger.observe_all(&targets, max_age, args.timeout)?;
     let plan = m::match_order(&catalog, &order, &snap.pools, &ledger, s::now_secs())?;
@@ -1459,6 +1473,7 @@ fn climb(places: &Places, args: ClimbArgs) -> Result<ExitCode> {
         answer_gate: false,
         progress: Some("cai job climb"),
     };
+    let _passing = Passing::new()?;
     let records = run::execute(&catalog, &ledger, &opts)?;
     println!("order {order_id}  slice {slice_id}  request {request_id}");
     for r in &records {
@@ -1799,6 +1814,7 @@ fn run_cases(places: &Places, args: TestArgs) -> Result<ExitCode> {
         launcher_dirs: places.launcher_dirs()?,
         cage: start::cage_choice(args.cage.cage, args.cage.no_cage)?,
     };
+    let _passing = Passing::new()?;
     let done = run::eval_cases(
         &places.catalog_with_accounts()?,
         &places.ledger(),

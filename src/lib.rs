@@ -17,6 +17,7 @@ pub mod cases;
 pub mod job;
 mod job_files;
 pub mod market;
+pub mod passing;
 pub mod prompt;
 pub mod run;
 pub mod start;

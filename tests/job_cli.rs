@@ -1647,6 +1647,63 @@ fn asked(body: &str, args: &[&str]) -> (Fixture, std::process::Output) {
     (fx, out)
 }
 
+/// All files below `dir` that hold `text`.
+fn holding(dir: &Path, text: &str) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    // A folder may go while it is read: that is what the test waits for.
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            found.extend(holding(&path, text));
+        } else if fs::read_to_string(&path).is_ok_and(|held| held.contains(text)) {
+            found.push(path);
+        }
+    }
+    found
+}
+
+/// SIGKILL leaves `cai` no time for anything, and a confidential brief must not outlive it.
+#[test]
+fn no_brief_is_left_behind_when_cai_is_killed() {
+    let started = "echo $$ > ../../../started; sleep 30";
+    let fx = fixture("free", &format!("#!/bin/sh\n{started}\n"), "");
+    let passing = fx.dir.path().join("passing");
+    fs::create_dir(&passing).unwrap();
+    fs::write(fx.work_req.join("order.md"), "Write a line.\n").unwrap();
+    let mut cai = bare_job_command(&fx)
+        .env("TMPDIR", &passing)
+        .args(["--kind", "act", "--zone", "public", "--brief", "order.md"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let until = |what: &str, done: &dyn Fn() -> bool| {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !done() {
+            assert!(std::time::Instant::now() < end, "{what}");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    };
+    until("the harness has not started", &|| {
+        passing.join("started").exists()
+    });
+    // In the work folder the brief and the order as data, and outside it what is sent to the harness.
+    assert_eq!(
+        holding(&passing, "Write a line.").len(),
+        3,
+        "{:?}",
+        holding(&passing, "Write a line.")
+    );
+    cai.kill().unwrap();
+    // Nobody who reads the answer waits for whoever clears up.
+    let out = cai.wait_with_output().unwrap();
+    assert_eq!(out.stdout, b"");
+    fs::remove_file(passing.join("started")).unwrap();
+    until("something is left", &|| {
+        fs::read_dir(&passing).unwrap().count() == 0
+    });
+}
+
 #[test]
 fn an_order_in_flags_prints_the_answer_and_keeps_only_the_journal() {
     let dir = tempfile::tempdir().unwrap();

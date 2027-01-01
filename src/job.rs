@@ -31,6 +31,7 @@ use crate::approval::{
 };
 use crate::ask::{Ask, Files, InputFile};
 use crate::job_files::{Folders, InputNeeds, Want, needs_of, tokens_of_text, types_of};
+use crate::passing::Passing;
 use crate::run::AttemptOutcome;
 
 /// Room for the answer in the context of a model. Few answers are longer; one that does not fit
@@ -54,6 +55,8 @@ pub struct JobArgs {
     /// The folder the result goes to. `None`: the answer is printed, and nothing else is kept but
     /// the lines in the journal.
     pub out: Option<PathBuf>,
+    /// Gone when the job is over, whatever ends it.
+    pub passing: Passing,
     pub cage: PathBuf,
     /// Journal of every attempt, the same file `cai job climb` writes.
     pub runs: PathBuf,
@@ -488,6 +491,7 @@ pub fn run(args: JobArgs) -> Result<ExitCode> {
     let JobArgs {
         order,
         out,
+        passing,
         cage,
         runs,
         wanted,
@@ -505,7 +509,7 @@ pub fn run(args: JobArgs) -> Result<ExitCode> {
     }
 
     // Without a folder for the result the work still needs one; it goes when the job is over.
-    let mut passing = None;
+    let printed = out.is_none();
     let out = match out {
         Some(out) if out.exists() => {
             eprintln!(
@@ -515,13 +519,7 @@ pub fn run(args: JobArgs) -> Result<ExitCode> {
             return Ok(ExitCode::from(2));
         }
         Some(out) => out,
-        None => {
-            let folder = tempfile::Builder::new()
-                .prefix("cai-job-")
-                .tempdir()
-                .context("cannot create a folder to work in")?;
-            passing.insert(folder).path().join("job")
-        }
+        None => passing.path().join("job"),
     };
 
     let job_id = order_id;
@@ -620,7 +618,7 @@ pub fn run(args: JobArgs) -> Result<ExitCode> {
         if result.get("execution").and_then(Value::as_str) != Some("completed") {
             return Ok(ExitCode::from(1));
         }
-        if passing.is_some() {
+        if printed {
             // The result goes with its folder: what of it is worth keeping is said here.
             let said = |field: &str| result.get(field).and_then(Value::as_str).unwrap_or("?");
             let answer = std::fs::read(out.join("answer.txt")).context("the answer is gone")?;
