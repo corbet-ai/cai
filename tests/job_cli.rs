@@ -276,6 +276,43 @@ fn job_command(fx: &Fixture, request: &Path, out: &Path) -> Command {
     command
 }
 
+/// A quality gate orders with the step `review`. Its use of models is watched, so the journal
+/// keeps the step and the report names those attempts; ordinary work says nothing of a step.
+#[test]
+fn what_a_quality_gate_asks_is_told_from_the_work_itself() {
+    let fx = logging_fixture("free");
+    let request = request_json(&fx, &sha256_hex(b"do the work\n"), "");
+    let out = |name: &str| fx.dir.path().join(name);
+    let report = || {
+        let shown = places_command(&fx)
+            .args(["result", "report", "--runs"])
+            .arg(fx.dir.path().join("runs.jsonl"))
+            .output()
+            .unwrap();
+        String::from_utf8(shown.stdout).unwrap()
+    };
+    assert!(run_job(&fx, &request, &out("built")).status.success());
+    assert!(!report().contains("step review"), "{}", report());
+
+    let order = fs::read_to_string(&request).unwrap();
+    let review = order
+        .replace("\"step\": \"build\"", "\"step\": \"review\"")
+        .replace("req-0001", "req-0002");
+    fs::write(&request, review).unwrap();
+    assert!(run_job(&fx, &request, &out("reviewed")).status.success());
+    let journal = fs::read_to_string(fx.dir.path().join("runs.jsonl")).unwrap();
+    for line in journal.lines() {
+        let row: serde_json::Value = serde_json::from_str(line).unwrap();
+        let step = (row["request_id"] == "req-0002").then_some("review");
+        assert_eq!(row["step"].as_str(), step, "{row}");
+    }
+    let shown = report();
+    assert!(
+        shown.contains("look at other work (step review): 1 act ("),
+        "{shown}"
+    );
+}
+
 /// `cai` with the declarations of the fixture, up to the subcommand.
 fn places_command(fx: &Fixture) -> Command {
     let state = fx.dir.path().join("state");

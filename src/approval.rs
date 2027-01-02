@@ -1220,6 +1220,7 @@ fn record_paid_attempt(
         order_id: input.order_id,
         slice_id: input.slice_id,
         request_id: input.request_id,
+        step: crate::run::step_of(input.step),
         offer: format!("{}/{}", cand.account, cand.model),
         harness: "approval-service".to_owned(),
         maker: &cand.maker,

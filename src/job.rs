@@ -649,11 +649,8 @@ pub fn run(args: JobArgs) -> Result<ExitCode> {
     }
 
     // Zone: a zone cai's Zone does not know gives no_offer, never a weaker zone.
-    let zone = match req.zone.as_str() {
-        "public" => Zone::Public,
-        "private" => Zone::Private,
-        "confidential" => Zone::Confidential,
-        other => return finish(&no_offer(&format!("unknown zone {other:?}"))),
+    let Ok(zone) = req.zone.parse::<Zone>() else {
+        return finish(&no_offer(&format!("unknown zone {:?}", req.zone)));
     };
 
     // Unknown kind or tier gives no_offer.
@@ -782,6 +779,7 @@ pub fn run(args: JobArgs) -> Result<ExitCode> {
         order_id: req.order_id.clone(),
         slice_id: req.slice_id.clone(),
         request_id: req.request_id.clone(),
+        step: crate::run::step_of(&req.step),
         harnesses,
         wait_max_secs: 0,
         launcher_dirs,

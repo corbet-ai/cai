@@ -30,14 +30,14 @@ use cai_m::{
 use caib::case::Case;
 use caib::eval::{self, Record as EvalRecord, write_brief_file};
 use caib::gate::{self, GateRunner, RunCompletion, RunOutcome, RunSpec};
-use caib::model::{BriefVia as OfferBriefVia, OfferView, ParsedView, Zone as OfferZone};
+use caib::model::{BriefVia as OfferBriefVia, OfferView, ParsedView};
 use caih::error::{ErrorInfo, ErrorKind, classify_outcome};
 use caih::harness;
 use caih::proc::{self, HarnessOutcome, Spec};
 use caih::{BriefViaCard, CardLaunch, HarnessCard};
 use caio::{PoolObservation, PoolTarget};
 use cais::{DeclaredPool, HolderProcess, Ledger, TakeManyOutcome, TakeRequest};
-use caiu::{RunRecord, append};
+use caiu::{RunRecord, Step, append};
 
 use crate::start::{Refusal, Start, Starter};
 
@@ -119,15 +119,7 @@ fn offer_view(offer: &Offer) -> OfferView {
             BriefVia::Stdin => OfferBriefVia::Stdin,
             BriefVia::FileArg => OfferBriefVia::FileArg,
         },
-        zones: offer
-            .zones
-            .iter()
-            .map(|z| match z {
-                Zone::Public => OfferZone::Public,
-                Zone::Private => OfferZone::Private,
-                Zone::Confidential => OfferZone::Confidential,
-            })
-            .collect(),
+        zones: offer.zones.clone(),
     }
 }
 
@@ -172,6 +164,8 @@ pub(crate) struct RunRecordInput<'a> {
     pub(crate) order_id: &'a str,
     pub(crate) slice_id: &'a str,
     pub(crate) request_id: &'a str,
+    /// See [`step_of`].
+    pub(crate) step: Option<Step>,
     pub(crate) offer: String,
     pub(crate) harness: String,
     pub(crate) maker: &'a str,
@@ -190,6 +184,17 @@ pub(crate) struct RunRecordInput<'a> {
     pub(crate) error: Option<ErrorInfo>,
 }
 
+/// The journal's word for the `step` of an order. Work that makes something has none, as always:
+/// with one, a run without a gate would no longer count as judged. What a quality gate asks must
+/// be told from it, because its use is watched.
+pub(crate) fn step_of(word: &str) -> Option<Step> {
+    match word {
+        "review" => Some(Step::Review),
+        "plan" => Some(Step::Other),
+        _ => None,
+    }
+}
+
 pub(crate) fn build_run_record(input: RunRecordInput<'_>) -> RunRecord {
     RunRecord {
         ts: now_secs(),
@@ -205,7 +210,7 @@ pub(crate) fn build_run_record(input: RunRecordInput<'_>) -> RunRecord {
         order_id: input.order_id.to_owned(),
         slice_id: input.slice_id.to_owned(),
         request_id: input.request_id.to_owned(),
-        step: None,
+        step: input.step,
         reviews: String::new(),
         offer: input.offer,
         harness: input.harness,
@@ -253,6 +258,8 @@ pub struct RunOptions {
     pub slice_id: String,
     /// Attempt id within the slice (must be non-empty, no outer whitespace).
     pub request_id: String,
+    /// What the order is for, where that is not making something: kept in the journal.
+    pub step: Option<Step>,
     /// Harness cards (embedded `caih` cards unless `--harnesses-dir` overrides); `cai job climb` starts workers only from these.
     pub harnesses: Vec<HarnessCard>,
     /// Poll budget for `wait` orders in seconds (0 = wait until the deadline/earliest reset).
@@ -1333,6 +1340,7 @@ fn run_attempt<'a>(
             order_id: &opts.order_id,
             slice_id: &opts.slice_id,
             request_id: &opts.request_id,
+            step: opts.step,
             offer: offer_key_of(offer),
             harness: harness_id.clone(),
             maker: &offer.maker,
@@ -2809,6 +2817,7 @@ model = "m3"
             order_id: "o-test".into(),
             slice_id: "o-test".into(),
             request_id: "r-test".into(),
+            step: None,
             harnesses: Vec::new(),
             wait_max_secs: 3,
             launcher_dirs: std::collections::BTreeMap::new(),

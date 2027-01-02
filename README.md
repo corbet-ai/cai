@@ -272,6 +272,8 @@ a commit range (bound verdicts count toward `rounds/order` on the starting offer
 `cai result report` answers two questions: what each offer did for the orders it got, and which
 model makes which kind of piece well, by the word of the gates. The two are joined by the
 `request_id` alone. Nothing is ranked here: these are the counts that statistics need.
+What a quality gate asks of a model is ordered with `"step": "review"`; the report names those
+attempts under the table, so that they can be watched apart from the work itself.
 
 Its costs (`list $`) are what the tokens of a run cost those who pay by use, at the prices of `cai models`.
 They compare offers fairly though none of them may cost us anything. The figure a harness gives is not used:

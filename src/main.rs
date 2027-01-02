@@ -1456,6 +1456,7 @@ fn climb(places: &Places, args: ClimbArgs) -> Result<ExitCode> {
         order_id: order_id.clone(),
         slice_id: slice_id.clone(),
         request_id: request_id.clone(),
+        step: None,
         harnesses: places.cards()?,
         wait_max_secs: args.wait_timeout,
         launcher_dirs: places.launcher_dirs()?,
@@ -1761,6 +1762,18 @@ fn show_report(
                  offers and plans cost nothing extra."
             ),
             None => eprintln!("cai: {NO_LIST_PRICES}"),
+        }
+        let asked: Vec<String> = offers
+            .rows
+            .iter()
+            .filter(|r| r.review_runs > 0)
+            .map(|r| format!("{} {} ({})", r.review_runs, r.kind, r.offer))
+            .collect();
+        if !asked.is_empty() {
+            println!(
+                "Attempts ordered to look at other work (step review): {}",
+                asked.join(", ")
+            );
         }
     }
     if !pieces.rows.is_empty() {
